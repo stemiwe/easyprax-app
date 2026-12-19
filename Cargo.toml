@@ -1,0 +1,22 @@
+# easyPrax 2 (docs/e2e-design.md): one workspace for the client crates, the Tauri shell and the sync server.
+[workspace]
+resolver = "2"
+# without the dev-only bridge: `cargo build` / `cargo test` at the root leave it out, `-p easyprax-bridge` builds it
+default-members = ["client/crates/proto", "client/crates/docs", "client/crates/platform", "client/crates/core", "client/crates/speech", "client/src-tauri", "sync"]
+members = ["client/crates/proto", "client/crates/docs", "client/crates/platform", "client/crates/core", "client/crates/speech", "client/crates/bridge", "client/src-tauri", "sync"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true

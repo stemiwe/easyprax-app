@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Delete one practice and everything it stored from the sync server (e.g. a test practice).
+
+Run on the server as root: /opt/easyprax-sync/server/purge-practice <practice-uuid>
+Stops easyprax-sync while it works and starts it again. Devices of that practice can no longer sync.
+"""
+import shutil, sqlite3, subprocess, sys, uuid
+from pathlib import Path
+
+DATA = Path("/var/lib/easyprax-sync")
+TABLES = ["registry", "wrapped_keys", "tokens", "challenges", "pairings", "changes", "blobs", "practice_schema"]
+
+pid = uuid.UUID(sys.argv[1]).bytes if len(sys.argv) == 2 else sys.exit(__doc__)
+subprocess.run(["systemctl", "stop", "easyprax-sync"], check=True)
+try:
+    db = sqlite3.connect(DATA / "sync.db")
+    with db:
+        if not db.execute("SELECT 1 FROM practices WHERE id = ?", (pid,)).fetchone():
+            sys.exit("no such practice")
+        for t in TABLES:
+            db.execute(f"DELETE FROM {t} WHERE practice_id = ?", (pid,))
+        db.execute("DELETE FROM practices WHERE id = ?", (pid,))
+    db.execute("VACUUM")
+    db.close()
+    shutil.rmtree(DATA / "blobs" / pid.hex(), ignore_errors=True)
+    print("deleted practice", sys.argv[1])
+finally:
+    # files sqlite made as root (journal) must stay the service's
+    subprocess.run(["chown", "-R", "easyprax-sync:easyprax-sync", str(DATA)], check=True)
+    subprocess.run(["systemctl", "start", "easyprax-sync"], check=True)

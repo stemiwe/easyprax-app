@@ -1,0 +1,198 @@
+//! The Tauri shell: a window around the Svelte UI and one command that hands everything to the core.
+//! Nothing practice-specific lives here; OS glue only (clipboard, data dir, the background tick, self-update,
+//! dictation via crate easyprax-speech).
+
+mod mail;
+mod update;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use easyprax_core::{Core, CoreError, Host, MailDraft};
+use easyprax_speech::Dictation;
+use serde_json::Value;
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_clipboard_manager::ClipboardExt;
+use tauri_plugin_dialog::DialogExt;
+
+struct DesktopHost {
+    app: AppHandle,
+}
+
+impl Host for DesktopHost {
+    fn clipboard_set(&self, text: &str) -> Result<(), String> {
+        self.app.clipboard().write_text(text.to_string()).map_err(|e| e.to_string())
+    }
+
+    fn clipboard_get(&self) -> Option<String> {
+        self.app.clipboard().read_text().ok()
+    }
+
+    /// "Als Mail öffnen": see the module `mail` (Thunderbird / KMail / Evolution on Linux, Simple MAPI on Windows).
+    fn mail_program(&self) -> Result<(), String> {
+        mail::check()
+    }
+
+    fn open_mail(&self, mail: &MailDraft) -> Result<(), String> {
+        mail::open(mail)
+    }
+}
+
+/// Where an exported PDF goes is asked here, never taken from the webview: a compromised page must not be able
+/// to write files wherever it likes. `filename` from the UI is only a suggestion and loses any path part.
+fn export_target(app: &AppHandle, mut args: Value) -> Result<Value, CoreError> {
+    let suggestion = args.get("filename").and_then(Value::as_str).unwrap_or("Rechnung.pdf");
+    let name: String = suggestion.chars().filter(|c| !matches!(c, '/' | '\\' | '\0')).collect();
+    let chosen = app
+        .dialog()
+        .file()
+        .set_title("PDF speichern unter")
+        .set_file_name(if name.is_empty() { "Rechnung.pdf" } else { name.as_str() })
+        .add_filter("PDF", &["pdf"])
+        .blocking_save_file()
+        .and_then(|file| file.into_path().ok())
+        .ok_or_else(|| CoreError { code: "cancelled".into(), message: "Speichern abgebrochen.".into() })?;
+    args["path"] = Value::String(chosen.to_string_lossy().into_owned());
+    Ok(args)
+}
+
+/// The same for an attached file (any type): the user picks where it goes.
+fn file_target(app: &AppHandle, mut args: Value) -> Result<Value, CoreError> {
+    let suggestion = args.get("filename").and_then(Value::as_str).unwrap_or("Datei");
+    let name: String = suggestion.chars().filter(|c| !matches!(c, '/' | '\\' | '\0')).collect();
+    let chosen = app
+        .dialog()
+        .file()
+        .set_title("Datei speichern unter")
+        .set_file_name(if name.is_empty() { "Datei" } else { name.as_str() })
+        .blocking_save_file()
+        .and_then(|file| file.into_path().ok())
+        .ok_or_else(|| CoreError { code: "cancelled".into(), message: "Speichern abgebrochen.".into() })?;
+    args["path"] = Value::String(chosen.to_string_lossy().into_owned());
+    Ok(args)
+}
+
+/// The folder for the Word import is chosen here, for the same reason: the page never names a path.
+fn word_folder(app: &AppHandle, mut args: Value) -> Result<Value, CoreError> {
+    let chosen = app
+        .dialog()
+        .file()
+        .set_title("Ordner mit den Word-Dateien wählen")
+        .blocking_pick_folder()
+        .and_then(|dir| dir.into_path().ok())
+        .ok_or_else(|| CoreError { code: "cancelled".into(), message: "Keinen Ordner gewählt.".into() })?;
+    args["path"] = Value::String(chosen.to_string_lossy().into_owned());
+    Ok(args)
+}
+
+fn unlocked(core: &Core) -> bool {
+    core.dispatch("app_state", serde_json::json!({})).map(|s| s["stage"] == "unlocked").unwrap_or(false)
+}
+
+/// Dictation (speech to text, on the device): microphone and model download only while the vault is unlocked.
+fn dictation(core: &Core, dictation: &Arc<Dictation>, cmd: &str, args: &Value) -> Result<Value, CoreError> {
+    if matches!(cmd, "dictation_start" | "dictation_download") && !unlocked(core) {
+        return Err(CoreError { code: "locked".into(), message: "Die Anwendung ist gesperrt.".into() });
+    }
+    dictation.dispatch(cmd, args).map_err(|e| CoreError { code: e.code, message: e.message })
+}
+
+const WEBSITE: &str = "https://www.easyprax.at";
+const SUPPORT: &str = "mailto:support@easyprax.at";
+
+/// Hands one of the two fixed addresses above to the system (browser or mail program). The page never passes a
+/// URL; a plain `<a href="mailto:...">` in the webview would do nothing, as the shell has no opener plugin.
+fn open_fixed(target: &'static str, what: &str) -> Result<Value, CoreError> {
+    let result = if cfg!(windows) {
+        std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", target]).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(target).spawn()
+    };
+    match result {
+        Ok(_) => Ok(serde_json::json!({})),
+        Err(_) => Err(CoreError { code: "unsupported".into(), message: format!("{what} konnte nicht geöffnet werden. Adresse: {}", target.trim_start_matches("mailto:")) }),
+    }
+}
+
+/// The single command behind `call()` in `src/lib/api.ts`.
+#[tauri::command]
+async fn core(
+    app: AppHandle,
+    core: State<'_, Arc<Core>>,
+    updates: State<'_, Arc<update::UpdateState>>,
+    speech: State<'_, Arc<Dictation>>,
+    cmd: String,
+    args: Value,
+) -> Result<Value, CoreError> {
+    let core = core.inner().clone();
+    // The self-update lives in the shell, not in the core: it is OS glue and needs the app handle.
+    if cmd.starts_with("update_") {
+        return update::dispatch(&app, updates.inner(), &core, &cmd, &args).await;
+    }
+    // Einstellungen -> Ueber: opens the fixed website in the system browser (the page never passes a URL).
+    if cmd == "open_website" {
+        return open_fixed(WEBSITE, "Der Browser");
+    }
+    // Hilfe: the support address in the user's mail program (fixed address, nothing passed from the page).
+    if cmd == "open_support" {
+        return open_fixed(SUPPORT, "Das Mailprogramm");
+    }
+    if cmd.starts_with("dictation_") {
+        let speech = speech.inner().clone();
+        return tauri::async_runtime::spawn_blocking(move || dictation(&core, &speech, &cmd, &args))
+            .await
+            .map_err(|e| CoreError { code: "internal".into(), message: format!("Interner Fehler: {e}") })?;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let args = match cmd.as_str() {
+            "invoice_export" | "client_notes_export" => export_target(&app, args)?,
+            "file_export" => file_target(&app, args)?,
+            "import_word_folder" => word_folder(&app, args)?,
+            _ => args,
+        };
+        core.dispatch(&cmd, args)
+    })
+        .await
+        .map_err(|e| CoreError { code: "internal".into(), message: format!("Interner Fehler: {e}") })?
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(Arc::new(update::UpdateState::default()))
+        .setup(|app| {
+            mail::start(); // hand-over files left by an earlier run
+            // EASYPRAX_DATA_DIR lets a second instance run beside the first (testing two devices on one machine).
+            let data_dir = match std::env::var_os("EASYPRAX_DATA_DIR") {
+                Some(dir) => dir.into(),
+                None => app.path().app_data_dir()?,
+            };
+            let host = Arc::new(DesktopHost { app: app.handle().clone() });
+            app.state::<Arc<update::UpdateState>>().set_data_dir(data_dir.clone());
+            let speech = Dictation::new(&data_dir);
+            let core = Arc::new(Core::new(data_dir, host).map_err(|e| e.message)?);
+            app.manage(core.clone());
+            app.manage(speech.clone());
+            std::thread::Builder::new().name("core-tick".into()).spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(5));
+                core.tick();
+                mail::sweep(false);
+                // locked (auto-lock, update) = microphone off, audio and text wiped
+                if speech.busy() && !unlocked(&core) {
+                    speech.cancel();
+                }
+            })?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![core])
+        .build(tauri::generate_context!())
+        .expect("easyPrax could not start")
+        .run(|_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                mail::sweep(true); // no mail hand-over file outlives the app
+            }
+        });
+}

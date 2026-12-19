@@ -1,0 +1,174 @@
+# Builds the easyPrax 2 installers, UNSIGNED: Windows NSIS (cross-built on Linux) and Linux AppImage + .deb.
+# Started by client/scripts/release.sh (default --ci mode) on hugobox, which downloads the artifacts, checks them,
+# signs them with the updater key (never on GitHub), writes latest.json and publishes. No secrets are used here.
+name: build
+# release.sh finds its run by the id in the name
+run-name: build ${{ inputs.version }} ${{ inputs.id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit, tag or branch to build"
+        required: true
+      version:
+        description: "Version the tree must carry (tauri.conf.json), e.g. 0.1.4 or 0.1.4-rc.1"
+        required: true
+      id:
+        description: "Free text in the run name (release.sh puts a unique id here)"
+        required: false
+        default: manual
+      windows:
+        description: "Build the Windows installer"
+        type: boolean
+        default: true
+      linux:
+        description: "Build the Linux AppImage + .deb"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  NODE_VERSION: "26.13.1"
+
+jobs:
+  linux:
+    name: Linux AppImage + .deb (Ubuntu 22.04, glibc 2.35)
+    # native 22.04 = the oldest glibc we support; the bundles run on 22.04 and newer
+    if: inputs.linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+      - name: version check
+        run: |
+          v=$(jq -r .version client/src-tauri/tauri.conf.json)
+          [ "$v" = "$VERSION" ] || { echo "tree has version $v, not $VERSION"; exit 1; }
+      - name: apt packages
+        run: |
+          printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' | sudo tee /etc/apt/apt.conf.d/80-ci >/dev/null
+          for i in 1 2 3; do sudo timeout 150 apt-get update -qq && break; echo "apt-get update try $i failed"; done
+          sudo apt-get install -y -qq --no-install-recommends libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev build-essential file pkg-config cmake libclang-dev libasound2-dev
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: linux
+          cache-on-failure: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - run: npm ci --prefix client
+      - name: tauri build (AppImage + .deb)
+        working-directory: client
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npx tauri build --bundles appimage,deb
+      - name: check (GLIBC <= 2.35)
+        run: |
+          max=$(objdump -T target/release/easyprax | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
+          echo "highest symbol version: $max"
+          [ "$(printf '%s\nGLIBC_2.35\n' "$max" | sort -V | tail -1)" = GLIBC_2.35 ] || { echo "needs $max > 2.35"; exit 1; }
+          mkdir out
+          cp "target/release/bundle/appimage/easyPrax_${VERSION}_amd64.AppImage" "target/release/bundle/deb/easyPrax_${VERSION}_amd64.deb" out/
+          ls -la out
+          (cd out && sha256sum * | sed 's/^/ARTIFACT-SHA256 /') # release.sh compares these with what it downloads
+      - name: launch check (AppImage under Xvfb, 20 s)
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends xvfb >/dev/null
+          export APPIMAGE_EXTRACT_AND_RUN=1 EASYPRAX_DATA_DIR=$RUNNER_TEMP/appdata
+          rc=0; xvfb-run -a timeout 20 "out/easyPrax_${VERSION}_amd64.AppImage" > "$RUNNER_TEMP/launch.log" 2>&1 || rc=$?
+          tail -20 "$RUNNER_TEMP/launch.log"
+          # 124 = still running after 20 s (= started); anything else = it exited or crashed
+          [ $rc = 124 ] || { echo "app exited with $rc"; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux
+          path: out/
+          retention-days: 7
+          compression-level: 0
+
+  windows:
+    name: Windows NSIS (cross-built, x86_64-pc-windows-gnu)
+    if: inputs.windows
+    runs-on: ubuntu-24.04
+    # Ubuntu 26.04 = the same mingw-w64 13 / NSIS packages as hugobox's win-cross (24.04's mingw-w64 11 headers lack
+    # the Windows 10 API ggml-cpu uses, e.g. THREAD_POWER_THROTTLING_STATE)
+    container: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+    timeout-minutes: 75
+    steps:
+      - name: apt packages (mingw-w64 posix threads, NSIS, libclang for bindgen)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' > /etc/apt/apt.conf.d/80-ci
+          for i in 1 2 3; do timeout 150 apt-get update -qq && break; echo "apt-get update try $i failed"; done
+          apt-get install -y -qq --no-install-recommends gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix \
+            mingw-w64-x86-64-dev binutils-mingw-w64-x86-64 nsis cmake clang libclang-dev \
+            build-essential git curl ca-certificates jq xz-utils file zstd >/dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+      - name: version check
+        run: |
+          v=$(jq -r .version client/src-tauri/tauri.conf.json)
+          [ "$v" = "$VERSION" ] || { echo "tree has version $v, not $VERSION"; exit 1; }
+      - name: cross env (same as hugobox ~/.cargo/config.toml)
+        run: |
+          # posix thread model (whisper.cpp uses std::thread), like hugobox's win-cross/bin links
+          for t in gcc g++ c++ cpp gcc-ar gcc-nm gcc-ranlib; do
+            ln -sf "/usr/bin/x86_64-w64-mingw32-$t-posix" "/usr/local/bin/x86_64-w64-mingw32-$t"
+          done
+          x86_64-w64-mingw32-gcc -v 2>&1 | grep -E '^Thread model: posix' >/dev/null
+          gccinc=$(dirname "$(x86_64-w64-mingw32-gcc -print-libgcc-file-name)")
+          echo "mingw gcc dir: $gccinc"
+          # bindgen (whisper-rs-sys) needs the mingw headers, else it makes Linux bindings with wrong type sizes
+          echo "BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu=-isystem $gccinc/include -isystem /usr/x86_64-w64-mingw32/include" >> "$GITHUB_ENV"
+          # static C++ runtime: only static archives in this folder, so ld finds them before the .dll.a import libs
+          # (0.1.1 needed libstdc++-6.dll and would not start)
+          sc=$RUNNER_TEMP/static-cxx; mkdir -p "$sc"
+          ln -sf "$gccinc/libstdc++.a" "$sc/libstdc++.a"
+          ln -sf /usr/x86_64-w64-mingw32/lib/libpthread.a "$sc/libpthread.a"
+          ln -sf /usr/x86_64-w64-mingw32/lib/libwinpthread.a "$sc/libwinpthread.a"
+          ls -laL "$sc"
+          echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS=-L native=$sc" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: windows-gnu
+          cache-on-failure: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - run: npm ci --prefix client
+      - name: tauri build (NSIS)
+        working-directory: client
+        run: npx tauri build --target x86_64-pc-windows-gnu
+      - name: check (exe imports only system DLLs + WebView2Loader.dll)
+        run: |
+          exe=target/x86_64-pc-windows-gnu/release/easyprax.exe
+          x86_64-w64-mingw32-objdump -p "$exe" | awk '/DLL Name:/{print $3}' | sort -fu
+          bad=$(x86_64-w64-mingw32-objdump -p "$exe" | awk '/DLL Name:/{print $3}' | grep -iE '^lib|mingw|gcc|stdc|pthread|gomp' || true)
+          [ -z "$bad" ] || { echo "exe needs non-system DLLs: $bad"; exit 1; }
+          mkdir out
+          cp "target/x86_64-pc-windows-gnu/release/bundle/nsis/easyPrax_${VERSION}_x64-setup.exe" "$exe" out/
+          ls -la out
+          (cd out && sha256sum * | sed 's/^/ARTIFACT-SHA256 /') # release.sh compares these with what it downloads
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows
+          path: out/
+          retention-days: 7

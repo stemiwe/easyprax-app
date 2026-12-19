@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Wie sicher ist die Videositzung? · easyPrax</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="doc">
+<article>
+<h1>Wie sicher ist die Videositzung?</h1>
+<p>Kurz: Das Gespräch läuft direkt und verschlüsselt zwischen Ihnen beiden. Niemand sonst kann zusehen, zuhören oder dazukommen, und es wird nichts aufgezeichnet.</p>
+
+<h2>Nur zwei Personen</h2>
+<p>Jeder Raum hat genau zwei Plätze: einen für die Therapeut:in, einen für die Klient:in. Eine dritte Person kann nicht dazukommen. Ist ein Platz besetzt, kommt niemand anderer auf diesen Platz, auch nicht mit demselben Link. Nur wer zuerst da war, kann (etwa nach einem Verbindungsabbruch) mit demselben Gerät zurück.</p>
+<p>Warteraum: Als Klient:in kommen Sie nie von selbst in die Sitzung. Sie warten, bis Ihre Therapeut:in da ist und Sie hereinlässt. Bis dahin geht nichts zwischen Ihnen beiden hin und her, weder Bild noch Ton.</p>
+<p>Die Therapeut:in kann die andere Person jederzeit aus der Sitzung entfernen. Diese kann dann mit ihrem Gerät nicht wieder beitreten.</p>
+
+<h2>Niemand kann sich hineinraten</h2>
+<p>Den Link erstellt nur Ihre Therapeut:in in ihrer Praxissoftware. Er ist digital signiert und nicht zu erraten. Ein veränderter oder ausgedachter Link wird abgewiesen. Jeder Link läuft nach spätestens einem Jahr ab, und Ihre Therapeut:in kann ihn jederzeit durch einen neuen ersetzen. Dann funktioniert der alte nicht mehr.</p>
+<p>Bitte geben Sie Ihren Link nicht weiter: Wer ihn hat, könnte vor Ihnen auf Ihren Platz kommen. Ist der Link in falsche Hände geraten, bitten Sie einfach um einen neuen.</p>
+
+<h2>Ende-zu-Ende verschlüsselt</h2>
+<p>Bild und Ton gehen direkt von Browser zu Browser und sind verschlüsselt (WebRTC mit DTLS-SRTP). Der Schlüssel entsteht nur in Ihren beiden Browsern. Unser Server vermittelt nur den Verbindungsaufbau. Kommt keine direkte Verbindung zustande, leitet er die Daten weiter, kann sie aber nicht entschlüsseln.</p>
+
+<h2>Nichts wird gespeichert</h2>
+<p>Es gibt keine Aufzeichnung, keinen Chatverlauf und kein Zugriffsprotokoll. Der Server schreibt nicht auf, wer wann mit wem gesprochen hat. Gespeichert wird nur das Aussehen der Sitzung (Farbe, Hintergrundbild und Begrüßungstext), das Ihre Therapeut:in auswählt. Der Raumschlüssel steht im Link hinter dem Zeichen „#“ und wird deshalb gar nicht erst an den Server geschickt.</p>
+
+<h2>Der Sicherheitscode</h2>
+<p>Während des Gesprächs können Sie auf „Sicherheitscode vergleichen“ tippen. Beide sehen dann zwölf Ziffern, die aus den Schlüsseln dieses Gesprächs berechnet werden. Lesen Sie einander den Code vor: Ist er auf beiden Seiten gleich, hat niemand die Verbindung unterwegs verändert. Ist er verschieden, legen Sie bitte auf.</p>
+
+<h2>Was Sie selbst tun können</h2>
+<ul>
+<li>Führen Sie das Gespräch an einem Ort, an dem niemand mithört.</li>
+<li>Verwenden Sie einen aktuellen Browser auf einem Gerät, das nur Sie nutzen.</li>
+<li>Bewahren Sie den Link wie einen Schlüssel auf.</li>
+</ul>
+
+<h2>Wo der Dienst läuft</h2>
+<p>Der Server steht in einem Rechenzentrum von Hetzner in Deutschland (EU). Es werden keine Dienste von Google, Microsoft, Zoom oder anderen Anbietern verwendet, und es gibt keine Werbung und kein Tracking.</p>
+
+<p class="back">Diese Seite hat sich in einem eigenen Fenster geöffnet. Sie können sie einfach schließen; die Videositzung läuft weiter.</p>
+</article>
+</body>
+</html>

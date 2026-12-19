@@ -1,0 +1,26 @@
+[Unit]
+Description=EasyPrax meet signalling (WebRTC)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=meet
+EnvironmentFile=/etc/easyprax-meet.env
+ExecStart=/usr/bin/python3 /opt/meet/signaling.py
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=200M
+# themes (colour + background per room): /var/lib/easyprax-meet, passed as STATE_DIRECTORY
+StateDirectory=easyprax-meet
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

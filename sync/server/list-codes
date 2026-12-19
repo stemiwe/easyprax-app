@@ -1,0 +1,5 @@
+#!/bin/sh
+# On meet as root: every access code without its text: created, used (when, for which practice).
+set -eu
+set -a; . /etc/easyprax-sync.env; set +a
+exec runuser -u easyprax-sync -- /opt/easyprax-sync/easyprax-sync list-codes "$@"

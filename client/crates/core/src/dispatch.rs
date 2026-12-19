@@ -1,0 +1,258 @@
+//! One match over every command of `Commands` in `client/src/lib/api.ts`: arguments in as JSON, the result out
+//! in the shape of the TypeScript types.
+
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+
+use crate::blobs;
+use crate::domain::{self, invoice, ListArgs};
+use crate::error::{invalid, Result};
+use crate::util::{b64, unb64};
+use crate::vault;
+use crate::Core;
+
+fn args<T: DeserializeOwned>(value: Value) -> Result<T> {
+    let value = if value.is_null() { json!({}) } else { value };
+    serde_json::from_value(value).or_else(|e| invalid(format!("Ungültige Eingabe ({e}).")))
+}
+
+#[derive(Deserialize)]
+struct Passphrase {
+    #[serde(default)]
+    passphrase: String,
+}
+
+#[derive(Deserialize)]
+struct ChangePassphrase {
+    #[serde(default)]
+    old: String,
+    #[serde(default)]
+    new: String,
+}
+
+#[derive(Deserialize)]
+struct Answers {
+    #[serde(default)]
+    answers: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct Minutes {
+    minutes: i64,
+}
+
+#[derive(Deserialize)]
+struct TypeId {
+    #[serde(rename = "type")]
+    rtype: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    fields: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct EditInvoice {
+    id: String,
+    #[serde(default)]
+    fields: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct Id {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct BlobPut {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    mime: String,
+    #[serde(default)]
+    data: String,
+    /// "file" = an attachment of a client or session (up to 20 MB); otherwise an image (5 MB).
+    #[serde(default)]
+    purpose: String,
+}
+
+#[derive(Deserialize)]
+struct Export {
+    id: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    encrypted: bool,
+}
+
+#[derive(Deserialize)]
+struct ClientId {
+    client_id: String,
+}
+
+#[derive(Deserialize)]
+struct To {
+    #[serde(default)]
+    to: String,
+}
+
+#[derive(Deserialize)]
+struct ServerUrl {
+    #[serde(default)]
+    server_url: String,
+    /// One-time access code; only used the first time a new practice goes to a server that requires one.
+    #[serde(default)]
+    access_code: String,
+}
+
+#[derive(Deserialize)]
+struct Rename {
+    id: String,
+    #[serde(default)]
+    label: String,
+}
+
+#[derive(Deserialize)]
+struct Accept {
+    #[serde(default)]
+    accept: bool,
+}
+
+#[derive(Deserialize)]
+struct RecoveryKeyText {
+    #[serde(default)]
+    recovery_key: String,
+}
+
+pub(crate) fn dispatch(core: &Core, cmd: &str, a: Value) -> Result<Value> {
+    match cmd {
+        // ---- state and vault ----
+        "app_state" => Ok(core.app_state()),
+        "setup_begin" => core.setup_begin(args(a)?),
+        "setup_info" => core.setup_info(),
+        "setup_recovery_sheet" => core.setup_recovery_sheet(),
+        "setup_confirm" => core.setup_confirm(&args::<Answers>(a)?.answers),
+        "setup_cancel" => core.setup_cancel(),
+        "unlock" => core.unlock(&args::<Passphrase>(a)?.passphrase),
+        "lock" => core.lock(),
+        "change_passphrase" => {
+            let a: ChangePassphrase = args(a)?;
+            core.change_passphrase(&a.old, &a.new)
+        }
+        "passphrase_strength" => Ok(serde_json::to_value(vault::strength(&args::<Passphrase>(a)?.passphrase))?),
+        "set_auto_lock" => core.set_auto_lock(args::<Minutes>(a)?.minutes),
+        "touch" => core.touch(),
+
+        // ---- records ----
+        "list" => {
+            let a: ListArgs = args(a)?;
+            core.read(|ctx| domain::list(ctx, &a))
+        }
+        "get" => {
+            let a: TypeId = args(a)?;
+            core.read(|ctx| domain::get(ctx, &a.rtype, a.id.as_deref()))
+        }
+        "save" => {
+            let a: TypeId = args(a)?;
+            core.write(|ctx| domain::save(ctx, &a.rtype, a.id.as_deref(), &a.fields))
+        }
+        "remove" => {
+            let a: TypeId = args(a)?;
+            let Some(id) = a.id.as_deref().filter(|i| !i.is_empty()) else { return invalid("Die Kennung des Eintrags fehlt.") };
+            core.write(|ctx| domain::remove(ctx, &a.rtype, id))
+        }
+        "blob_put" => {
+            let a: BlobPut = args(a)?;
+            let Some(data) = unb64(&a.data) else { return invalid("Die Datei ließ sich nicht lesen.") };
+            let max = if a.purpose == "file" { blobs::MAX_FILE_BYTES } else { blobs::MAX_UPLOAD_BYTES };
+            core.write(|ctx| Ok(blobs::public_ref(&blobs::put_upload(ctx.conn(), ctx.data_dir, a.name.trim(), a.mime.trim(), &data, max)?)))
+        }
+        "blob_get" => {
+            let (bytes, reference) = core.blob_bytes(&args::<Id>(a)?.id)?;
+            Ok(json!({
+                "data": b64(&bytes),
+                "mime": reference.get("mime").and_then(Value::as_str).unwrap_or(""),
+                "name": reference.get("name").and_then(Value::as_str).unwrap_or(""),
+            }))
+        }
+
+        // ---- data import ----
+        "import_preview" => core.import_preview(&args(a)?),
+        "import_run" => core.import_run(&args(a)?),
+        "import_word_folder" => core.import_word_folder(&args(a)?),
+        "import_word_preview" => core.import_word_preview(&args(a)?),
+        "import_word_run" => core.import_word_run(&args(a)?),
+        "payment_preview" => core.payment_preview(&args(a)?),
+        "payment_run" => core.payment_run(&args(a)?),
+        "delete_all_data" => core.delete_all_data(&args(a)?),
+
+        "client_destroy" => core.client_destroy(&args(a)?),
+
+        // ---- invoices ----
+        "invoice_defaults" => {
+            let a: invoice::DefaultsArgs = args(a)?;
+            core.read(|ctx| Ok(serde_json::to_value(invoice::defaults(ctx, &a)?)?))
+        }
+        "invoice_pdf" => core.invoice_pdf(&args::<Id>(a)?.id),
+        "invoice_mail_preview" => {
+            let a: Id = args(a)?;
+            core.read(|ctx| crate::invoices::mail_preview(ctx, &a.id))
+        }
+        "invoice_edit" => {
+            let a: EditInvoice = args(a)?;
+            core.invoice_edit(&a.id, &a.fields)
+        }
+        "invoice_finalize" => core.invoice_finalize(&args::<Id>(a)?.id),
+        "invoice_send" => core.invoice_send(&args(a)?),
+        "invoice_mail_open" => core.invoice_mail_open(&args(a)?),
+        "invoice_set_paid" => {
+            let a: invoice::PaidArgs = args(a)?;
+            core.write(|ctx| Ok(Value::Object(invoice::set_paid(ctx, &a)?)))
+        }
+        "invoice_export" => {
+            let a: Export = args(a)?;
+            core.invoice_export(&a.id, &a.path, a.encrypted)
+        }
+        "file_export" => {
+            let a: Export = args(a)?;
+            core.file_export(&a.id, &a.path)
+        }
+        // ---- session notes of a client (PDF) ----
+        "client_notes_pdf" => core.client_notes_pdf(&args(a)?),
+        "client_notes_export" => core.client_notes_export(&args(a)?),
+        // ---- letters: Zeitbestätigung of a session, information for the client (encrypted ZIP by mail) ----
+        "session_time_confirmation" => core.session_time_confirmation(&args(a)?),
+        "client_info_pdf" => core.client_info_pdf(&args(a)?),
+        "client_info_send" => core.client_info_send(&args(a)?),
+        "client_info_mail_open" => core.client_info_mail_open(&args(a)?),
+        "copy_invoice_password" => core.copy_invoice_password(&args::<ClientId>(a)?.client_id),
+        "smtp_test" => core.smtp_test(&args::<To>(a)?.to),
+
+        // ---- sync and devices ----
+        "sync_status" => core.sync_status(),
+        "sync_configure" => {
+            let a = args::<ServerUrl>(a)?;
+            core.sync_configure(&a.server_url, &a.access_code)
+        }
+        "sync_now" => core.sync_now(),
+        "devices" => core.devices(),
+        "device_rename" => {
+            let a: Rename = args(a)?;
+            core.device_rename(&a.id, &a.label)
+        }
+        "pairing_start" => core.pairing_start(),
+        "pairing_state" => core.pairing_state(),
+        "pairing_confirm" => core.pairing_confirm(args::<Accept>(a)?.accept),
+        "pairing_cancel" => core.pairing_cancel(),
+        "pairing_join" => core.pairing_join(args(a)?),
+        "recover" => core.recover(args(a)?),
+        "recovery_key_check" => Ok(crate::setup::recovery_key_check(&args::<RecoveryKeyText>(a)?.recovery_key)),
+
+        // ---- device security ----
+        "disk_check" => core.disk_check(false),
+        "disk_check_ack" => core.disk_check(true),
+
+        _ => invalid(format!("Unbekannter Befehl: {cmd}")),
+    }
+}

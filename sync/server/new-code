@@ -1,0 +1,5 @@
+#!/bin/sh
+# On meet as root: fresh one-time access codes for creating a practice ([--count n]); only their hashes are stored, so note them now.
+set -eu
+set -a; . /etc/easyprax-sync.env; set +a
+exec runuser -u easyprax-sync -- /opt/easyprax-sync/easyprax-sync new-code "$@"

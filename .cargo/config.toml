@@ -1,0 +1,16 @@
+# whisper.cpp (crate easyprax-speech) reads GGML_* variables as CMake options. Never build for the build
+# machine's own CPU (GGML_NATIVE would add -march=native and crash on older laptops); a fixed x86-64 baseline
+# instead: AVX2 + FMA + F16C (Intel Haswell / AMD Zen and newer, i.e. any laptop from ~2015 on).
+# The same set for Linux and the Windows cross build (cross builds otherwise get no SIMD at all).
+[env]
+GGML_NATIVE = "OFF"
+GGML_SSE42 = "ON"
+GGML_AVX = "ON"
+GGML_AVX2 = "ON"
+GGML_BMI2 = "ON"
+GGML_FMA = "ON"
+GGML_F16C = "ON"
+# ggml names its static libraries without "lib" on Windows (ggml.a), which rustc's `-l static=ggml` does not find
+# in the mingw cross build; the language-specific prefix wins over ggml's setting. No effect on Linux.
+CMAKE_STATIC_LIBRARY_PREFIX_C = "lib"
+CMAKE_STATIC_LIBRARY_PREFIX_CXX = "lib"

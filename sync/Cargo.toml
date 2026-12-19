@@ -1,0 +1,30 @@
+[package]
+name = "easyprax-sync"
+description = "easyPrax 2 sync server: stores ciphertext only (docs/e2e-design.md section 6)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "easyprax_sync"
+path = "src/lib.rs"
+
+[[bin]]
+name = "easyprax-sync"
+path = "src/main.rs"
+
+[dependencies]
+easyprax-proto = { path = "../client/crates/proto" }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "signal", "sync", "time", "macros"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+subtle = "2.6.1"
+getrandom = "0.4.3"
+
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }
+ureq = { version = "3.5.2", default-features = false, features = ["json"] }

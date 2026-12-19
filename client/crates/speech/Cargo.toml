@@ -1,0 +1,23 @@
+[package]
+name = "easyprax-speech"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "easyPrax 2 dictation: microphone capture and whisper.cpp transcription, fully on the device"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1.9"
+sha2 = "0.10"
+# whisper.cpp (vendored, built with CMake; CPU only, no OpenMP). Build needs cmake + a C++ compiler.
+whisper-rs = "0.16"
+# Native microphone capture: ALSA on Linux (libasound), WASAPI on Windows.
+cpal = "0.18"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+tempfile = "3"

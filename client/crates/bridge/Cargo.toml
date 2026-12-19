@@ -1,0 +1,12 @@
+[package]
+name = "easyprax-bridge"
+description = "Development only: the core behind plain HTTP on localhost, so the UI can be driven in a browser test. Never shipped."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+easyprax-core = { path = "../core" }
+serde_json = "1"
+tiny_http = "0.12"

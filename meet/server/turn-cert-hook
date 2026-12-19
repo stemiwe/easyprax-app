@@ -1,0 +1,6 @@
+#!/bin/sh
+# certbot deploy hook: give coturn its own copy of the cert, then reload it.
+install -d -m 750 -o root -g turnserver /etc/turnserver
+install -m 640 -o root -g turnserver /etc/letsencrypt/live/meet.easyprax.at/fullchain.pem /etc/turnserver/fullchain.pem
+install -m 640 -o root -g turnserver /etc/letsencrypt/live/meet.easyprax.at/privkey.pem /etc/turnserver/privkey.pem
+systemctl restart coturn

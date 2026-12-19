@@ -1,0 +1,25 @@
+[package]
+name = "easyprax-proto"
+description = "easyPrax 2 protocol: ids, keys, envelopes, device registry and wire types (no I/O)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+ciborium = "0.2.2"
+ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
+getrandom = "0.4.3"
+hkdf = "0.13.0"
+hmac = "0.13.0"
+hpke = { version = "0.15.1", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+subtle = "2.6.1"
+thiserror = "2.0.21"
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+zstd = "0.14.4"

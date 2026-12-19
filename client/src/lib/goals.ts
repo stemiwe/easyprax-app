@@ -1,0 +1,93 @@
+// Goal counters of the optional modules "Supervisionen" and "Ausbildungen" (0.3), for the dashboard cards: pure
+// functions on the record lists, so they are tested without a page. Hours and ECTS have two decimals at most;
+// sums are made in hundredths, so 1,1 + 2,2 is exactly 3,3.
+import type { Supervision, Training } from "./api";
+import { formatDate, today } from "./format";
+import { formatUnits, unitsHundredths } from "./units";
+
+export type SupervisionPeriod = "year" | "training";
+
+export interface SupervisionCount {
+  /** Hours counted so far. */
+  done: number;
+  /** Hours needed; null = no counter was asked for. */
+  needed: number | null;
+  /** 0–100, for the bar. */
+  percent: number;
+  reached: boolean;
+  /** "12,5 von 50 Stunden" (or "12,5 Stunden" without a goal). */
+  label: string;
+  /** "in diesem Jahr (2026)" / "während der Ausbildung unter Supervision". */
+  period: string;
+}
+
+const sum = (values: (number | null | undefined)[]): number => values.reduce<number>((a, v) => a + (v ? unitsHundredths(v) : 0), 0) / 100;
+const percentOf = (done: number, needed: number | null): number => (needed && needed > 0 ? Math.max(0, Math.min(100, Math.floor((done / needed) * 100))) : 0);
+const hours = (n: number) => `${formatUnits(n)} ${unitsHundredths(n) === 100 ? "Stunde" : "Stunden"}`;
+
+/** "pro Jahr" counts the calendar year of `now`; "training" counts every recorded hour. */
+export function supervisionCount(items: Supervision[], needed: number | null, period: SupervisionPeriod, now: string = today()): SupervisionCount {
+  const year = now.slice(0, 4);
+  const counted = period === "year" ? items.filter((s) => s.date.startsWith(year)) : items;
+  const done = sum(counted.map((s) => s.hours));
+  const target = needed && needed > 0 ? needed : null;
+  return {
+    done, needed: target, percent: percentOf(done, target), reached: target !== null && unitsHundredths(done) >= unitsHundredths(target),
+    label: target === null ? hours(done) : `${formatUnits(done)} von ${formatUnits(target)} Stunden`,
+    period: period === "year" ? `in diesem Jahr (${year})` : "während der Ausbildung unter Supervision",
+  };
+}
+
+export interface TrainingCount {
+  count: number;
+  needed: number | null;
+  until: string | null;
+  /** ECTS of the counted trainings. */
+  ects: number;
+  percent: number;
+  reached: boolean;
+  /** The due date has passed. */
+  expired: boolean;
+  /** Whole days until the due date (negative once passed); null without a date. */
+  daysLeft: number | null;
+  /** "2 von 4 Ausbildungen bis 30.06.2027" (or "2 Ausbildungen" without a goal). */
+  label: string;
+  /** "Frist abgelaufen: 3 von 4 Ausbildungen am 30.06.2026 – es fehlen 1." / "Ziel erreicht" / "". */
+  state: string;
+  /** "ok" | "warn" | "err" | "": the colour of the state. */
+  tone: "ok" | "warn" | "err" | "";
+}
+
+/** Whole days from `from` to `to` (both YYYY-MM-DD). */
+export function daysBetween(from: string, to: string): number {
+  return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000);
+}
+
+/** Trainings dated from `from` (inclusive, empty = all) up to `until` (inclusive) count; later ones are for the next goal. */
+export function trainingCount(items: Training[], needed: number | null, until: string | null, from: string | null, now: string = today()): TrainingCount {
+  const counted = items.filter((t) => (!from || t.date >= from) && (!until || t.date <= until));
+  const count = counted.length;
+  const target = needed && needed > 0 ? needed : null;
+  const reached = target !== null && count >= target;
+  const expired = !!until && now > until;
+  const daysLeft = until ? daysBetween(now, until) : null;
+  const unit = (n: number) => (n === 1 ? "Ausbildung" : "Ausbildungen");
+  const label = target === null ? `${count} ${unit(count)}` : `${count} von ${target} ${unit(target)}${until ? ` bis ${formatDate(until)}` : ""}`;
+  let state = "", tone: TrainingCount["tone"] = "";
+  if (target !== null) {
+    if (reached) { state = "Ziel erreicht"; tone = "ok"; }
+    else if (expired) { state = `Frist abgelaufen am ${formatDate(until!)}: es fehlen ${target - count}`; tone = "err"; }
+    else if (daysLeft !== null) { state = daysLeft === 0 ? "Frist endet heute" : `noch ${daysLeft} ${daysLeft === 1 ? "Tag" : "Tage"}`; tone = daysLeft <= 90 ? "warn" : ""; }
+  }
+  return { count, needed: target, until, ects: sum(counted.map((t) => t.ects)), percent: percentOf(count, target), reached, expired, daysLeft, label, state, tone };
+}
+
+/** Sum of hours / ECTS of any list, exactly. */
+export const sumUnits = sum;
+
+/** The supervisors named so far, for the suggestions in the form: most used first, then alphabetically. */
+export function supervisorNames(items: Supervision[]): string[] {
+  const used = new Map<string, number>();
+  for (const s of items) { const n = s.supervisor.trim(); if (n) used.set(n, (used.get(n) ?? 0) + 1); }
+  return [...used.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "de")).map(([n]) => n);
+}
