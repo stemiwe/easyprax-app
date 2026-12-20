@@ -14,7 +14,7 @@ const context = await browser.newContext({ viewport: { width: 1440, height: 900 
 // help boxes off: the pictures show the app, not its explanations
 await context.addInitScript(() => localStorage.setItem("easyprax.look", JSON.stringify({ help: false })));
 // no guided tour in the scripts (it would cover the pages they click through)
-await context.addInitScript(() => { try { localStorage.setItem("easyprax.tour", "off"); } catch { /* opaque origin */ } });
+await context.addInitScript(() => { try { localStorage.setItem("easyprax.tour", "off"); localStorage.setItem("easyprax.terms", JSON.stringify({ version: "9999-12-31", at: new Date().toISOString() })); } catch { /* opaque origin */ } });
 const page = await context.newPage();
 const shot = async (name) => { await page.mouse.move(0, 899); await page.waitForTimeout(900); await page.screenshot({ path: join(out, `${name}.png`) }); console.log(name); };
 const go = async (path) => { await page.evaluate((p) => { location.hash = p; }, path); await page.waitForTimeout(700); await page.evaluate(() => window.scrollTo(0, 0)); };

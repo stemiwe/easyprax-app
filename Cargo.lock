@@ -1476,7 +1476,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "easyprax-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "easyprax-core",
  "easyprax-speech",
@@ -1491,7 +1491,7 @@ dependencies = [
 
 [[package]]
 name = "easyprax-bridge"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "easyprax-core",
  "serde_json",
@@ -1500,7 +1500,7 @@ dependencies = [
 
 [[package]]
 name = "easyprax-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "easyprax-docs"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "getrandom 0.4.3",
  "lettre",
@@ -1542,7 +1542,7 @@ dependencies = [
 
 [[package]]
 name = "easyprax-platform"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1550,7 +1550,7 @@ dependencies = [
 
 [[package]]
 name = "easyprax-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",
@@ -1572,7 +1572,7 @@ dependencies = [
 
 [[package]]
 name = "easyprax-speech"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cpal",
  "reqwest",
@@ -1588,7 +1588,7 @@ dependencies = [
 
 [[package]]
 name = "easyprax-sync"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "axum",
  "easyprax-proto",

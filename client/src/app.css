@@ -172,6 +172,9 @@ th button.sort[data-dir=desc]::after { content: " ▼"; opacity: 1; }
 .card.login .btn.block { display: block; width: 100%; margin-top: 8px; padding: 9px 14px; text-align: center; }
 .brand-login { text-align: center; font-weight: 700; font-size: 1.1rem; color: var(--accent); margin: 0 0 4px; }
 .brand-login img { width: 56px; height: 56px; }
+.termsbox { max-height: 50vh; overflow-y: auto; margin: 12px 0; padding: 4px 12px; border: 1px solid var(--line); border-radius: 6px; }
+.terms h3 { margin: 12px 0 4px; font-size: 1rem; }
+.terms ul { margin: 0 0 8px; padding-left: 20px; }
 .choices { display: grid; gap: 10px; margin: 16px 0 4px; }
 .choices button { text-align: left; background: var(--card); border: 2px solid var(--line); border-radius: 12px; padding: 12px 14px; cursor: pointer; }
 .choices button:hover, .choices button:focus-visible { border-color: var(--accent); }

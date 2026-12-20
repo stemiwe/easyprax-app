@@ -6,7 +6,7 @@ default-members = ["client/crates/proto", "client/crates/docs", "client/crates/p
 members = ["client/crates/proto", "client/crates/docs", "client/crates/platform", "client/crates/core", "client/crates/speech", "client/crates/bridge", "client/src-tauri", "sync"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 publish = false

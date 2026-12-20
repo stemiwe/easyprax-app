@@ -5,6 +5,9 @@
   import { call } from "../lib/api";
   import { errorText, term, toast } from "../lib/state.svelte";
   import { restartTour } from "../lib/tour.svelte";
+  import { acceptedAt } from "../lib/terms";
+  import { formatDateTime } from "../lib/format";
+  import TermsText from "../lib/components/TermsText.svelte";
 
   const SECTIONS: [id: string, title: string][] = [
     ["start", "Erste Schritte"],
@@ -18,6 +21,7 @@
     ["oberflaeche", "Oberfläche (Farben, Darkmode, Hilfetexte)"],
     ["sicherheit", "Sicherheit und Datenschutz"],
     ["faq", "Häufige Fragen"],
+    ["nutzungsbedingungen", "Nutzungsbedingungen"],
   ];
 
   // The shell hands the fixed address to the mail program (a plain mailto link does nothing in the app window).
@@ -501,6 +505,15 @@
   <h3>Wo sehe ich, was ein Update bringt?</h3>
   <ul><li>Einstellungen → Über: „Nach Updates suchen“, dann „Was ist neu?“.</li></ul>
   <p class="muted">Weiter zu <a href={href("/einstellungen/praxis")}>Einstellungen</a>.</p>
+</section>
+
+<section class="card help" id="hilfe-nutzungsbedingungen">
+  <h2>Nutzungsbedingungen</h2>
+  <ul>
+    <li>Auf diesem Gerät zugestimmt am {formatDateTime(acceptedAt())}.</li>
+    <li>Neue Fassungen zeigt easyPrax beim Start zur Zustimmung an.</li>
+  </ul>
+  <TermsText />
 </section>
 
 <style>

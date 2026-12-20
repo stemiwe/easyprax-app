@@ -34,7 +34,7 @@ const url = `http://127.0.0.1:${server.address().port}${BASE}`;
 const browser = await chromium.launch({ executablePath: chrome, headless: true });
 const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "de-AT" });
 // no guided tour in the scripts (it would cover the pages they click through)
-await context.addInitScript(() => { try { localStorage.setItem("easyprax.tour", "off"); } catch { /* opaque origin */ } });
+await context.addInitScript(() => { try { localStorage.setItem("easyprax.tour", "off"); localStorage.setItem("easyprax.terms", JSON.stringify({ version: "9999-12-31", at: new Date().toISOString() })); } catch { /* opaque origin */ } });
 const page = await context.newPage();
 const problems = [];
 page.on("console", (m) => { if (m.type() === "error" || /Content Security Policy/i.test(m.text())) problems.push(`console: ${m.text()}`); });
@@ -48,6 +48,24 @@ const text = (t) => page.getByText(t, { exact: false }).first();
 const step = (msg) => console.log(`· ${msg}`);
 
 try {
+  // ---- Nutzungsbedingungen: a fresh device sees them first and gets on only after ticking the box ----
+  {
+    const fresh = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "de-AT" });
+    const p = await fresh.newPage();
+    await p.goto(url);
+    await p.getByRole("heading", { name: "Nutzungsbedingungen" }).waitFor();
+    const go = p.getByRole("button", { name: "Zustimmen und weiter" });
+    if (!(await go.isDisabled())) throw new Error("terms: button enabled before the box is ticked");
+    await p.screenshot({ path: join(out, "00-terms.png"), fullPage: true });
+    await p.getByLabel(/stimme ihnen zu/).check();
+    await go.click();
+    await p.getByText("Willkommen").first().waitFor();
+    await p.reload();
+    await p.getByText("Willkommen").first().waitFor();
+    await fresh.close();
+    step("terms gate, accept, remembered");
+  }
+
   // ---- first start and setup ----
   await page.goto(url);
   await text("Willkommen").waitFor();

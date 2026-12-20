@@ -11,8 +11,12 @@
   import Start from "./routes/Start.svelte";
   import Unlock from "./routes/Unlock.svelte";
   import Main from "./routes/Main.svelte";
+  import Terms from "./routes/Terms.svelte";
+  import { acceptedAt } from "./lib/terms";
 
   const stage = $derived(app.state?.stage);
+  // Nutzungsbedingungen first, on every device, before setup, unlock or anything else (lib/terms.ts).
+  let termsOk = $state(acceptedAt() !== "");
 
   onMount(() => {
     void refreshState();
@@ -47,6 +51,8 @@
 {:else if !app.state}
   <main><div class="card login"><p class="msg error" role="alert">Der Kern der Anwendung antwortet nicht.</p>
     <button type="button" class="btn block" onclick={() => refreshState()}>Noch einmal versuchen</button></div></main>
+{:else if !termsOk}
+  <Terms onaccept={() => (termsOk = true)} />
 {:else if stage === "new" || stage === "setup_pending"}
   <Start />
 {:else if stage === "locked"}

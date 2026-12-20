@@ -95,7 +95,7 @@ const expected = new Set(); // error codes of the core that the current step pro
 async function device(name, port) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "de-AT" });
   // no guided tour in the scripts (it would cover the pages they click through)
-  await context.addInitScript(() => { try { localStorage.setItem("easyprax.tour", "off"); } catch { /* opaque origin */ } });
+  await context.addInitScript(() => { try { localStorage.setItem("easyprax.tour", "off"); localStorage.setItem("easyprax.terms", JSON.stringify({ version: "9999-12-31", at: new Date().toISOString() })); } catch { /* opaque origin */ } });
   const page = await context.newPage();
   const base = `${origin}${BASE}${port === pA ? "" : `?bridge=${port}`}`;
   page.on("console", (m) => { if (m.type() === "error" || /Content Security Policy/i.test(m.text())) problems.push(`${name} console: ${m.text()}`); });
