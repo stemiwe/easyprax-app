@@ -265,7 +265,7 @@ mod tests {
             device: DeviceKeys::generate(),
             ring: KeyRing::new(pk.clone()),
             pk,
-            batch: ChangeBatch { changes: (0..5).map(|n| sample_change(n, "Maria Muster")).collect() },
+            batch: ChangeBatch { changes: (0..5).map(|n| sample_change(n, "Maria Muster")).collect(), seen: Default::default() },
         }
     }
 
@@ -327,7 +327,7 @@ mod tests {
         // Incompressible payloads of growing size.
         for size in [0usize, 1, 100, 3000, 3900, 3960, 3970, 4000, 4096, 5000, 8000, 8192, 20_000, 70_000, 300_000, 1_000_000] {
             let noise: Vec<u8> = (0..size).flat_map(|_| crypto::random::<1>()).collect();
-            let batch = ChangeBatch { changes: vec![sample_change(1, &crate::b64::encode(&noise[..noise.len() * 3 / 4]))] };
+            let batch = ChangeBatch { changes: vec![sample_change(1, &crate::b64::encode(&noise[..noise.len() * 3 / 4]))], seen: Default::default() };
             let env = seal(&batch, f.practice, &f.device, 1, &f.pk).unwrap();
             let stored = env.stored_size();
             assert!(stored.is_power_of_two() && (4096..=MAX_ENVELOPE_BYTES).contains(&stored), "{size} -> {stored}");
@@ -339,7 +339,7 @@ mod tests {
         assert_eq!(*seen.first().unwrap(), 4096);
         // A batch at the size limit still fits (base64 of noise compresses to about 3/4).
         let noise: Vec<u8> = (0..780_000).flat_map(|_| crypto::random::<1>()).collect();
-        let max = ChangeBatch { changes: vec![sample_change(1, &crate::b64::encode(&noise))] };
+        let max = ChangeBatch { changes: vec![sample_change(1, &crate::b64::encode(&noise))], seen: Default::default() };
         assert!(max.to_cbor().unwrap().len() > 1_000_000);
         let stored = seal(&max, f.practice, &f.device, 1, &f.pk).unwrap().stored_size();
         assert!(stored == 1024 * 1024 || stored == MAX_ENVELOPE_BYTES, "{stored}");

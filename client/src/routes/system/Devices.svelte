@@ -3,11 +3,12 @@
   import { onDestroy } from "svelte";
   import type { Device, PairingOffer, PairingState } from "../../lib/api";
   import { formatDate } from "../../lib/format";
-  import { GROUP_LENGTH, normalizeKeyText } from "../../lib/recovery";
+  import { GROUP_LENGTH, RECOVERY_GROUPS, joinGroups, normalizeKeyText } from "../../lib/recovery";
   import { href } from "../../lib/router.svelte";
   import { app, core, errorText, refreshSync, toast } from "../../lib/state.svelte";
   import Dialog from "../../lib/components/Dialog.svelte";
   import Hint from "../../lib/components/Hint.svelte";
+  import KeyGroups from "../../lib/components/KeyGroups.svelte";
 
   let loading = $state(true);
   let busy = $state(false);
@@ -15,6 +16,14 @@
   let devices = $state<Device[]>([]);
   let renaming = $state("");
   let label = $state("");
+
+  // Revoke device / rotate practice key dialogs
+  let revokeTarget = $state<Device | null>(null);
+  let revokeOpen = $state(false);
+  let rotateOpen = $state(false);
+  let rkGroups = $state<string[]>([]);
+  let rkStatus = $state<"incomplete" | "bad" | "checksum" | "ok">("incomplete");
+  let rotError = $state("");
 
   let pairOpen = $state(false);
   let offer = $state<PairingOffer | null>(null);
@@ -119,6 +128,50 @@
     await Promise.all([loadAll(), refreshSync()]);
   }
 
+  function openRevoke(d: Device): void {
+    revokeTarget = d; rkGroups = []; rkStatus = "incomplete"; rotError = ""; revokeOpen = true;
+  }
+
+  function openRotate(): void {
+    rkGroups = []; rkStatus = "incomplete"; rotError = ""; rotateOpen = true;
+  }
+
+  async function confirmRevoke(ev: SubmitEvent): Promise<void> {
+    ev.preventDefault();
+    if (busy || !revokeTarget || rkStatus !== "ok") return;
+    busy = true; rotError = "";
+    const key = joinGroups(rkGroups);
+    try {
+      const res = await core("device_revoke", { id: revokeTarget.id, recovery_key: key });
+      rkGroups = [];
+      revokeOpen = false;
+      toast(`Gerät entfernt. Praxisschlüssel auf Epoche ${res.epoch} erneuert.`);
+      await Promise.all([loadAll(), refreshSync()]);
+    } catch (e) {
+      rotError = errorText(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function confirmRotate(ev: SubmitEvent): Promise<void> {
+    ev.preventDefault();
+    if (busy || rkStatus !== "ok") return;
+    busy = true; rotError = "";
+    const key = joinGroups(rkGroups);
+    try {
+      const res = await core("rotate_key", { recovery_key: key });
+      rkGroups = [];
+      rotateOpen = false;
+      toast(`Praxisschlüssel auf Epoche ${res.epoch} erneuert.`);
+      await Promise.all([loadAll(), refreshSync()]);
+    } catch (e) {
+      rotError = errorText(e);
+    } finally {
+      busy = false;
+    }
+  }
+
   $effect(() => {
     // Closing the dialog while a pairing waits ends it.
     if (!pairOpen && offer) {
@@ -152,15 +205,55 @@
             <td data-label="Rolle">{d.role === "admin" ? "Verwaltung" : "Mitglied"}</td>
             <td class="num" data-label="Version">{d.version || "vor 0.3"}{#if d.outdated} <span class="tag warn">bitte aktualisieren</span>{/if}</td>
             <td class="num" data-label="hinzugefügt">{formatDate(d.added_at)}</td>
-            <td>{#if renaming !== d.id && !d.revoked}<button type="button" class="link" onclick={() => { renaming = d.id; label = d.label; }}>umbenennen</button>{/if}</td>
+            <td>{#if renaming !== d.id && !d.revoked}
+              <button type="button" class="link" onclick={() => { renaming = d.id; label = d.label; }}>umbenennen</button>
+              {#if !d.this_device} · <button type="button" class="link danger" onclick={() => openRevoke(d)}>entfernen</button>{/if}
+            {/if}</td>
           </tr>
         {:else}<tr><td colspan="5" class="muted">Keine Geräte.</td></tr>{/each}
       </tbody>
     </table>
   {/if}
-  <div class="actions"><button type="button" class="btn" class:busy disabled={busy} onclick={startPairing}>Gerät hinzufügen</button></div>
+  {#if app.sync?.epoch}<p class="muted">Praxisschlüssel: Epoche {app.sync.epoch}</p>{/if}
+  <div class="actions">
+    <button type="button" class="btn" class:busy disabled={busy} onclick={startPairing}>Gerät hinzufügen</button>
+    <button type="button" class="btn secondary" disabled={busy} onclick={openRotate}>Praxisschlüssel erneuern …</button>
+  </div>
   </fieldset>
 </div>
+
+<Dialog bind:open={revokeOpen} title={revokeTarget ? `Gerät „${revokeTarget.label}“ entfernen` : "Gerät entfernen"}>
+  {#if rotError}<p class="msg error" role="alert">{rotError}</p>{/if}
+  <div class="msg warning" role="note">
+    Das Gerät verliert sofort den Zugang zum Sync-Server und erhält den neuen Praxisschlüssel nicht mehr.
+    <strong>Daten, die bereits auf dem Gerät gespeichert sind, bleiben dort</strong> – der Schlüsselwechsel schützt alle zukünftigen Daten.
+  </div>
+  <form onsubmit={confirmRevoke}>
+    <fieldset class="plain"><legend>Wiederherstellungsschlüssel (14 Gruppen)</legend>
+      <small class="muted fhelp">Nötig, damit Ihr gedrucktes Wiederherstellungsblatt auch den neuen Praxisschlüssel öffnen kann.</small>
+      <KeyGroups bind:groups={rkGroups} bind:status={rkStatus} count={RECOVERY_GROUPS} check prefix="rev-rk" disabled={busy} />
+    </fieldset>
+    <div class="actions gap">
+      <button class="btn danger" class:busy disabled={busy || rkStatus !== "ok"}>Gerät entfernen & Schlüssel erneuern</button>
+      <button type="button" class="btn secondary" onclick={() => (revokeOpen = false)}>Abbrechen</button>
+    </div>
+  </form>
+</Dialog>
+
+<Dialog bind:open={rotateOpen} title="Praxisschlüssel erneuern">
+  {#if rotError}<p class="msg error" role="alert">{rotError}</p>{/if}
+  <p>Erzeugt einen neuen Praxisschlüssel (nächste Epoche) für alle aktiven Geräte. Bestehende Daten bleiben lesbar; neue Änderungen werden mit dem neuen Schlüssel verschlüsselt.</p>
+  <form onsubmit={confirmRotate}>
+    <fieldset class="plain"><legend>Wiederherstellungsschlüssel (14 Gruppen)</legend>
+      <small class="muted fhelp">Nötig, damit Ihr Wiederherstellungsblatt auch den neuen Praxisschlüssel öffnen kann.</small>
+      <KeyGroups bind:groups={rkGroups} bind:status={rkStatus} count={RECOVERY_GROUPS} check prefix="rot-rk" disabled={busy} />
+    </fieldset>
+    <div class="actions gap">
+      <button class="btn" class:busy disabled={busy || rkStatus !== "ok"}>Schlüssel erneuern</button>
+      <button type="button" class="btn secondary" onclick={() => (rotateOpen = false)}>Abbrechen</button>
+    </div>
+  </form>
+</Dialog>
 
 <Dialog bind:open={pairOpen} title="Gerät hinzufügen">
   {#if pairError}<p class="msg error" role="alert">{pairError}</p>{/if}

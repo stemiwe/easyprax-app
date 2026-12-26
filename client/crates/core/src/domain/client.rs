@@ -55,6 +55,9 @@ pub(crate) struct Client {
     pub(crate) medical_seen: bool,
     /// "Informationen für Klient:in": free text that can be mailed as a password-protected ZIP (`client_info`).
     pub(crate) client_info: String,
+    /// Personal video room id (meet.easyprax.at v2) and its ISO expiry; managed via `video_client_*`.
+    pub(crate) meet_room: String,
+    pub(crate) meet_expires: Option<String>,
     pub(crate) created_at: String,
 }
 
@@ -370,9 +373,11 @@ impl ClientView {
         Ok(Self { practice, templates: settings::templates(ctx)?, session_counts, sittings, first_sessions, last_dates, last_invoices, shorts })
     }
 
-    pub(crate) fn out(&self, id: &str, client: &Client) -> Result<Map<String, Value>> {
+    pub(crate) fn out(&self, ctx: &Ctx, id: &str, client: &Client) -> Result<Map<String, Value>> {
         let mut map = out(id, client)?;
         map.remove("ended_on");
+        map.remove("meet_room");
+        map.remove("meet_expires");
         map.insert("closed".into(), json!(client.is_closed()));
         map.insert("files".into(), super::files_out(&client.files));
         map.insert("medical_files".into(), super::files_out(&client.medical_files));
@@ -393,6 +398,7 @@ impl ClientView {
         let short = client.short();
         map.insert("kuerzel".into(), json!(short));
         map.insert("kuerzel_duplicate".into(), json!(self.shorts.get(&crate::import::norm(&short)).copied().unwrap_or(0) > 1));
+        map.insert("video_links".into(), json!(crate::video::client_links(ctx, client)?));
         Ok(map)
     }
 
@@ -413,7 +419,7 @@ impl ClientView {
 }
 
 pub(crate) fn get(ctx: &Ctx, id: &str) -> Result<Map<String, Value>> {
-    ClientView::load(ctx)?.out(id, &load_client(ctx, id)?)
+    ClientView::load(ctx)?.out(ctx, id, &load_client(ctx, id)?)
 }
 
 pub(crate) fn list(ctx: &Ctx, filter: &str) -> Result<Vec<Map<String, Value>>> {
@@ -431,7 +437,7 @@ pub(crate) fn list(ctx: &Ctx, filter: &str) -> Result<Vec<Map<String, Value>>> {
         }
     }
     all.sort_by_cached_key(|(id, c)| (sort_key(&c.last_name), sort_key(&c.first_name), id.clone()));
-    all.iter().map(|(id, c)| view.out(id, c)).collect()
+    all.iter().map(|(id, c)| view.out(ctx, id, c)).collect()
 }
 
 pub(crate) fn save(ctx: &Ctx, id: Option<&str>, patch: &Map<String, Value>) -> Result<Map<String, Value>> {
@@ -446,7 +452,7 @@ pub(crate) fn save(ctx: &Ctx, id: Option<&str>, patch: &Map<String, Value>) -> R
     // An old end date becomes the checkbox (the update of 2026-12-07); the date itself goes.
     base.closed = base.is_closed();
     base.ended_on = None;
-    let mut c: Client = patched(&base, patch, &["created_at", "ended_on", "files", "medical_files"])?;
+    let mut c: Client = patched(&base, patch, &["created_at", "ended_on", "files", "medical_files", "meet_room", "meet_expires"])?;
     if let Some(wanted) = patch.get("files") {
         c.files = super::files_in(ctx, &base.files, wanted)?;
     }
@@ -506,7 +512,7 @@ pub(crate) fn save(ctx: &Ctx, id: Option<&str>, patch: &Map<String, Value>) -> R
 
     let id = id.map(str::to_string).unwrap_or_else(new_id);
     store_diff(ctx, CLIENT, &id, stored.as_ref(), &c)?;
-    ClientView::load(ctx)?.out(&id, &c)
+    ClientView::load(ctx)?.out(ctx, &id, &c)
 }
 
 /// A client with invoices stays (retention duty); otherwise the record goes, with its sessions.

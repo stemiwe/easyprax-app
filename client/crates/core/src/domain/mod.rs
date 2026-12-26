@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 use crate::error::{fail, internal, invalid, not_found, Result};
 use crate::store::{Fields, Store};
 
+pub(crate) mod appointment;
 pub(crate) mod client;
 pub(crate) mod invoice;
 pub(crate) mod practice;
@@ -29,6 +30,8 @@ pub(crate) const MAIL_TEMPLATE: &str = "mail_template";
 pub(crate) const CLIENT: &str = "client";
 pub(crate) const SESSION: &str = "session";
 pub(crate) const INVOICE: &str = crate::store::INVOICE;
+pub(crate) const APPOINTMENT: &str = "appointment";
+pub(crate) const MEET_ROOM: &str = "meet_room";
 pub(crate) const MAIL_LOG: &str = "mail_log";
 pub(crate) const SUPERVISION: &str = "supervision";
 pub(crate) const TRAINING: &str = "training";
@@ -192,6 +195,8 @@ pub(crate) fn list(ctx: &Ctx, args: &ListArgs) -> Result<Value> {
         CLIENT => objects(client::list(ctx, filter)?),
         SESSION => objects(session::list(ctx, client)?),
         INVOICE => objects(invoice::list(ctx, client, filter)?),
+        APPOINTMENT => objects(appointment::list(ctx, client)?),
+        MEET_ROOM => objects(crate::video::list_rooms(ctx)?),
         MAIL_LOG => objects(settings::list_mail_log(ctx)?),
         SUPERVISION => objects(supervision::list(ctx)?),
         TRAINING => objects(training::list(ctx)?),
@@ -214,6 +219,8 @@ pub(crate) fn get(ctx: &Ctx, rtype: &str, id: Option<&str>) -> Result<Value> {
         CLIENT => client::get(ctx, id)?,
         SESSION => session::get(ctx, id)?,
         INVOICE => invoice::get(ctx, id)?,
+        APPOINTMENT => appointment::get(ctx, id)?,
+        MEET_ROOM => crate::video::list_rooms(ctx)?.into_iter().find(|r| r["id"] == id).ok_or_else(missing)?,
         SUPERVISION => supervision::get(ctx, id)?,
         TRAINING => training::get(ctx, id)?,
         _ => return unknown_type(),
@@ -231,9 +238,10 @@ pub(crate) fn save(ctx: &Ctx, rtype: &str, id: Option<&str>, fields: &Map<String
         CLIENT => Value::Object(client::save(ctx, id, fields)?),
         SESSION => Value::Object(session::save(ctx, id, fields)?),
         INVOICE => Value::Object(invoice::save(ctx, id, fields)?),
+        APPOINTMENT => Value::Object(appointment::save(ctx, id, fields)?),
         SUPERVISION => Value::Object(supervision::save(ctx, id, fields)?),
         TRAINING => Value::Object(training::save(ctx, id, fields)?),
-        MAIL_LOG => return fail("read_only", "Das E-Mail-Protokoll lässt sich nicht ändern."),
+        MAIL_LOG | MEET_ROOM => return fail("read_only", "Das lässt sich so nicht ändern."),
         _ => return unknown_type(),
     })
 }
@@ -247,6 +255,8 @@ pub(crate) fn remove(ctx: &Ctx, rtype: &str, id: &str) -> Result<Value> {
         CLIENT => client::remove(ctx, id)?,
         SESSION => session::remove(ctx, id)?,
         INVOICE => invoice::remove(ctx, id)?,
+        APPOINTMENT => appointment::remove(ctx, id)?,
+        MEET_ROOM => ctx.store.delete(MEET_ROOM, id)?,
         SUPERVISION => supervision::remove(ctx, id)?,
         TRAINING => training::remove(ctx, id)?,
         PRACTICE | MAIL_LOG => return fail("read_only", "Das lässt sich nicht löschen."),

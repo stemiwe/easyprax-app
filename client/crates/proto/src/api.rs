@@ -80,6 +80,10 @@ pub mod paths {
     pub const CHANGES: &str = "/v1/changes";
     /// Route of `PUT` / `GET /v1/blobs/{id}`.
     pub const BLOB_ROUTE: &str = "/v1/blobs/{id}";
+    /// `PUT`: register or rotate the practice's Ed25519 video-link public key.
+    pub const MEET_KEY: &str = "/v1/meet-key";
+    /// Route of `GET /v1/meet-key/{practice_id}`: public key for verifying meet v2 tokens.
+    pub const MEET_KEY_GET_ROUTE: &str = "/v1/meet-key/{practice_id}";
     /// `GET`: liveness.
     pub const HEALTH: &str = "/v1/health";
 
@@ -96,6 +100,11 @@ pub mod paths {
     /// Path of a blob.
     pub fn blob(id: BlobId) -> String {
         format!("/v1/blobs/{id}")
+    }
+
+    /// Path to fetch a practice's video-link public key.
+    pub fn meet_key(practice_id: crate::PracticeId) -> String {
+        format!("{MEET_KEY}/{practice_id}")
     }
 }
 
@@ -383,6 +392,18 @@ pub struct KeysResponse {
     /// The key-ring record with older epochs, if there was a rotation.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::b64::opt")]
     pub key_ring: Option<Vec<u8>>,
+    /// The newest practice key wrapped under the recovery key (since 0.4, for offline backups).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::b64::opt")]
+    pub wrap_rk: Option<Vec<u8>>,
+}
+
+/// Request of `PUT /v1/meet-key` and answer of `GET /v1/meet-key/{practice_id}`:
+/// the practice's Ed25519 public key for checking v2 video-call links on meet.easyprax.at.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeetKey {
+    /// Raw 32-byte Ed25519 verifying key.
+    #[serde(with = "crate::b64")]
+    pub public_key: [u8; 32],
 }
 
 // ---- pairing ---------------------------------------------------------------------------------

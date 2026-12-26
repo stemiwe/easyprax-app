@@ -57,6 +57,8 @@ pub enum Action {
     Add,
     /// Revokes a device.
     Revoke,
+    /// Rotates the practice key epoch without revoking a device.
+    Rotate,
 }
 
 /// What a device may do.
@@ -105,6 +107,18 @@ pub struct RegistryEntry {
     /// Founding entry only: the recovery key's signature over the entry.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::b64::opt")]
     pub recovery_signature: Option<[u8; 64]>,
+    /// Rotation (`Revoke` or `Rotate`, since 0.4): the new practice key epoch (`current + 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u32>,
+    /// `Revoke` (since 0.4): highest valid `device_seq` accepted from the revoked device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_last_seq: Option<u64>,
+    /// Rotation (since 0.4): SHA-256 of the new `wrap_rk` blob stored on the server.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::b64::opt")]
+    pub wrap_rk_hash: Option<[u8; 32]>,
+    /// Rotation (since 0.4): SHA-256 of the new `key_ring` blob stored on the server.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::b64::opt")]
+    pub key_ring_hash: Option<[u8; 32]>,
     /// Signature by the key named in `signed_by`.
     #[serde(with = "crate::b64")]
     pub signature: [u8; 64],
@@ -113,13 +127,14 @@ pub struct RegistryEntry {
 impl RegistryEntry {
     /// The signed bytes: every field except the signatures, plus the practice id.
     fn signed_bytes(&self, practice_id: PracticeId) -> Vec<u8> {
-        let mut b = Vec::with_capacity(220);
+        let mut b = Vec::with_capacity(280);
         b.extend_from_slice(practice_id.as_bytes());
         b.extend_from_slice(&self.seq.to_be_bytes());
         b.extend_from_slice(&self.prev_hash);
         b.push(match self.action {
             Action::Add => 1,
             Action::Revoke => 2,
+            Action::Rotate => 3,
         });
         b.extend_from_slice(&self.device.canonical_bytes());
         b.push(match self.role {
@@ -138,6 +153,42 @@ impl RegistryEntry {
                 b.extend_from_slice(&key.0);
             }
             None => b.push(0),
+        }
+        // Optional v2 extension fields (0.4+): omitted when all None so existing 0.1-0.3 entries keep identical bytes.
+        if self.epoch.is_some()
+            || self.revoked_last_seq.is_some()
+            || self.wrap_rk_hash.is_some()
+            || self.key_ring_hash.is_some()
+        {
+            b.push(2);
+            match self.epoch {
+                Some(e) => {
+                    b.push(1);
+                    b.extend_from_slice(&e.to_be_bytes());
+                }
+                None => b.push(0),
+            }
+            match self.revoked_last_seq {
+                Some(seq) => {
+                    b.push(1);
+                    b.extend_from_slice(&seq.to_be_bytes());
+                }
+                None => b.push(0),
+            }
+            match &self.wrap_rk_hash {
+                Some(h) => {
+                    b.push(1);
+                    b.extend_from_slice(h);
+                }
+                None => b.push(0),
+            }
+            match &self.key_ring_hash {
+                Some(h) => {
+                    b.push(1);
+                    b.extend_from_slice(h);
+                }
+                None => b.push(0),
+            }
         }
         b
     }
@@ -260,6 +311,8 @@ pub struct DeviceRecord {
     pub added_seq: u64,
     /// `seq` of the entry that revoked it, if any.
     pub revoked_seq: Option<u64>,
+    /// Highest valid `device_seq` of this device at revocation time, if bound in the revoke entry.
+    pub revoked_last_seq: Option<u64>,
 }
 
 impl DeviceRecord {
@@ -283,6 +336,9 @@ pub struct RegistryState {
     recovery_pub: RecoveryPublic,
     founding_hash: [u8; 32],
     head: RegistryHead,
+    current_epoch: u32,
+    wrap_rk_hash: Option<[u8; 32]>,
+    key_ring_hash: Option<[u8; 32]>,
 }
 
 impl RegistryState {
@@ -305,6 +361,13 @@ impl RegistryState {
         if entry.signed_by != SignedBy::Device || entry.by != entry.device.device_id {
             return Err(BadFounding("must be signed by the founding device"));
         }
+        if entry.epoch.is_some()
+            || entry.revoked_last_seq.is_some()
+            || entry.wrap_rk_hash.is_some()
+            || entry.key_ring_hash.is_some()
+        {
+            return Err(BadFounding("rotation fields not allowed in founding entry"));
+        }
         let (Some(recovery_pub), Some(recovery_signature)) =
             (entry.recovery_pub, entry.recovery_signature)
         else {
@@ -324,13 +387,22 @@ impl RegistryState {
         if !pinned {
             return Err(RegistryError::FoundingMismatch);
         }
-        let record = DeviceRecord { public: entry.device, role: Role::Admin, added_seq: 0, revoked_seq: None };
+        let record = DeviceRecord {
+            public: entry.device,
+            role: Role::Admin,
+            added_seq: 0,
+            revoked_seq: None,
+            revoked_last_seq: None,
+        };
         Ok(Self {
             practice_id,
             devices: BTreeMap::from([(entry.device.device_id, record)]),
             recovery_pub,
             founding_hash: hash,
             head: RegistryHead { seq: 0, hash },
+            current_epoch: crate::FIRST_EPOCH,
+            wrap_rk_hash: None,
+            key_ring_hash: None,
         })
     }
 
@@ -372,12 +444,28 @@ impl RegistryState {
         let id = entry.device.device_id;
         match entry.action {
             Action::Add => {
+                if entry.epoch.is_some()
+                    || entry.revoked_last_seq.is_some()
+                    || entry.wrap_rk_hash.is_some()
+                    || entry.key_ring_hash.is_some()
+                {
+                    return Err(RegistryError::BadEntry {
+                        seq,
+                        reason: "rotation fields are not allowed on add",
+                    });
+                }
                 let key_known =
                     self.devices.values().any(|d| d.public.sign_pub == entry.device.sign_pub);
                 if key_known || self.devices.contains_key(&id) {
                     return Err(RegistryError::DuplicateDevice { seq });
                 }
-                let record = DeviceRecord { public: entry.device, role: entry.role, added_seq: seq, revoked_seq: None };
+                let record = DeviceRecord {
+                    public: entry.device,
+                    role: entry.role,
+                    added_seq: seq,
+                    revoked_seq: None,
+                    revoked_last_seq: None,
+                };
                 self.devices.insert(id, record);
             }
             Action::Revoke => {
@@ -386,15 +474,74 @@ impl RegistryState {
                 if target.public != entry.device || target.role != entry.role {
                     return Err(RegistryError::NotActive { seq });
                 }
+                if let Some(new_epoch) = entry.epoch {
+                    if new_epoch != self.current_epoch + 1 {
+                        return Err(RegistryError::BadEntry {
+                            seq,
+                            reason: "epoch must be current_epoch + 1",
+                        });
+                    }
+                } else if entry.wrap_rk_hash.is_some() || entry.key_ring_hash.is_some() {
+                    return Err(RegistryError::BadEntry {
+                        seq,
+                        reason: "key hashes require a new epoch",
+                    });
+                }
                 let other_admins = self.devices.values().filter(|d| d.is_admin() && d.public.device_id != id);
                 if other_admins.count() == 0 {
                     return Err(RegistryError::LastAdmin { seq });
                 }
-                self.devices.get_mut(&id).expect("checked above").revoked_seq = Some(seq);
+                let slot = self.devices.get_mut(&id).expect("checked above");
+                slot.revoked_seq = Some(seq);
+                slot.revoked_last_seq = entry.revoked_last_seq;
+                if let Some(new_epoch) = entry.epoch {
+                    self.current_epoch = new_epoch;
+                    self.wrap_rk_hash = entry.wrap_rk_hash;
+                    self.key_ring_hash = entry.key_ring_hash;
+                }
+            }
+            Action::Rotate => {
+                if entry.signed_by != SignedBy::Device || entry.role != Role::Admin || entry.revoked_last_seq.is_some() {
+                    return Err(RegistryError::BadEntry {
+                        seq,
+                        reason: "rotate must be signed by an admin device without revoked_last_seq",
+                    });
+                }
+                let signer = self.devices.get(&entry.by).filter(|d| d.is_admin()).ok_or(RegistryError::SignerNotAdmin { seq })?;
+                if entry.device != signer.public {
+                    return Err(RegistryError::BadEntry {
+                        seq,
+                        reason: "rotate device must match signer",
+                    });
+                }
+                if entry.epoch != Some(self.current_epoch + 1) {
+                    return Err(RegistryError::BadEntry {
+                        seq,
+                        reason: "rotate must advance epoch by 1",
+                    });
+                }
+                self.current_epoch += 1;
+                self.wrap_rk_hash = entry.wrap_rk_hash;
+                self.key_ring_hash = entry.key_ring_hash;
             }
         }
         self.head = RegistryHead { seq, hash: entry.hash(self.practice_id) };
         Ok(())
+    }
+
+    /// Current practice key epoch committed by the registry (starts at [`crate::FIRST_EPOCH`]).
+    pub fn current_epoch(&self) -> u32 {
+        self.current_epoch
+    }
+
+    /// SHA-256 of the `wrap_rk` blob committed by the newest rotation entry, if any.
+    pub fn wrap_rk_hash(&self) -> Option<[u8; 32]> {
+        self.wrap_rk_hash
+    }
+
+    /// SHA-256 of the `key_ring` blob committed by the newest rotation entry, if any.
+    pub fn key_ring_hash(&self) -> Option<[u8; 32]> {
+        self.key_ring_hash
     }
 
     /// The practice this registry belongs to.
@@ -501,6 +648,10 @@ impl Registry {
             signed_by: SignedBy::Device,
             recovery_pub: Some(recovery.public()),
             recovery_signature: None,
+            epoch: None,
+            revoked_last_seq: None,
+            wrap_rk_hash: None,
+            key_ring_hash: None,
             signature: [0; 64],
         };
         let signed = entry.signed_bytes(practice_id);
@@ -540,6 +691,75 @@ impl Registry {
         })
     }
 
+    /// Revokes `device_id` and commits the new practice key epoch (`current_epoch + 1`),
+    /// the revoked device's last valid `device_seq`, and the SHA-256 hashes of `wrap_rk` and `key_ring`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn revoke_and_rotate(
+        state: &RegistryState,
+        admin: &DeviceKeys,
+        device_id: DeviceId,
+        revoked_last_seq: u64,
+        new_epoch: u32,
+        wrap_rk_hash: [u8; 32],
+        key_ring_hash: [u8; 32],
+        at: u64,
+    ) -> Result<RegistryEntry, RegistryError> {
+        let seq = state.head.seq + 1;
+        let target = *state.active_device(device_id).ok_or(RegistryError::NotActive { seq })?;
+        let mut entry = RegistryEntry {
+            seq,
+            prev_hash: state.head.hash,
+            action: Action::Revoke,
+            device: target.public,
+            role: target.role,
+            at,
+            by: admin.device_id(),
+            signed_by: SignedBy::Device,
+            recovery_pub: None,
+            recovery_signature: None,
+            epoch: Some(new_epoch),
+            revoked_last_seq: Some(revoked_last_seq),
+            wrap_rk_hash: Some(wrap_rk_hash),
+            key_ring_hash: Some(key_ring_hash),
+            signature: [0; 64],
+        };
+        entry.signature = admin.sign(SIG_DOMAIN, &[&entry.signed_bytes(state.practice_id)]);
+        state.clone().apply(&entry)?;
+        Ok(entry)
+    }
+
+    /// Advances the practice key epoch (`current_epoch + 1`) without revoking a device, committing
+    /// the SHA-256 hashes of the new `wrap_rk` and `key_ring` blobs.
+    pub fn rotate_key(
+        state: &RegistryState,
+        admin: &DeviceKeys,
+        new_epoch: u32,
+        wrap_rk_hash: [u8; 32],
+        key_ring_hash: [u8; 32],
+        at: u64,
+    ) -> Result<RegistryEntry, RegistryError> {
+        let mut entry = RegistryEntry {
+            seq: state.head.seq + 1,
+            prev_hash: state.head.hash,
+            action: Action::Rotate,
+            device: admin.public(),
+            role: Role::Admin,
+            at,
+            by: admin.device_id(),
+            signed_by: SignedBy::Device,
+            recovery_pub: None,
+            recovery_signature: None,
+            epoch: Some(new_epoch),
+            revoked_last_seq: None,
+            wrap_rk_hash: Some(wrap_rk_hash),
+            key_ring_hash: Some(key_ring_hash),
+            signature: [0; 64],
+        };
+        entry.signature = admin.sign(SIG_DOMAIN, &[&entry.signed_bytes(state.practice_id)]);
+        state.clone().apply(&entry)?;
+        Ok(entry)
+    }
+
     /// The next entry, adding `new_device` as admin, signed with the recovery key ("set up with
     /// recovery key" on a new device).
     pub fn add_recovered_device(
@@ -576,6 +796,10 @@ impl Registry {
             signed_by,
             recovery_pub: None,
             recovery_signature: None,
+            epoch: None,
+            revoked_last_seq: None,
+            wrap_rk_hash: None,
+            key_ring_hash: None,
             signature: [0; 64],
         };
         entry.signature = sign(&entry.signed_bytes(state.practice_id));
@@ -645,6 +869,10 @@ mod tests {
                 signed_by: SignedBy::Device,
                 recovery_pub: None,
                 recovery_signature: None,
+                epoch: None,
+                revoked_last_seq: None,
+                wrap_rk_hash: None,
+                key_ring_hash: None,
                 signature: [0; 64],
             }
         }

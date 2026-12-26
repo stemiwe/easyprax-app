@@ -8,13 +8,13 @@ use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State as Shared},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use easyprax_proto::{
     api::{paths, ErrorBody, ErrorCode, HealthResponse, PullQuery, SCHEMA_BEFORE_HEADER, SCHEMA_HEADER},
     blob::MAX_BLOB_STORED_BYTES,
-    BlobId,
+    BlobId, PracticeId,
 };
 use serde::de::DeserializeOwned;
 
@@ -44,6 +44,8 @@ pub fn app(state: State) -> Router {
         .route(paths::PAIRING_JOIN_ROUTE, post(pairing_join))
         .route(paths::CHANGES, get(pull).post(push))
         .route(paths::BLOB_ROUTE, get(blob_get).put(blob_put))
+        .route(paths::MEET_KEY, put(meet_key_put))
+        .route(paths::MEET_KEY_GET_ROUTE, get(meet_key_get))
         .fallback(|| async { ApiError::new(ErrorCode::NotFound, "no such endpoint") })
         .method_not_allowed_fallback(|| async {
             (StatusCode::METHOD_NOT_ALLOWED, Json(ErrorBody::new(ErrorCode::BadRequest, "method not allowed")))
@@ -165,6 +167,12 @@ fn blob_id_of(req: &Request) -> Result<BlobId, ApiError> {
     id.parse().map_err(|_| ApiError::bad("malformed blob id"))
 }
 
+/// The practice id in `/v1/meet-key/{practice_id}`.
+fn practice_id_of(req: &Request) -> Result<PracticeId, ApiError> {
+    let id = req.uri().path().rsplit('/').next().unwrap_or_default();
+    id.parse().map_err(|_| ApiError::bad("malformed practice id"))
+}
+
 // ---- handlers --------------------------------------------------------------------------------
 
 async fn health() -> Json<HealthResponse> {
@@ -261,4 +269,15 @@ async fn blob_get(Shared(state): Shared<State>, req: Request) -> Result<Response
     let id = blob_id_of(&req)?;
     let bytes = state.authed(state.meta(&req), true, move |store, auth, _| store.blob_get(auth, id)).await?;
     Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
+}
+
+async fn meet_key_put(Shared(state): Shared<State>, req: Request) -> Answer<easyprax_proto::api::Empty> {
+    let body = state.authed_json(req, 4096).await?;
+    state.authed(body.0, false, move |store, auth, now| store.meet_key_put(auth, body.1, now)).await.map(Json)
+}
+
+async fn meet_key_get(Shared(state): Shared<State>, req: Request) -> Answer<easyprax_proto::api::MeetKey> {
+    state.limit_ip(&state.meta(&req))?;
+    let id = practice_id_of(&req)?;
+    state.db(move |store, _| store.meet_key_get(id)).await.map(Json)
 }

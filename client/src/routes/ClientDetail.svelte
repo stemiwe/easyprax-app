@@ -1,12 +1,14 @@
 <script lang="ts">
-  import type { Client, Invoice, MailTemplate, Session, SessionField, SessionKind } from "../lib/api";
-  import { euro, formatDate } from "../lib/format";
+  import type { Appointment, Client, Invoice, MailTemplate, Session, SessionField, SessionKind } from "../lib/api";
+  import { euro, formatDate, today } from "../lib/format";
   import { href } from "../lib/router.svelte";
   import { app, core, errorText, list, load, term, toast } from "../lib/state.svelte";
   import { GENDERS } from "../lib/texts";
   import { sortRows, type SortState } from "../lib/sort";
   import { kindLabel } from "../lib/kinds";
   import Dialog from "../lib/components/Dialog.svelte";
+  import Field from "../lib/components/Field.svelte";
+  import PasswordInput from "../lib/components/PasswordInput.svelte";
   import PdfViewer from "../lib/components/PdfViewer.svelte";
   import SessionTable from "../lib/components/SessionTable.svelte";
   import { inTauri } from "../lib/env";
@@ -14,6 +16,7 @@
   import InvoiceTable from "../lib/components/InvoiceTable.svelte";
   import ClientInfoCard from "../lib/components/ClientInfoCard.svelte";
   import DestroyClient from "../lib/components/DestroyClient.svelte";
+  import VideoCard from "../lib/components/VideoCard.svelte";
 
   let { id }: { id: string } = $props();
 
@@ -22,16 +25,21 @@
   let client = $state<Client | null>(null);
   let sessions = $state<Session[]>([]);
   let invoices = $state<Invoice[]>([]);
+  let appointments = $state<Appointment[]>([]);
   let kinds = $state<SessionKind[]>([]);
   let templates = $state<MailTemplate[]>([]);
   let fields = $state<SessionField[]>([]);
   let sort = $state<SortState | null>(null);
   let showPassword = $state(false);
+  let exportOpen = $state(false);
+  let exportPass = $state("");
+  let exportBusy = $state(false);
+  let exportError = $state("");
 
   async function loadAll(): Promise<void> {
     try {
-      [client, sessions, invoices, kinds, templates, fields] = await Promise.all([
-        load("client", id), list("session", { client_id: id }), list("invoice", { client_id: id }), list("session_kind"), list("mail_template"), list("session_field"),
+      [client, sessions, invoices, appointments, kinds, templates, fields] = await Promise.all([
+        load("client", id), list("session", { client_id: id }), list("invoice", { client_id: id }), list("appointment", { client_id: id }), list("session_kind"), list("mail_template"), list("session_field"),
       ]);
     } catch (e) {
       error = errorText(e);
@@ -40,6 +48,23 @@
     }
   }
   void loadAll();
+  const upcoming = $derived(appointments.filter((a) => a.status !== "cancelled" && a.date >= today()));
+
+  async function runExport(ev: SubmitEvent): Promise<void> {
+    ev.preventDefault();
+    if (exportBusy || !exportPass || !client) return;
+    exportBusy = true; exportError = "";
+    const pass = exportPass; exportPass = "";
+    try {
+      const res = await core("export_data", { client_id: client.id, passphrase: pass, filename: `Akte-${client.kuerzel || client.last_name}-${today()}.zip` });
+      exportOpen = false;
+      toast(`Akte exportiert (${res.files} Dateien im ZIP).`);
+    } catch (e) {
+      if ((e as { code?: string }).code !== "cancelled") exportError = errorText(e);
+    } finally {
+      exportBusy = false;
+    }
+  }
 
   const kindOf = $derived(new Map(kinds.map((k) => [k.id, k])));
   const sessionRows = $derived(sortRows(sessions, sort, (s, key) =>
@@ -93,6 +118,8 @@
     <span class="acts"><a class="btn" href={href(`/sitzungen/neu?klient=${id}`)}>Neue Sitzung</a> <a class="btn" href={href(`/rechnungen/neu?klient=${id}`)}>Neue Rechnung</a>
       <button type="button" class="btn secondary" onclick={openNotes} disabled={!sessions.length}
         title="Alle Sitzungsnotizen als PDF (alle Felder oder nur die öffentlichen)">Sitzungsprotokolle</button>
+      <button type="button" class="btn secondary" onclick={() => { exportError = ""; exportPass = ""; exportOpen = true; }}
+        title="Vollständige Akte als ZIP exportieren (DSGVO Art. 15 / 20)">Akte exportieren</button>
       <a class="btn secondary" href={href(`/klienten/${id}/bearbeiten`)}>Bearbeiten</a></span></div>
   <DestroyClient {client} {sessions} {invoices} />
   {#if client.comment}<div class="card comment"><b>Kommentar:</b> <span class="pre">{client.comment}</span></div>{/if}
@@ -132,6 +159,20 @@
   <!-- The same table, columns and row actions as the Rechnungen list (Stefan 2026-12-08). -->
   <InvoiceTable {invoices} empty="Noch keine Rechnungen." onchange={loadAll} />
 
+  <h2>Videotermin</h2>
+  <VideoCard {client} onchange={loadAll} />
+
+  {#if upcoming.length}
+    <div class="row"><h2>Nächste Termine</h2><span><a class="btn small secondary" href={href("/kalender")}>Zum Kalender</a></span></div>
+    <div class="card">
+      <ul class="plain">
+        {#each upcoming.slice(0, 6) as a (a.id)}
+          <li><strong>{formatDate(a.date)}</strong> · {a.start_time}–{a.end_time} · {a.place}</li>
+        {/each}
+      </ul>
+    </div>
+  {/if}
+
   <h2>Dateien</h2>
   <Files type="client" {id} bind:files={client.files} />
 
@@ -151,6 +192,20 @@
   {#if notesBusy}<p class="muted busy">Wird erstellt</p>{:else if notes}<PdfViewer data={notes.pdf} />{/if}
   <div class="actions gap"><button type="button" class="btn" onclick={saveNotes} disabled={!notes || notesBusy}>PDF speichern</button>
     <button type="button" class="btn secondary" onclick={() => (notesOpen = false)}>Schließen</button></div>
+</Dialog>
+
+<Dialog bind:open={exportOpen} title="Akte exportieren (ZIP)">
+  {#if exportError}<p class="msg error" role="alert">{exportError}</p>{/if}
+  <p>Enthält akte.docx, alle Sitzungsnotizen, Rechnungs-PDFs, Dateien, Termine und maschinenlesbare Tabellen (CSV/JSON). Der Export ist unverschlüsselt.</p>
+  <form onsubmit={runExport}>
+    <Field label="Passwort dieses Geräts zur Bestätigung" id="cexp-pass">
+      <PasswordInput id="cexp-pass" bind:value={exportPass} disabled={exportBusy} />
+    </Field>
+    <div class="actions gap">
+      <button class="btn" class:busy={exportBusy} disabled={exportBusy || !exportPass}>ZIP speichern …</button>
+      <button type="button" class="btn secondary" onclick={() => (exportOpen = false)}>Abbrechen</button>
+    </div>
+  </form>
 </Dialog>
 
 <style>

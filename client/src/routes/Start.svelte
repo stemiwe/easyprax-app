@@ -5,7 +5,8 @@
   import logo from "../assets/logo.svg";
   import { call } from "../lib/api";
   import type { RecoveryInfo } from "../lib/api";
-  import { DEFAULT_SERVER_URL, demo } from "../lib/env";
+  import { DEFAULT_SERVER_URL, demo, inTauri } from "../lib/env";
+  import { bytesToBase64 } from "../lib/format";
   import { MOCK_RECOVERY_KEY } from "../lib/mock";
   import { printPdf } from "../lib/pdf";
   import { PAIRING_GROUPS, RECOVERY_GROUPS, joinGroups, normalizeGroup, splitGroups } from "../lib/recovery";
@@ -19,8 +20,10 @@
   import Hint from "../lib/components/Hint.svelte";
   import { armTour } from "../lib/tour.svelte";
 
-  type Mode = "choose" | "setup" | "join" | "recover";
+  type Mode = "choose" | "setup" | "join" | "recover" | "backup";
   let mode = $state<Mode>("choose");
+  let backupData = $state("");
+  let backupName = $state("");
   let busy = $state(false);
   let error = $state("");
 
@@ -68,7 +71,7 @@
   }
 
   function clearSecrets(): void {
-    passphrase = ""; repeat = ""; keyGroups = []; codeGroups = []; answers = {}; info = null; sheetPdf = "";
+    passphrase = ""; repeat = ""; keyGroups = []; codeGroups = []; answers = {}; info = null; sheetPdf = ""; backupData = ""; backupName = "";
   }
   function stopPolling(): void {
     if (pollTimer) clearInterval(pollTimer);
@@ -228,6 +231,31 @@
   function demoKey(): void {
     keyGroups = splitGroups(MOCK_RECOVERY_KEY, RECOVERY_GROUPS);
   }
+
+  async function pickBackupFile(e: Event): Promise<void> {
+    const file = (e.currentTarget as HTMLInputElement).files?.[0];
+    if (!file) return;
+    backupName = file.name;
+    backupData = bytesToBase64(new Uint8Array(await file.arrayBuffer()));
+  }
+
+  async function restoreBackup(e: SubmitEvent): Promise<void> {
+    e.preventDefault();
+    if (busy || !passphraseOk || keyStatus !== "ok") return;
+    if (!inTauri && !backupData && !demo) { error = "Bitte eine .easyprax-Sicherungsdatei wählen."; return; }
+    busy = true; error = "";
+    const typed = passphrase, key = joinGroups(keyGroups), data = backupData;
+    passphrase = ""; repeat = "";
+    try {
+      const next = await call("backup_restore", { ...(data ? { data } : {}), recovery_key: key, passphrase: typed, device_label: deviceLabel.trim() });
+      finished("Die Praxis wurde aus der Sicherungsdatei wiederhergestellt.");
+      setAppState(next);
+    } catch (err) {
+      if ((err as { code?: string }).code !== "cancelled") error = errorText(err);
+    } finally {
+      busy = false;
+    }
+  }
 </script>
 
 <main>
@@ -250,6 +278,7 @@
         <button type="button" onclick={() => choose("setup")}><strong>Neue Praxis einrichten</strong><span>Zum ersten Mal mit easyPrax arbeiten.</span></button>
         <button type="button" onclick={() => choose("join")}><strong>Gerät zu bestehender Praxis hinzufügen</strong><span>Mit dem Kopplungscode, den ein schon eingerichtetes Gerät anzeigt.</span></button>
         <button type="button" onclick={() => choose("recover")}><strong>Mit Wiederherstellungsschlüssel einrichten</strong><span>Wenn kein anderes Gerät mehr da ist: mit dem Wiederherstellungsblatt.</span></button>
+        <button type="button" onclick={() => choose("backup")}><strong>Aus Sicherungsdatei wiederherstellen</strong><span>Ohne Server: mit einer .easyprax-Sicherung und dem Wiederherstellungsblatt.</span></button>
       </div>
       {#if demo}<p class="muted"><span class="demo">Demo</span> Diese Seite läuft im Browser ohne den Kern der Anwendung: Alles ist erfunden und nach dem Neuladen wieder weg.</p>{/if}
     </div>
@@ -353,6 +382,35 @@
           </div>
         </form>
       {/if}
+    </div>
+
+  {:else if mode === "backup"}
+    <div class="card login wide">
+      <h1>Aus Sicherungsdatei wiederherstellen</h1>
+      {#if error}<p class="msg error" role="alert">{error}</p>{/if}
+      <form onsubmit={restoreBackup}>
+        <Hint><ul>
+          <li>Stellt alle Akten, Sitzungen, Rechnungen, Termine und Dateien vollständig offline wieder her.</li>
+          <li>Sie brauchen Ihre .easyprax-Sicherungsdatei und das gedruckte Wiederherstellungsblatt.</li>
+        </ul></Hint>
+        {#if !inTauri}
+          <Field label="Sicherungsdatei (.easyprax)" id="bk-file">
+            <input id="bk-file" type="file" accept=".easyprax" onchange={pickBackupFile}>
+            {#if backupName}<small class="muted">{backupName}</small>{/if}
+          </Field>
+        {/if}
+        <fieldset class="plain"><legend>Wiederherstellungsschlüssel (14 Gruppen)</legend>
+          <small class="muted fhelp">Der ganze Schlüssel lässt sich auch in das erste Feld einfügen.</small>
+          <KeyGroups bind:groups={keyGroups} bind:status={keyStatus} count={RECOVERY_GROUPS} check prefix="bk-key" disabled={busy} />
+        </fieldset>
+        {#if demo}<p><button type="button" class="link" onclick={demoKey}>Demo-Schlüssel einfüllen</button> <span class="demo">Demo</span></p>{/if}
+        <Field label="Name dieses Geräts" id="bk-device"><input id="bk-device" type="text" bind:value={deviceLabel} required maxlength="100" autocomplete="off"></Field>
+        <NewPassphrase bind:value={passphrase} bind:repeat bind:ok={passphraseOk} prefix="bk-pp" label="Neues Passwort für dieses Gerät" disabled={busy} />
+        <div class="actions">
+          <button class="btn" class:busy disabled={busy || !passphraseOk || keyStatus !== "ok" || !deviceLabel.trim()}>{inTauri ? "Sicherungsdatei wählen & wiederherstellen …" : "Wiederherstellen"}</button>
+          <button type="button" class="link" disabled={busy} onclick={() => choose("choose")}>Zurück</button>
+        </div>
+      </form>
     </div>
 
   {:else}

@@ -91,6 +91,7 @@ impl Server {
         KeysResponse {
             wrapped_keys: self.wrapped.iter().filter(|k| k.recipient == device).cloned().collect(),
             key_ring: None,
+            wrap_rk: None,
         }
     }
 

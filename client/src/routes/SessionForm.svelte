@@ -12,7 +12,7 @@
   import RichText from "../lib/components/RichText.svelte";
   import { plainText } from "../lib/richtext";
 
-  let { id = "", clientId = "" }: { id?: string; clientId?: string } = $props();
+  let { id = "", clientId = "", initialDate = "", initialMinutes = 0, appointmentId = "" }: { id?: string; clientId?: string; initialDate?: string; initialMinutes?: number; appointmentId?: string } = $props();
 
   let loading = $state(true);
   let busy = $state(false);
@@ -24,7 +24,8 @@
   let old = $state<{ label: string; text: string }[]>([]);
   // svelte-ignore state_referenced_locally (the page is created anew for every route)
   let client = $state(clientId);
-  let date = $state(today());
+  // svelte-ignore state_referenced_locally
+  let date = $state(initialDate || today());
   let durations = $state<SessionDuration[]>([]);
   // The chosen length as "units|minutes" ("" = none); an old session's own length stays selectable.
   let length = $state("");
@@ -61,8 +62,16 @@
         texts = Object.fromEntries(fields.map((f) => [f.id, s.entries[f.id]?.text ?? ""]));
         old = Object.entries(s.entries).filter(([fid, e]) => !current.has(fid) && e.text).map(([, e]) => ({ label: e.label, text: e.text }));
       } else {
-        const first = choices[0];
-        if (first) length = `${first.units}|${first.minutes}`;
+        const matched = initialMinutes ? choices.find((c) => c.minutes === initialMinutes) : undefined;
+        if (matched) length = `${matched.units}|${matched.minutes}`;
+        else if (initialMinutes) {
+          const per = app.practice?.minutes_per_unit || 50;
+          const u = Math.max(0.25, Math.round((initialMinutes / per) * 4) / 4);
+          own = { units: u, minutes: initialMinutes }; length = `${u}|${initialMinutes}`;
+        } else {
+          const first = choices[0];
+          if (first) length = `${first.units}|${first.minutes}`;
+        }
         texts = Object.fromEntries(fields.map((f) => [f.id, ""]));
         // Active clients first, as the Django form orders them.
         clients = [...clients.filter((c) => !c.closed), ...clients.filter((c) => c.closed)];
@@ -89,7 +98,7 @@
     try {
       const entries = Object.fromEntries(fields.map((f) => [f.id, { label: f.label, text: texts[f.id] ?? "" }]));
       const [units, minutes] = length ? length.split("|").map(Number) : [null, null];
-      const saved = await save("session", { client_id: client, date, units, minutes, kind_id: kind || null, counts_session: sitting, counts: treatment, entries }, id || undefined);
+      const saved = await save("session", { client_id: client, date, units, minutes, kind_id: kind || null, counts_session: sitting, counts: treatment, ...(appointmentId ? { appointment_id: appointmentId } : {}), entries }, id || undefined);
       const withInvoice = !invoiceId && (ev.submitter as HTMLButtonElement | null)?.value === "invoice";
       if (withInvoice) {
         try {

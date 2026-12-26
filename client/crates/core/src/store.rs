@@ -51,7 +51,7 @@ const ANONYMOUS_FIELDS: [&str; 17] = [
 
 const CLIENT: &str = "client";
 /// Record types that go with their client (`client_id`; it never changes in them).
-const OWNED: [&str; 2] = ["session", "mail_log"];
+const OWNED: [&str; 3] = ["session", "mail_log", "appointment"];
 
 /// Schema of ordinary changes (what every app version since 0.1.0 understands).
 const PLAIN_SCHEMA: u32 = 1;

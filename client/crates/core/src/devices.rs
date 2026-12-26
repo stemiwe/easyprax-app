@@ -5,9 +5,10 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use easyprax_platform::FindingKind;
-use easyprax_proto::api::{CreatePracticeRequest, ErrorCode};
+use easyprax_proto::api::{CreatePracticeRequest, ErrorCode, RegistryAppendRequest};
+use easyprax_proto::recovery::{self, RecoveryAuthKey};
 use easyprax_proto::registry::Action;
-use easyprax_proto::{wrap, Role, SCHEMA_VERSION};
+use easyprax_proto::{sha256_bytes, wrap, DeviceId, PracticeKey, RecoveryKey, Registry, Role, SCHEMA_VERSION};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
@@ -15,11 +16,11 @@ use crate::db::{meta_get, meta_set, meta_u64};
 use crate::domain::client::load_client;
 use crate::domain::{Ctx, DEVICE};
 use crate::error::{err, fail, internal, invalid, locked, not_found, Result};
-use crate::state::{load_keyring, registry_entries, Mode};
+use crate::state::{load_keyring, registry_entries, save_keyring, save_registry, Mode};
 use crate::store::Fields;
-use crate::sync::{net_error, server_url, SyncFail};
+use crate::sync::{net_error, seen_seq, server_url, SyncFail};
 use crate::transport::{check_server_url, TransportError};
-use crate::util::{ms_to_iso, now_ms, unb64};
+use crate::util::{b64, ms_to_iso, now_ms, unb64};
 use crate::Core;
 
 const UNNAMED: &str = "Unbenanntes Gerät";
@@ -87,6 +88,7 @@ fn status(core: &Core) -> Result<Value> {
         "last_sync": meta_get(ctx.conn(), "last_sync")?,
         "pending": ctx.store.pending()?,
         "devices": ctx.registry()?.active().count(),
+        "epoch": load_keyring(ctx.conn())?.current().epoch(),
         "update_needed": ctx.store.unapplied()? > 0,
         "outdated": if url.is_empty() { Vec::new() } else { outdated(&ctx)? },
     }))
@@ -237,6 +239,191 @@ impl Core {
             state.settings.save(&self.data_dir)?;
         }
         Ok(json!({}))
+    }
+
+    /// Parses and checks that `recovery_key` belongs to this practice (matches the founding recovery key).
+    fn check_recovery_key(&self, recovery_key: &str) -> Result<RecoveryKey> {
+        let bad = || err("bad_recovery_key", "Der Wiederherstellungsschlüssel stimmt nicht. Bitte alle Gruppen mit dem Blatt vergleichen.");
+        let rk = RecoveryKey::from_text(recovery_key).map_err(|_| bad())?;
+        let auth = RecoveryAuthKey::derive(&rk);
+        let expected = self.read(|ctx| Ok(ctx.registry()?.recovery_public()))?;
+        if auth.public() != expected {
+            return Err(bad());
+        }
+        Ok(rk)
+    }
+
+    /// Revokes another active device and rotates the practice key to `epoch + 1` in one atomic registry append
+    /// (design §4 & §13). Requires the printed recovery key so `wrap_rk` is updated for the new epoch.
+    pub(crate) fn device_revoke(&self, id: &str, recovery_key: &str) -> Result<Value> {
+        let _op = self.op_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let target_id: DeviceId = id.parse().map_err(|_| not_found("Dieses Gerät gibt es nicht (mehr)."))?;
+        let rk = self.check_recovery_key(recovery_key)?;
+        self.read(|ctx| {
+            if target_id == ctx.store.device_id {
+                return fail("invalid", "Dieses Gerät kann sich nicht selbst entfernen. Bitte ein anderes Gerät verwenden.");
+            }
+            let reg = ctx.registry()?;
+            if !reg.is_admin(ctx.store.device_id) {
+                return fail("forbidden", "Nur ein Verwaltungsgerät darf Geräte entfernen.");
+            }
+            if !reg.is_active(target_id) {
+                return Err(not_found("Dieses Gerät ist nicht mehr aktiv."));
+            }
+            Ok(())
+        })?;
+
+        let net = self.net().map_err(|f| match f {
+            SyncFail::Off => err("sync_off", "Zum Entfernen eines Geräts ist eine Verbindung zum Sync-Server nötig."),
+            other => other.into_error(),
+        })?;
+        // Sync first so we have the latest registry head and know the revoked device's last valid device_seq.
+        self.run_sync_with(&net).map_err(|f| f.into_error())?;
+
+        let mut attempt = 0;
+        let (new_epoch, next_ring, wrap_rk) = loop {
+            self.fetch_registry(&net).map_err(|f| f.into_error())?;
+            let (request, new_epoch, next_ring, wrap_rk) = self.read(|ctx| {
+                let reg = ctx.registry()?;
+                if !reg.is_active(target_id) {
+                    return Err(not_found("Dieses Gerät wurde schon entfernt."));
+                }
+                let mut ring = load_keyring(ctx.conn())?;
+                let new_epoch = reg.current_epoch().max(ring.current().epoch()) + 1;
+                let pk_next = PracticeKey::generate(new_epoch);
+                ring.insert(pk_next.clone());
+                let wrap_rk = recovery::wrap_rk(&rk, net.practice_id, &pk_next);
+                let key_ring = ring.seal(net.practice_id);
+                let last_seq = seen_seq(ctx, &target_id.to_string())?;
+                let entry = Registry::revoke_and_rotate(
+                    &reg,
+                    ctx.keys,
+                    target_id,
+                    last_seq,
+                    new_epoch,
+                    sha256_bytes(&wrap_rk),
+                    sha256_bytes(&key_ring),
+                    now_ms(),
+                )
+                .map_err(|e| err("invalid", format!("Gerät lässt sich nicht entfernen ({e}).")))?;
+                let mut wrapped_keys = Vec::new();
+                for dev in reg.active().filter(|d| d.public.device_id != target_id) {
+                    wrapped_keys.push(wrap::wrap_pk_for_device(&dev.public, net.practice_id, &pk_next, ctx.keys)?);
+                }
+                let req = RegistryAppendRequest {
+                    entries: vec![entry],
+                    wrapped_keys,
+                    wrap_rk: Some(wrap_rk.clone()),
+                    key_ring: Some(key_ring),
+                    pairing_ticket: None,
+                };
+                Ok((req, new_epoch, ring, wrap_rk))
+            })?;
+            match self.authed(&net, |token| net.transport.registry_append(token, &request)) {
+                Ok(_) => break (new_epoch, next_ring, wrap_rk),
+                Err(e) if e.code() == Some(ErrorCode::Conflict) && attempt < 2 => attempt += 1,
+                Err(e) => return Err(net_error(e)),
+            }
+        };
+
+        self.write_at(net.generation, |ctx| {
+            save_keyring(ctx.conn(), &next_ring)?;
+            meta_set(ctx.conn(), "wrap_rk", &b64(&wrap_rk))
+        })?;
+        self.fetch_registry(&net).map_err(|f| f.into_error())?;
+        Ok(json!({ "epoch": new_epoch }))
+    }
+
+    /// Rotates the practice key to `epoch + 1` without removing a device ("Praxisschlüssel erneuern").
+    /// Works both with a sync server (atomic registry append) and offline for single-device practices.
+    pub(crate) fn rotate_key(&self, recovery_key: &str) -> Result<Value> {
+        let _op = self.op_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let rk = self.check_recovery_key(recovery_key)?;
+        let net = match self.net() {
+            Ok(net) => Some(net),
+            Err(SyncFail::Off) => None,
+            Err(other) => return Err(other.into_error()),
+        };
+
+        if let Some(net) = net {
+            self.run_sync_with(&net).map_err(|f| f.into_error())?;
+            let mut attempt = 0;
+            let (new_epoch, next_ring, wrap_rk) = loop {
+                self.fetch_registry(&net).map_err(|f| f.into_error())?;
+                let (request, new_epoch, next_ring, wrap_rk) = self.read(|ctx| {
+                    let reg = ctx.registry()?;
+                    if !reg.is_admin(ctx.store.device_id) {
+                        return fail("forbidden", "Nur ein Verwaltungsgerät darf den Praxisschlüssel erneuern.");
+                    }
+                    let mut ring = load_keyring(ctx.conn())?;
+                    let new_epoch = reg.current_epoch().max(ring.current().epoch()) + 1;
+                    let pk_next = PracticeKey::generate(new_epoch);
+                    ring.insert(pk_next.clone());
+                    let wrap_rk = recovery::wrap_rk(&rk, net.practice_id, &pk_next);
+                    let key_ring = ring.seal(net.practice_id);
+                    let entry = Registry::rotate_key(
+                        &reg,
+                        ctx.keys,
+                        new_epoch,
+                        sha256_bytes(&wrap_rk),
+                        sha256_bytes(&key_ring),
+                        now_ms(),
+                    )
+                    .map_err(|e| err("invalid", format!("Schlüsselwechsel fehlgeschlagen ({e}).")))?;
+                    let mut wrapped_keys = Vec::new();
+                    for dev in reg.active() {
+                        wrapped_keys.push(wrap::wrap_pk_for_device(&dev.public, net.practice_id, &pk_next, ctx.keys)?);
+                    }
+                    let req = RegistryAppendRequest {
+                        entries: vec![entry],
+                        wrapped_keys,
+                        wrap_rk: Some(wrap_rk.clone()),
+                        key_ring: Some(key_ring),
+                        pairing_ticket: None,
+                    };
+                    Ok((req, new_epoch, ring, wrap_rk))
+                })?;
+                match self.authed(&net, |token| net.transport.registry_append(token, &request)) {
+                    Ok(_) => break (new_epoch, next_ring, wrap_rk),
+                    Err(e) if e.code() == Some(ErrorCode::Conflict) && attempt < 2 => attempt += 1,
+                    Err(e) => return Err(net_error(e)),
+                }
+            };
+            self.write_at(net.generation, |ctx| {
+                save_keyring(ctx.conn(), &next_ring)?;
+                meta_set(ctx.conn(), "wrap_rk", &b64(&wrap_rk))
+            })?;
+            self.fetch_registry(&net).map_err(|f| f.into_error())?;
+            return Ok(json!({ "epoch": new_epoch }));
+        }
+
+        // Offline / single-device practice: advance registry & keyring locally.
+        let new_epoch = self.write(|ctx| {
+            let mut entries = registry_entries(ctx.conn())?;
+            let mut reg = ctx.registry()?;
+            let mut ring = load_keyring(ctx.conn())?;
+            let new_epoch = reg.current_epoch().max(ring.current().epoch()) + 1;
+            let pk_next = PracticeKey::generate(new_epoch);
+            ring.insert(pk_next.clone());
+            let wrap_rk = recovery::wrap_rk(&rk, ctx.practice_id, &pk_next);
+            let key_ring = ring.seal(ctx.practice_id);
+            let entry = Registry::rotate_key(
+                &reg,
+                ctx.keys,
+                new_epoch,
+                sha256_bytes(&wrap_rk),
+                sha256_bytes(&key_ring),
+                now_ms(),
+            )
+            .map_err(|e| err("invalid", format!("Schlüsselwechsel fehlgeschlagen ({e}).")))?;
+            reg.apply(&entry).map_err(|e| internal(format!("Geräteliste ({e})")))?;
+            entries.push(entry);
+            save_registry(ctx.conn(), &entries, &reg)?;
+            save_keyring(ctx.conn(), &ring)?;
+            meta_set(ctx.conn(), "wrap_rk", &b64(&wrap_rk))?;
+            Ok(new_epoch)
+        })?;
+        Ok(json!({ "epoch": new_epoch }))
     }
 
     // ---- device security ---------------------------------------------------------------------------------------

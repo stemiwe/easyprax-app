@@ -13,11 +13,13 @@
     ["start", "Erste Schritte"],
     ["uebersicht", "Dashboard und To-dos"],
     ["klienten", term("Klient:innen")],
+    ["kalender", "Kalender und Videotermine"],
     ["sitzungen", "Sitzungen"],
     ["rechnungen", "Rechnungen"],
     ["module", "Supervisionen und Ausbildungen (optional)"],
     ["statistiken", "Statistiken (im Dashboard)"],
     ["einstellungen", "Einstellungen"],
+    ["export", "Export und Sicherung"],
     ["oberflaeche", "Oberfläche (Farben, Darkmode, Hilfetexte)"],
     ["sicherheit", "Sicherheit und Datenschutz"],
     ["faq", "Häufige Fragen"],
@@ -429,6 +431,36 @@
   </ul>
 </section>
 
+<section class="card help" id="hilfe-kalender">
+  <h2>Kalender und Videotermine</h2>
+  <h3>Kalender</h3>
+  <ul>
+    <li>Ansichten: Woche, Tag, Monat und Liste. Termine für bestehende Akten oder freie Einträge (z. B. Supervision, Pause).</li>
+    <li>Serientermine: wöchentliche oder mehrwöchentliche Wiederholungen (Anzahl oder Enddatum); beim Bearbeiten oder Löschen wahlweise nur diesen oder alle folgenden Termine.</li>
+    <li>Überschneidungen warnt easyPrax direkt im Formular und im Kalender.</li>
+    <li>„Sitzung dokumentieren“ öffnet eine neue Sitzung mit Person, Datum und Dauer vorausgefüllt.</li>
+    <li>Einladungen (mit .ics-Anhang), Erinnerungen und Absagen lassen sich pro Termin senden; auf dem Dashboard gibt es „Erinnerungen für morgen senden“.</li>
+    <li>Kalender-Export (.ics): standardmäßig neutral ohne Namen („Termin“); interne Notizen werden nie exportiert.</li>
+  </ul>
+  <h3>Videotermine (meet.easyprax.at)</h3>
+  <ul>
+    <li>In jeder Akte: „Videolink erstellen“ erzeugt einen eigenen Link für Sie und einen für die Person (365 Tage gültig), direkt zum Kopieren oder Versenden per E-Mail.</li>
+    <li>„Neuen Link erstellen“ macht den bisherigen sofort unbrauchbar.</li>
+    <li>Kalender → Videolinks: zeitlich begrenzte Links (7, 30, 90 oder 365 Tage) für Personen ohne Akte.</li>
+    <li>Jede Praxis signiert ihre Links lokal mit einem eigenen Schlüssel; beim Erneuern des Schlüssels werden sofort alle alten Links ungültig.</li>
+  </ul>
+</section>
+
+<section class="card help" id="hilfe-export">
+  <h2>Export und Sicherung</h2>
+  <ul>
+    <li>Verschlüsselte Sicherung (.easyprax, Einstellungen → Export & Sicherung): enthält die gesamte Praxis samt Dateien; nur das gedruckte Wiederherstellungsblatt kann sie öffnen.</li>
+    <li>Das Dashboard erinnert wöchentlich an eine neue Sicherung; funktioniert auch ohne Sync-Server.</li>
+    <li>Beim Einrichten eines neuen Geräts stellt „Aus Sicherungsdatei wiederherstellen“ alles vollständig offline wieder her.</li>
+    <li>Datenexport (ZIP, DSGVO Art. 15 / 20): gesamte Praxis oder einzelne Akte (Akte → „Akte exportieren“) mit akte.docx, JSON, CSV, Rechnungs-PDFs und Dateien; fragt vorher erneut nach dem Passwort.</li>
+  </ul>
+</section>
+
 <section class="card help" id="hilfe-oberflaeche">
   <h2>Oberfläche (Farben, Darkmode, Hilfetexte)</h2>
   <ul>
@@ -460,12 +492,14 @@
     <li>easyPrax kann den Computer nicht schützen, wenn er gestohlen wird und die Festplatte offen ist. Deshalb prüft es auf diesem Gerät Festplatten-, Swap- und Ruhezustand-Verschlüsselung (z. B. BitLocker unter Windows, LUKS unter Linux).</li>
     <li>Warnungen stehen auf dem Dashboard und unter Einstellungen → Sicherheit. Lässt sich die Verschlüsselung nicht prüfen, sollten Sie das selbst sicherstellen.</li>
   </ul>
-  <h3>Geräte koppeln</h3>
+  <h3>Geräte koppeln, entfernen und Schlüssel erneuern</h3>
   <ul>
     <li>Am bestehenden Gerät: Einstellungen → Geräte und Synchronisierung → „Gerät hinzufügen“. Es erscheint ein Kopplungscode (8 Gruppen) und ein QR-Code. Der Code ist nur kurz gültig.</li>
     <li>Am neuen Gerät: „Gerät zu bestehender Praxis hinzufügen“, Code eintippen, Gerätename und Passwort wählen.</li>
     <li>Beide Geräte zeigen eine Prüfzahl. Nur bestätigen („Stimmt überein“), wenn sie gleich ist; sonst hat sich jemand dazwischengeschaltet.</li>
     <li>Danach holt sich das neue Gerät die Daten. Der Praxisschlüssel wird dabei verschlüsselt übertragen.</li>
+    <li>Gerät entfernen (Einstellungen → Geräte und Synchronisierung): sperrt das Gerät sofort am Sync-Server und erneuert den Praxisschlüssel für alle übrigen Geräte (braucht den Wiederherstellungsschlüssel). Bereits auf dem entfernten Gerät gespeicherte Daten bleiben dort; alle neuen Daten sind geschützt.</li>
+    <li>„Praxisschlüssel erneuern“ wechselt den Schlüssel auch ohne Entfernen eines Geräts; die Geräte prüfen außerdem, ob der Sync-Server Änderungen eines anderen Geräts zurückhält.</li>
   </ul>
   <h3>Wiederherstellung</h3>
   <ul>

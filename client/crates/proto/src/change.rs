@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Error, Hlc, RecordId};
+use crate::{DeviceId, Error, Hlc, RecordId};
 
 /// Most changes in one batch.
 pub const MAX_BATCH_CHANGES: usize = 256;
@@ -56,6 +56,10 @@ impl Change {
 pub struct ChangeBatch {
     /// The changes, in the order they were made.
     pub changes: Vec<Change>,
+    /// Highest `device_seq` the sender had seen from each device when sealing this batch (since 0.4).
+    /// Lets receivers detect a server that withholds or forks another device's history (design §13).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub seen: BTreeMap<DeviceId, u64>,
 }
 
 impl ChangeBatch {
@@ -104,14 +108,14 @@ pub fn split_into_batches(changes: Vec<Change>) -> Result<Vec<ChangeBatch>, Erro
             return Err(Error::TooLarge);
         }
         if current.len() == MAX_BATCH_CHANGES || size + len > MAX_BATCH_BYTES {
-            batches.push(ChangeBatch { changes: std::mem::take(&mut current) });
+            batches.push(ChangeBatch { changes: std::mem::take(&mut current), seen: BTreeMap::new() });
             size = BATCH_OVERHEAD;
         }
         size += len;
         current.push(change);
     }
     if !current.is_empty() {
-        batches.push(ChangeBatch { changes: current });
+        batches.push(ChangeBatch { changes: current, seen: BTreeMap::new() });
     }
     Ok(batches)
 }
@@ -163,7 +167,7 @@ pub(crate) mod tests {
         let mut change = sample_change(1, "x");
         change.fields = fields;
         let delete = Change { op: Op::Delete, fields: BTreeMap::new(), ..sample_change(2, "") };
-        let batch = ChangeBatch { changes: vec![change, delete] };
+        let batch = ChangeBatch { changes: vec![change, delete], seen: BTreeMap::new() };
         let back = ChangeBatch::from_cbor(&batch.to_cbor().unwrap()).unwrap();
         assert_eq!(back, batch);
         // Integer-valued floats stay floats, integers stay integers.
@@ -210,8 +214,8 @@ pub(crate) mod tests {
     fn oversized_change_and_batch_are_refused() {
         let huge = sample_change(1, &"z".repeat(MAX_BATCH_BYTES));
         assert_eq!(split_into_batches(vec![huge.clone()]).unwrap_err(), Error::TooLarge);
-        assert_eq!(ChangeBatch { changes: vec![huge] }.to_cbor().unwrap_err(), Error::TooLarge);
-        let many = ChangeBatch { changes: (0..257).map(|n| sample_change(n, "a")).collect() };
+        assert_eq!(ChangeBatch { changes: vec![huge], seen: BTreeMap::new() }.to_cbor().unwrap_err(), Error::TooLarge);
+        let many = ChangeBatch { changes: (0..257).map(|n| sample_change(n, "a")).collect(), seen: BTreeMap::new() };
         assert_eq!(many.to_cbor().unwrap_err(), Error::TooLarge);
         // Just under the limit works.
         let fits = sample_change(1, &"z".repeat(MAX_BATCH_BYTES - 1024));

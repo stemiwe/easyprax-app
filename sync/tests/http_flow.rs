@@ -367,3 +367,76 @@ fn an_older_app_is_refused_once_a_newer_one_was_there() {
     let token = api.login(other.id, &other.founder).unwrap();
     assert!(api.pull(&token, 0, None).is_ok());
 }
+
+#[test]
+fn meet_key_put_get_and_rotation_hashes() {
+    let server = spawn_test_server();
+    let api = Api::http(&server.url);
+    let p = api.practice();
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+
+    // No meet key yet → 404.
+    let res = agent.get(format!("{}{}", server.url, paths::meet_key(p.id))).call().unwrap();
+    assert_eq!(res.status().as_u16(), 404);
+
+    // PUT meet key with admin token → 200, then GET returns the same key.
+    let key = MeetKey { public_key: [42u8; 32] };
+    let res = agent
+        .put(format!("{}{}", server.url, paths::MEET_KEY))
+        .header("authorization", format!("Bearer {}", p.token))
+        .send_json(&key)
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let got: MeetKey = api.get(&paths::meet_key(p.id), None).unwrap();
+    assert_eq!(got, key);
+
+    // GET /keys also returns wrap_rk.
+    let keys: KeysResponse = api.get(paths::KEYS, Some(&p.token)).unwrap();
+    assert!(keys.wrap_rk.is_some());
+
+    // Rotation entry with committed hashes: mismatched wrap_rk is rejected, matching succeeds.
+    let pk2 = PracticeKey::generate(2);
+    let mut ring = KeyRing::new(p.pk.clone());
+    ring.insert(pk2.clone());
+    let wrap_rk = recovery::wrap_rk(&p.rk, p.id, &pk2);
+    let key_ring = ring.seal(p.id);
+    let sha = |b: &[u8]| -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(b).into()
+    };
+    let entries = api.get::<RegistryResponse>(paths::REGISTRY, Some(&p.token)).unwrap().entries;
+    let state = Registry::verify(&entries, p.id, &FoundingPin::Unpinned, None).unwrap();
+    let rotate = Registry::rotate_key(&state, &p.founder, 2, sha(&wrap_rk), sha(&key_ring), NOW + 1).unwrap();
+    let wrapped = wrap::wrap_pk_for_device(&p.founder.public(), p.id, &pk2, &p.founder).unwrap();
+
+    // Bad hash rejected
+    let bad = api.post::<_, RegistryAppendResponse>(
+        paths::REGISTRY,
+        Some(&p.token),
+        &RegistryAppendRequest {
+            entries: vec![rotate.clone()],
+            wrapped_keys: vec![wrapped.clone()],
+            wrap_rk: Some(recovery::wrap_rk(&p.rk, p.id, &PracticeKey::generate(2))),
+            key_ring: Some(key_ring.clone()),
+            pairing_ticket: None,
+        },
+    );
+    assert_eq!(bad.unwrap_err().code, ErrorCode::BadRequest);
+
+    // Matching hashes accepted
+    let ok = api.post::<_, RegistryAppendResponse>(
+        paths::REGISTRY,
+        Some(&p.token),
+        &RegistryAppendRequest {
+            entries: vec![rotate],
+            wrapped_keys: vec![wrapped],
+            wrap_rk: Some(wrap_rk.clone()),
+            key_ring: Some(key_ring.clone()),
+            pairing_ticket: None,
+        },
+    );
+    assert!(ok.is_ok());
+    let keys: KeysResponse = api.get(paths::KEYS, Some(&p.token)).unwrap();
+    assert_eq!(keys.wrap_rk.as_deref(), Some(wrap_rk.as_slice()));
+    assert_eq!(keys.key_ring.as_deref(), Some(key_ring.as_slice()));
+}

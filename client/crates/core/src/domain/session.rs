@@ -30,6 +30,8 @@ pub(crate) struct Session {
     pub(crate) counts_session: Option<bool>,
     /// Attached files (stored blob references with key); the UI sees `{id, size, mime, name}`.
     pub(crate) files: Vec<Value>,
+    /// Linked calendar appointment (optional, set when created from Kalender → "Sitzung dokumentieren").
+    pub(crate) appointment_id: Option<String>,
     pub(crate) created_at: String,
     pub(crate) updated_at: String,
 }

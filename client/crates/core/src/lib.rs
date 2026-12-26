@@ -26,12 +26,15 @@ use std::time::Instant;
 
 use serde_json::Value;
 
+mod backup;
 mod blobs;
+mod calendar;
 mod db;
 mod devices;
 mod dispatch;
 mod domain;
 mod error;
+mod export;
 mod import;
 mod invoices;
 mod letters;
@@ -47,6 +50,7 @@ mod texts;
 mod transport;
 mod util;
 mod vault;
+mod video;
 mod wipe;
 mod word_import;
 

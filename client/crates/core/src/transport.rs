@@ -49,6 +49,7 @@ pub trait Transport: Send + Sync {
     fn pull(&self, token: &str, query: api::PullQuery) -> TransportResult<api::PullResponse>;
     fn blob_put(&self, token: &str, id: BlobId, data: &[u8]) -> TransportResult<api::BlobPutResponse>;
     fn blob_get(&self, token: &str, id: BlobId) -> TransportResult<Vec<u8>>;
+    fn meet_key_put(&self, token: &str, req: &api::MeetKey) -> TransportResult<api::Empty>;
 }
 
 /// The address as stored: trimmed, without a trailing slash. `https://` is required; plain `http://` is
@@ -201,6 +202,9 @@ impl Transport for HttpTransport {
     }
     fn blob_get(&self, token: &str, id: BlobId) -> TransportResult<Vec<u8>> {
         self.finish(self.request(reqwest::Method::GET, &paths::blob(id), Some(token)).send())
+    }
+    fn meet_key_put(&self, token: &str, req: &api::MeetKey) -> TransportResult<api::Empty> {
+        Self::json(self.finish(self.request(reqwest::Method::PUT, paths::MEET_KEY, Some(token)).json(req).send())?)
     }
 }
 

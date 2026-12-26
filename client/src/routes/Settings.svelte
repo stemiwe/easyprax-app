@@ -13,6 +13,7 @@
   import MailLogPage from "./system/MailLogPage.svelte";
   import About from "./system/About.svelte";
   import Import from "./system/Import.svelte";
+  import ExportBackup from "./system/ExportBackup.svelte";
   import DeleteData from "./system/DeleteData.svelte";
   import Appearance from "./settings/Appearance.svelte";
   import SupervisionSettings from "./settings/Supervision.svelte";
@@ -26,7 +27,7 @@
     ["supervisionen", "Supervisionen", "/einstellungen/supervisionen"], ["ausbildungen", "Ausbildungen", "/einstellungen/ausbildungen"]];
   const TABS = $derived<Record<Group, [string, string][]>>({
     allgemein: [["praxis", "Praxis"], ["versand", "E-Mail"], ["geraete", "Geräte und Synchronisierung"], ["sicherheit", "Sicherheit"],
-      ["import", "Datenimport"], ["loeschen", "Daten löschen"], ["oberflaeche", "Oberfläche"], ["ueber", "Über"]],
+      ["import", "Datenimport"], ["export", "Export & Sicherung"], ["loeschen", "Daten löschen"], ["oberflaeche", "Oberfläche"], ["ueber", "Über"]],
     sitzungen: [["felder", "Sitzungsfelder"], ["arten", "Dienstleistungen"], ["dauer", "Sitzungsdauer"], ["diktat", "Diktat"]],
     rechnungen: [["rechnungen", "Rechnungen"], ["vorlagen", "E-Mail-Vorlagen"]],
     supervisionen: [["modul", "Supervisionen"]], ausbildungen: [["modul", "Ausbildungen"]],
@@ -53,6 +54,7 @@
 {:else if tab === "geraete"}<Sync /><div class="sep"></div><Devices />
 {:else if tab === "sicherheit"}<Security />
 {:else if tab === "import"}<Import />
+{:else if tab === "export"}<ExportBackup />
 {:else if tab === "loeschen"}<DeleteData />
 {:else if tab === "oberflaeche"}<Appearance />
 {:else if tab === "ueber"}<About />

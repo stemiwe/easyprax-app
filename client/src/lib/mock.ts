@@ -10,8 +10,8 @@
 // - `?update=0.2.0` offers that version as an update ("Nach Updates suchen"); `?update=offline` makes the check fail.
 
 import type {
-  ApiError, AppState, BlobRef, Client, DeleteAllResult, Device, DiskCheck, DiskWarning, Id, ImportMatchBy, ImportPreview, ImportRow, Invoice, InvoiceDefaults, InvoiceKind,
-  PaymentPreview, PaymentRow, WordPreview, WordRow,
+  ApiError, Appointment, AppState, BlobRef, Client, DeleteAllResult, Device, DiskCheck, DiskWarning, Id, ImportMatchBy, ImportPreview, ImportRow, Invoice, InvoiceDefaults, InvoiceKind,
+  MeetRoom, PaymentPreview, PaymentRow, WordPreview, WordRow,
   MailLog, MailPreview, MailTemplate, PairingOffer, PairingState, PaymentMethod, Practice, RecordType, RecoveryInfo,
   Session, SessionDuration, SessionField, SessionKind, Supervision, Training, SyncStatus, UpdateChannel, UpdateCheck, UpdateStatus, DestroyResult, InvoiceVersion
 } from "./api";
@@ -191,8 +191,8 @@ function fakeQr(seed: string): string {
 type Stored<T> = T & { _send_failed?: boolean; _imported?: boolean };
 type Tables = {
   session_field: Map<Id, SessionField>; session_kind: Map<Id, SessionKind>; session_duration: Map<Id, SessionDuration>; mail_template: Map<Id, MailTemplate>;
-  client: Map<Id, Client>; session: Map<Id, Session>; invoice: Map<Id, Stored<Invoice>>; mail_log: Map<Id, MailLog>;
-  supervision: Map<Id, Supervision>; training: Map<Id, Training>;
+  client: Map<Id, Client>; session: Map<Id, Session>; invoice: Map<Id, Stored<Invoice>>; appointment: Map<Id, Appointment>; meet_room: Map<Id, MeetRoom>;
+  mail_log: Map<Id, MailLog>; supervision: Map<Id, Supervision>; training: Map<Id, Training>;
 };
 
 interface MockState {
@@ -211,6 +211,9 @@ interface MockState {
   blobs: Map<Id, { data: string; mime: string; name: string }>;
   refs: Map<Id, BlobRef>;
   devices: Device[];
+  epoch: number;
+  last_backup: string | null;
+  meet_enabled: boolean;
   sync: { server_url: string; last_sync: string | null; pending: number; syncing: boolean };
   pairing: { state: PairingState["state"]; check_number: string; expires: number; timer: ReturnType<typeof setTimeout> | null } | null;
   disk: DiskCheck;
@@ -231,14 +234,15 @@ const DISK_WARNINGS: DiskWarning[] = [
 ];
 
 function emptyTables(): Tables {
-  return { session_field: new Map(), session_kind: new Map(), session_duration: new Map(), mail_template: new Map(), client: new Map(), session: new Map(), invoice: new Map(), mail_log: new Map(), supervision: new Map(), training: new Map() };
+  return { session_field: new Map(), session_kind: new Map(), session_duration: new Map(), mail_template: new Map(), client: new Map(), session: new Map(), invoice: new Map(), appointment: new Map(), meet_room: new Map(), mail_log: new Map(), supervision: new Map(), training: new Map() };
 }
 
 function freshState(): MockState {
   return {
     stage: "new", passphrase: "", device_label: "", auto_lock_minutes: 15, last_touch: Date.now(), practice_id: "",
     recovery: null, confirm: [], pending_practice_name: "", practice: null, smtp_password: "", t: emptyTables(),
-    blobs: new Map(), refs: new Map(), devices: [], sync: { server_url: "", last_sync: null, pending: 0, syncing: false }, pairing: null,
+    blobs: new Map(), refs: new Map(), devices: [], epoch: 1, last_backup: null, meet_enabled: false,
+    sync: { server_url: "", last_sync: null, pending: 0, syncing: false }, pairing: null,
     disk: { warnings: clone(DISK_WARNINGS), acknowledged: false, supported: true }, clipboard_timer: null,
   };
 }
@@ -916,6 +920,22 @@ function saveRecord(type: RecordType, id: Id | undefined, fields: Record<string,
       s.t.client.set(next.id, next); changed();
       return outClient(next);
     }
+    case "appointment": {
+      const cur = id ? s.t.appointment.get(id) ?? fail("not_found", "Dieser Termin ist nicht (mehr) vorhanden.") : null;
+      const next: Appointment = {
+        id: cur?.id ?? uuid7(), client_id: null, title: "", date: today(), start_time: "09:00",
+        minutes: practice().minutes_per_unit || 50, location: "praxis", location_text: "", status: "planned",
+        note: "", series_id: null, series_interval_weeks: null, created_at: cur?.created_at ?? nowIso(), updated_at: nowIso(), ...cur, ...f,
+      } as Appointment;
+      next.client_id = next.client_id ? String(next.client_id).trim() : null;
+      next.title = String(next.title ?? "").trim();
+      if (!isDate(next.date)) invalid("Datum: bitte ein gültiges Datum eingeben.");
+      if (!/^\d{2}:\d{2}$/.test(next.start_time)) invalid("Uhrzeit: bitte im Format HH:MM eingeben.");
+      if (!next.client_id && !next.title) invalid("Bitte eine Person oder einen Titel für den Termin angeben.");
+      next.updated_at = nowIso();
+      s.t.appointment.set(next.id, next); changed();
+      return outAppointment(next);
+    }
     case "session": {
       for (const k of ["invoice_id", "texts", "created_at", "updated_at", "nr", "total_nr", "missing_fields"]) delete f[k];
       if ("files" in f) f.files = filesIn(f.files);
@@ -1079,6 +1099,12 @@ function removeRecord(type: RecordType, id: Id): {} {
     case "training":
       if (!s.t.training.delete(id)) fail("not_found", "Diese Ausbildung gibt es nicht (mehr).");
       break;
+    case "appointment":
+      if (!s.t.appointment.delete(id)) fail("not_found", "Dieser Termin ist nicht (mehr) vorhanden.");
+      break;
+    case "meet_room":
+      if (!s.t.meet_room.delete(id)) fail("not_found", "Dieser Videolink ist nicht (mehr) vorhanden.");
+      break;
     case "mail_template": {
       const m = s.t.mail_template.get(id) ?? fail("not_found", "Diese Vorlage gibt es nicht (mehr).");
       if (s.t.mail_template.size <= 1) invalid("Mindestens eine Vorlage wird gebraucht.");
@@ -1160,7 +1186,30 @@ function listRecords(a: { type: RecordType; client_id?: Id; filter?: string }): 
       return clone([...s.t.mail_log.values()].sort((x, y) => (x.at < y.at ? 1 : x.at > y.at ? -1 : x.id < y.id ? 1 : -1)));
     case "supervision": return [...s.t.supervision.values()].sort((x, y) => (x.date === y.date ? (x.id < y.id ? 1 : -1) : x.date < y.date ? 1 : -1)).map(outSupervision);
     case "training": return clone([...s.t.training.values()].sort((x, y) => (x.date === y.date ? (x.id < y.id ? 1 : -1) : x.date < y.date ? 1 : -1)));
+    case "appointment":
+      return [...s.t.appointment.values()]
+        .filter((x) => !a.client_id || x.client_id === a.client_id)
+        .sort((x, y) => x.date.localeCompare(y.date) || x.start_time.localeCompare(y.start_time) || x.id.localeCompare(y.id))
+        .map(outAppointment);
+    case "meet_room":
+      return clone([...s.t.meet_room.values()].sort((x, y) => y.created_at.localeCompare(x.created_at)));
   }
+}
+
+function outAppointment(a: Appointment): Appointment {
+  const c = a.client_id ? s.t.client.get(a.client_id) : undefined;
+  const parseM = (hhmm: string) => { const [h, m] = hhmm.split(":").map(Number); return (h || 0) * 60 + (m || 0); };
+  const st = parseM(a.start_time), en = st + a.minutes;
+  const end_time = `${String(Math.floor((en % 1440) / 60)).padStart(2, "0")}:${String(en % 60).padStart(2, "0")}`;
+  const client_name = c ? `${c.last_name} ${c.first_name}`.trim() : "";
+  const client_kuerzel = c ? shortOf(c) : "";
+  const label = client_name ? (a.title ? `${client_name} – ${a.title}` : client_name) : (a.title || "Termin");
+  const place = a.location === "online" ? (a.location_text || "Online (Videotermin)") : a.location === "other" ? a.location_text : (a.location_text || "Praxis");
+  const overlaps = a.status === "cancelled" ? [] : [...s.t.appointment.values()]
+    .filter((o) => o.id !== a.id && o.status !== "cancelled" && o.date === a.date && parseM(o.start_time) < en && parseM(o.start_time) + o.minutes > st)
+    .map((o) => o.id);
+  const sess = [...s.t.session.values()].find((x) => x.appointment_id === a.id || (a.client_id && x.client_id === a.client_id && x.date === a.date));
+  return { ...clone(a), end_time, client_name, client_kuerzel, label, place, overlaps, session_id: sess?.id ?? null };
 }
 
 function getRecord(type: RecordType, id?: Id): unknown {
@@ -1172,6 +1221,7 @@ function getRecord(type: RecordType, id?: Id): unknown {
     case "session": return outSession(s.t.session.get(id) ?? missing());
     case "invoice": return outInvoice(s.t.invoice.get(id) ?? missing());
     case "supervision": return outSupervision(s.t.supervision.get(id) ?? missing());
+    case "appointment": return outAppointment(s.t.appointment.get(id) ?? missing());
     default: return clone((s.t[type] as Map<Id, unknown>).get(id) ?? missing());
   }
 }
@@ -1383,7 +1433,7 @@ function syncStatus(): SyncStatus {
   return {
     server_url: url, state: !url ? "off" : offline ? "offline" : s.sync.syncing ? "syncing" : "idle",
     error: offline ? "Der Sync-Server ist nicht erreichbar. Änderungen bleiben auf diesem Gerät und werden später übertragen." : "",
-    last_sync: s.sync.last_sync, pending: s.sync.pending, devices: s.devices.filter((d) => !d.revoked).length, update_needed: false,
+    last_sync: s.sync.last_sync, pending: s.sync.pending, devices: s.devices.filter((d) => !d.revoked).length, epoch: s.epoch, update_needed: false,
     outdated: s.devices.filter((d) => d.outdated && !d.revoked).map((d) => d.label),
   };
 }
@@ -1767,6 +1817,174 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
       if (d.this_device) s.device_label = label;
       return {};
     }
+    case "device_revoke": {
+      if (!checkRecoveryKey(String(a.recovery_key ?? "")).ok) fail("bad_recovery_key", "Der Wiederherstellungsschlüssel stimmt nicht.");
+      const d = s.devices.find((x) => x.id === a.id) ?? fail("not_found", "Dieses Gerät gibt es nicht (mehr).");
+      if (d.this_device) fail("invalid", "Dieses Gerät kann sich nicht selbst entfernen.");
+      if (d.revoked) fail("not_found", "Dieses Gerät wurde schon entfernt.");
+      d.revoked = true;
+      s.epoch += 1;
+      return { epoch: s.epoch };
+    }
+    case "rotate_key": {
+      if (!checkRecoveryKey(String(a.recovery_key ?? "")).ok) fail("bad_recovery_key", "Der Wiederherstellungsschlüssel stimmt nicht.");
+      s.epoch += 1;
+      return { epoch: s.epoch };
+    }
+    case "export_data": {
+      if (a.passphrase !== s.passphrase) fail("wrong_passphrase", "Das Passwort stimmt nicht.");
+      return { files: 12, missing: [] };
+    }
+    case "backup_status": {
+      const due = !s.last_backup || (Date.now() - Date.parse(s.last_backup)) >= 7 * 86400000;
+      return { last_backup: s.last_backup, due };
+    }
+    case "backup_create": {
+      s.last_backup = nowIso();
+      return { size: 16384, records: s.t.client.size + s.t.session.size + s.t.invoice.size, blobs: s.blobs.size, missing_blobs: 0, last_backup: s.last_backup };
+    }
+    case "backup_restore": {
+      if (s.stage !== "new") fail("already_set_up", "Auf diesem Gerät ist schon eine Praxis eingerichtet.");
+      if (!checkRecoveryKey(String(a.recovery_key ?? "")).ok) fail("bad_recovery_key", "Der Wiederherstellungsschlüssel stimmt nicht.");
+      if (!String(a.device_label ?? "").trim()) invalid("Der Name des Geräts fehlt.");
+      checkPassphrase(a.passphrase);
+      s.passphrase = a.passphrase; s.device_label = a.device_label.trim(); s.practice_id = MOCK_PRACTICE_ID;
+      seed("Praxis Muster (Sicherung)");
+      s.last_backup = nowIso();
+      s.stage = "unlocked"; s.last_touch = Date.now();
+      return appState();
+    }
+    case "appointment_save_series": {
+      if (!a.id && a.repeat) {
+        const sid = uuid7();
+        const interval = Math.max(1, Number(a.repeat.interval_weeks) || 1);
+        const count = Math.min(104, Number(a.repeat.count) || 104);
+        const until = a.repeat.until ? String(a.repeat.until) : null;
+        const out: Appointment[] = [];
+        let cur = String(a.fields?.date ?? today());
+        while (out.length < count && (!until || cur <= until)) {
+          out.push(saveRecord("appointment", undefined, { ...a.fields, date: cur, series_id: sid, series_interval_weeks: interval }) as Appointment);
+          cur = addDays(cur, interval * 7);
+        }
+        return out;
+      }
+      if (a.id && a.scope === "following") {
+        const old = s.t.appointment.get(a.id) ?? fail("not_found", "Dieser Termin ist nicht (mehr) vorhanden.");
+        const first = saveRecord("appointment", a.id, a.fields ?? {}) as Appointment;
+        const delta = Math.round((Date.parse(first.date) - Date.parse(old.date)) / 86400000);
+        const out: Appointment[] = [first];
+        if (old.series_id) {
+          for (const o of [...s.t.appointment.values()]) {
+            if (o.id !== old.id && o.series_id === old.series_id && (o.date > old.date || (o.date === old.date && o.start_time > old.start_time))) {
+              const patch = { ...(a.fields ?? {}), date: delta ? addDays(o.date, delta) : o.date };
+              out.push(saveRecord("appointment", o.id, patch) as Appointment);
+            }
+          }
+        }
+        return out;
+      }
+      return [saveRecord("appointment", a.id || undefined, a.fields ?? {})];
+    }
+    case "appointment_remove_series": {
+      const target = s.t.appointment.get(a.id) ?? fail("not_found", "Dieser Termin ist nicht (mehr) vorhanden.");
+      let removed = 1;
+      s.t.appointment.delete(target.id);
+      if (a.scope === "following" && target.series_id) {
+        for (const o of [...s.t.appointment.values()]) {
+          if (o.series_id === target.series_id && (o.date > target.date || (o.date === target.date && o.start_time > target.start_time))) {
+            s.t.appointment.delete(o.id);
+            removed++;
+          }
+        }
+      }
+      changed();
+      return { removed };
+    }
+    case "calendar_ics": {
+      const all = (listRecords({ type: "appointment" }) as Appointment[]).filter((x) => !a.id ? x.status !== "cancelled" : x.id === a.id);
+      const ics = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//easyPrax//Kalender//DE",
+        ...all.flatMap((x) => ["BEGIN:VEVENT", `UID:${x.id}@easyprax`, `SUMMARY:${a.names === "full" ? x.label : a.names === "initials" && x.client_kuerzel ? `Termin ${x.client_kuerzel}` : x.client_id ? "Termin" : x.title}`, "END:VEVENT"]),
+        "END:VCALENDAR"].join("\r\n") + "\r\n";
+      return { ics, filename: a.id ? "Termin.ics" : `easyPrax-Kalender-${today()}.ics`, count: all.length };
+    }
+    case "calendar_export": return { count: s.t.appointment.size };
+    case "appointment_mail_preview": {
+      const ap = outAppointment(s.t.appointment.get(a.id) ?? fail("not_found", "Termin nicht gefunden."));
+      const c = (ap.client_id ? s.t.client.get(ap.client_id) : undefined) ?? fail("invalid", "Dieser Termin ist keiner Akte zugeordnet.");
+      const kind = a.kind || "invite";
+      return {
+        to: c.email,
+        subject: `${kind === "cancel" ? "Terminabsage" : kind === "remind" ? "Terminerinnerung" : "Terminbestätigung"}: ${formatDate(ap.date)} um ${ap.start_time} Uhr`,
+        body: `${anrede(c)},\n\nTermin am ${formatDate(ap.date)} um ${ap.start_time} Uhr (${ap.minutes} Minuten).\nOrt: ${ap.place}`,
+        attachment: kind === "invite" ? "termin.ics" : "",
+      };
+    }
+    case "appointment_mail_send": {
+      const ap = s.t.appointment.get(a.id) ?? fail("not_found", "Termin nicht gefunden.");
+      const c = (ap.client_id ? s.t.client.get(ap.client_id) : undefined) ?? fail("invalid", "Dieser Termin ist keiner Akte zugeordnet.");
+      if (!c.email && a.mode !== "program") fail("no_email", "In der Akte ist keine E-Mail-Adresse eingetragen.");
+      const log: MailLog = { id: uuid7(), at: nowIso(), client_id: c.id, invoice_id: null, recipient: c.email, kind: a.kind || "invite", subject: a.subject || `Termin ${formatDate(ap.date)}`, ok: true, error: "", copy: false, via: a.mode === "program" ? "program" : "" };
+      s.t.mail_log.set(log.id, log);
+      return { to: c.email };
+    }
+    case "calendar_reminders_due": {
+      const tmr = addDays(today(), 1);
+      return (listRecords({ type: "appointment" }) as Appointment[])
+        .filter((x) => x.date === tmr && x.status === "planned" && x.client_id && s.t.client.get(x.client_id)?.email)
+        .map((x) => ({ id: x.id, client_id: x.client_id!, client_name: x.client_name ?? "", email: s.t.client.get(x.client_id!)!.email, date: x.date, start_time: x.start_time, minutes: x.minutes }));
+    }
+    case "calendar_reminders_send": {
+      const ids: Id[] = a.ids?.length ? a.ids : [];
+      return { sent: ids.length, failed: 0, errors: [] };
+    }
+    case "video_status": return { enabled: s.meet_enabled, key_registered: s.meet_enabled, meet_url: "https://meet.easyprax.at" };
+    case "video_client_create": {
+      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
+      s.meet_enabled = true;
+      const exp = new Date(Date.now() + 365 * 86400000).toISOString();
+      const room = b32encode(randomBytes(12)).toLowerCase();
+      c.video_links = {
+        therapist: `https://meet.easyprax.at/#${s.practice_id}.${room}.t.${Math.floor(Date.now() / 1000) + 31536000}.${"a".repeat(86)}`,
+        client: `https://meet.easyprax.at/#${s.practice_id}.${room}.c.${Math.floor(Date.now() / 1000) + 31536000}.${"b".repeat(86)}`,
+        expires: exp,
+      };
+      changed();
+      return { ...c.video_links, key_registered: true };
+    }
+    case "video_client_remove": {
+      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
+      c.video_links = null;
+      changed();
+      return {};
+    }
+    case "video_client_send": {
+      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
+      if (!c.email && a.mode !== "program") fail("no_email", "In der Akte ist keine E-Mail-Adresse eingetragen.");
+      return { to: c.email };
+    }
+    case "video_room_create": {
+      const title = String(a.title ?? "").trim();
+      if (!title) invalid("Bitte einen Titel für den Videolink eingeben.");
+      const days = Number(a.days) || 30;
+      s.meet_enabled = true;
+      const room = b32encode(randomBytes(12)).toLowerCase();
+      const exp = new Date(Date.now() + days * 86400000).toISOString();
+      const rec: MeetRoom = {
+        id: uuid7(), title, expires: exp, valid_days: days, created_at: nowIso(), expired: false,
+        therapist_link: `https://meet.easyprax.at/#${s.practice_id}.${room}.t.${Math.floor(Date.now() / 1000) + days * 86400}.${"a".repeat(86)}`,
+        client_link: `https://meet.easyprax.at/#${s.practice_id}.${room}.c.${Math.floor(Date.now() / 1000) + days * 86400}.${"b".repeat(86)}`,
+      };
+      s.t.meet_room.set(rec.id, rec);
+      changed();
+      return clone(rec);
+    }
+    case "video_room_remove": {
+      s.t.meet_room.delete(a.id);
+      changed();
+      return {};
+    }
+    case "video_rotate_key": { s.meet_enabled = true; return { key_registered: true }; }
+    case "open_meet": return {};
     case "pairing_start": {
       if (!s.sync.server_url) fail("sync_off", "Zum Hinzufügen eines Geräts muss zuerst die Synchronisierung eingerichtet sein (Einstellungen → Geräte und Synchronisierung).");
       if (s.sync.server_url.includes("ausfall")) fail("offline", "Der Sync-Server ist nicht erreichbar.");

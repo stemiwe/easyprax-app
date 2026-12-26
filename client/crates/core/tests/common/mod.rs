@@ -209,6 +209,10 @@ impl Transport for WiredTransport {
         self.up()?;
         self.inner.blob_get(token, id)
     }
+    fn meet_key_put(&self, token: &str, req: &api::MeetKey) -> TransportResult<api::Empty> {
+        self.up()?;
+        self.inner.meet_key_put(token, req)
+    }
 }
 
 pub struct Device {

@@ -348,8 +348,8 @@ fn the_whole_ui_story_through_dispatch() {
         if matches!(cmd.as_str(), "lock" | "setup_cancel" | "pairing_cancel") {
             continue;
         }
-        // update_*, dictation_*, open_website and open_support are answered by the Tauri shell, never by the core
-        if cmd.starts_with("update_") || cmd.starts_with("dictation_") || cmd == "open_website" || cmd == "open_support" {
+        // update_*, dictation_*, open_website, open_support and open_meet are answered by the Tauri shell, never by the core
+        if cmd.starts_with("update_") || cmd.starts_with("dictation_") || matches!(cmd.as_str(), "open_website" | "open_support" | "open_meet") {
             continue;
         }
         if let Err(e) = d.try_call(&cmd, json!({})) {

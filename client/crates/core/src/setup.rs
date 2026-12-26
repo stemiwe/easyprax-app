@@ -364,6 +364,16 @@ impl Core {
         // The chain must start with the founding entry that this recovery key endorsed: nothing else is trusted.
         let mut registry = Registry::verify(&entries, practice_id, &FoundingPin::Recovery(auth.public()), None)
             .map_err(|_| err("server", "Die Geräteliste vom Server passt nicht zu diesem Wiederherstellungsschlüssel."))?;
+        if let Some(expected) = registry.wrap_rk_hash() {
+            if easyprax_proto::sha256_bytes(&login.wrap_rk) != expected {
+                return fail("server", "Der Sync-Server hat einen veralteten oder falschen Wiederherstellungs-Umschlag geliefert.");
+            }
+        }
+        if let Some(expected) = registry.key_ring_hash() {
+            if login.key_ring.as_deref().map(easyprax_proto::sha256_bytes) != Some(expected) {
+                return fail("server", "Der Sync-Server hat einen veralteten oder falschen Schlüsselbund geliefert.");
+            }
+        }
         let pk = recovery::unwrap_rk(&rk, practice_id, &login.wrap_rk).map_err(|_| bad_key())?;
         let ring = match &login.key_ring {
             Some(sealed) => KeyRing::open(pk, practice_id, sealed)?,
@@ -392,6 +402,7 @@ impl Core {
             }
         };
         save_keyring(&session.conn, &ring)?;
+        meta_set(&session.conn, "wrap_rk", &b64(&login.wrap_rk))?;
         meta_set(&session.conn, "server_url", &url)?;
         if registry.device(session.keys.device_id()).is_none() {
             let entry = Registry::add_recovered_device(&registry, &auth, session.keys.public(), now_ms()).map_err(|e| internal(format!("Geräteliste ({e})")))?;

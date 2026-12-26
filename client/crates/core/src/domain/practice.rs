@@ -75,6 +75,10 @@ pub(crate) struct Practice {
     pub(crate) trainings_until: Option<String>,
     /// Only trainings from this date on count; none = all.
     pub(crate) trainings_from: Option<String>,
+    /// Per-practice Ed25519 signing key for v2 video links on meet.easyprax.at (base64, E2E synced, never sent to UI).
+    pub(crate) meet_key_secret: String,
+    /// Public half of `meet_key_secret` (base64, registered on the sync server via `PUT /v1/meet-key`).
+    pub(crate) meet_key_pub: String,
 }
 
 impl Default for Practice {
@@ -126,6 +130,8 @@ impl Default for Practice {
             trainings_needed: None,
             trainings_until: None,
             trainings_from: None,
+            meet_key_secret: String::new(),
+            meet_key_pub: String::new(),
         }
     }
 }
@@ -173,6 +179,8 @@ fn view(ctx: &Ctx, practice: &Practice) -> Result<Value> {
     map.insert("smtp_password".into(), json!(""));
     map.insert("fonts".into(), json!(easyprax_docs::INVOICE_FONTS));
     map.insert("smtp_password_set".into(), json!(!practice.smtp_password.is_empty()));
+    map.remove("meet_key_secret");
+    map.remove("meet_key_pub");
     Ok(Value::Object(map))
 }
 
@@ -202,7 +210,7 @@ fn image_ref(ctx: &Ctx, current: &Value, wanted: &Value) -> Result<Value> {
 pub(crate) fn save(ctx: &Ctx, patch: &Map<String, Value>) -> Result<Value> {
     let stored = ctx.store.get(PRACTICE, &ctx.practice_key())?.ok_or_else(|| internal("Die Praxisdaten fehlen"))?;
     let old: Practice = load(stored.clone())?;
-    let mut p: Practice = patched(&old, patch, &["logo", "signature", "smtp_password"])?;
+    let mut p: Practice = patched(&old, patch, &["logo", "signature", "smtp_password", "meet_key_secret", "meet_key_pub"])?;
 
     p.name = p.name.trim().to_string();
     if p.name.is_empty() {

@@ -10,7 +10,7 @@
   let open = $state(false);
   const section = $derived(route.parts[0] ?? "");
   const tabs = $derived<[string, string, IconName][]>([
-    ["", "Dashboard", "dashboard"], ["klienten", term("Klient:innen"), "users"], ["sitzungen", "Sitzungen", "sessions"],
+    ["", "Dashboard", "dashboard"], ["klienten", term("Klient:innen"), "users"], ["kalender", "Kalender", "calendar"], ["sitzungen", "Sitzungen", "sessions"],
     ["rechnungen", "Rechnungen", "money"],
     // Optional modules (Einstellungen → Supervisionen / Ausbildungen), right after Rechnungen.
     ...(app.practice?.supervision_active ? [["supervisionen", "Supervisionen", "supervision"] as [string, string, IconName]] : []),
@@ -19,7 +19,7 @@
   ]);
   // Hotkey letter per tab (index into the label): the fixed items get their first letters first, so optional items
   // that may be added (Supervisionen, Ausbildungen) only take what is left, wherever they sit in the list.
-  const FIXED = new Set(["", "klienten", "sitzungen", "rechnungen", "einstellungen", "hilfe"]);
+  const FIXED = new Set(["", "klienten", "kalender", "sitzungen", "rechnungen", "einstellungen", "hilfe"]);
   const letters = $derived.by(() => {
     const order = tabs.map((_, i) => i).sort((a, b) => Number(!FIXED.has(tabs[a][0])) - Number(!FIXED.has(tabs[b][0])) || a - b);
     const found = assignKeys(order.map((i) => tabs[i][1]));

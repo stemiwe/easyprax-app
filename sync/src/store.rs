@@ -94,6 +94,12 @@ CREATE TABLE IF NOT EXISTS practice_schema (
     practice_id BLOB PRIMARY KEY,
     schema INTEGER NOT NULL
 ) WITHOUT ROWID;
+-- per-practice Ed25519 public key for v2 video links on meet.easyprax.at (since 0.4)
+CREATE TABLE IF NOT EXISTS meet_keys (
+    practice_id BLOB PRIMARY KEY,
+    public_key BLOB NOT NULL,
+    updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
 ";
 
 /// One-time access codes for creating a practice: only their hash, never the text.
@@ -707,12 +713,16 @@ impl Store {
         if adds && chain_len + req.entries.len() as u64 > MAX_REGISTRY_ENTRIES {
             return Err(too_large("the registry chain is full"));
         }
-        let (mut added, mut revoked) = (Vec::new(), Vec::new());
+        let (mut added, mut revoked, mut rotated) = (Vec::new(), Vec::new(), None::<(u32, Option<[u8; 32]>, Option<[u8; 32]>)>);
         for entry in &req.entries {
             state.apply(entry).map_err(|e| ApiError::bad(e.to_string()))?;
             match entry.action {
                 Action::Add => added.push(entry.device.device_id),
                 Action::Revoke => revoked.push(entry.device.device_id),
+                Action::Rotate => {}
+            }
+            if let Some(epoch) = entry.epoch {
+                rotated = Some((epoch, entry.wrap_rk_hash, entry.key_ring_hash));
             }
         }
 
@@ -730,6 +740,25 @@ impl Store {
         for device_id in &added {
             if state.is_active(*device_id) && !req.wrapped_keys.iter().any(|k| k.recipient == *device_id) {
                 return Err(ApiError::bad("an added device has no wrapped key"));
+            }
+        }
+        if let Some((epoch, wrap_rk_hash, key_ring_hash)) = rotated {
+            for active in state.active() {
+                if !req.wrapped_keys.iter().any(|k| k.recipient == active.public.device_id && k.epoch == epoch) {
+                    return Err(ApiError::bad("rotation must include a wrapped key for every active device"));
+                }
+            }
+            if let Some(expected) = wrap_rk_hash {
+                let got = req.wrap_rk.as_deref().map(|w| sha256(&[w]));
+                if got != Some(expected) {
+                    return Err(ApiError::bad("wrap_rk does not match the hash signed in the registry"));
+                }
+            }
+            if let Some(expected) = key_ring_hash {
+                let got = req.key_ring.as_deref().map(|k| sha256(&[k]));
+                if got != Some(expected) {
+                    return Err(ApiError::bad("key_ring does not match the hash signed in the registry"));
+                }
             }
         }
         if req.wrap_rk.as_ref().is_some_and(|w| w.len() != recovery::WRAP_RK_LEN) {
@@ -817,9 +846,38 @@ impl Store {
         for row in rows {
             wrapped_keys.push(from_json(&row?)?);
         }
-        let key_ring =
-            self.conn.query_row("SELECT key_ring FROM practices WHERE id = ?1", params![auth.practice_id.as_bytes()], |r| r.get(0))?;
-        Ok(KeysResponse { wrapped_keys, key_ring })
+        let (key_ring, wrap_rk): (Option<Vec<u8>>, Vec<u8>) = self.conn.query_row(
+            "SELECT key_ring, wrap_rk FROM practices WHERE id = ?1",
+            params![auth.practice_id.as_bytes()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(KeysResponse { wrapped_keys, key_ring, wrap_rk: Some(wrap_rk) })
+    }
+
+    // ---- meet keys ---------------------------------------------------------------------------
+
+    pub(crate) fn meet_key_put(&mut self, auth: &Auth, req: MeetKey, now: u64) -> Result<Empty, ApiError> {
+        let caller = auth.device()?;
+        let state = self.registry(auth.practice_id)?;
+        if !state.is_admin(caller) {
+            return Err(forbidden("not an admin device"));
+        }
+        self.conn.execute(
+            "INSERT INTO meet_keys (practice_id, public_key, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (practice_id) DO UPDATE SET public_key = ?2, updated_at = ?3",
+            params![auth.practice_id.as_bytes(), req.public_key.as_slice(), db_int(now)],
+        )?;
+        Ok(Empty {})
+    }
+
+    pub(crate) fn meet_key_get(&self, practice_id: PracticeId) -> Result<MeetKey, ApiError> {
+        let row: Option<Vec<u8>> = self
+            .conn
+            .query_row("SELECT public_key FROM meet_keys WHERE practice_id = ?1", params![practice_id.as_bytes()], |r| r.get(0))
+            .optional()?;
+        let bytes = row.ok_or_else(|| not_found("no meet key for this practice"))?;
+        let public_key: [u8; 32] = bytes.try_into().map_err(|_| ApiError::internal("stored meet key has wrong length"))?;
+        Ok(MeetKey { public_key })
     }
 
     // ---- pairing -----------------------------------------------------------------------------

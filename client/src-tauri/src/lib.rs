@@ -97,12 +97,46 @@ fn dictation(core: &Core, dictation: &Arc<Dictation>, cmd: &str, args: &Value) -
     dictation.dispatch(cmd, args).map_err(|e| CoreError { code: e.code, message: e.message })
 }
 
+/// Generic save dialog helper for ZIP / `.easyprax` / `.ics` exports (the UI never names a path).
+fn save_dialog(app: &AppHandle, mut args: Value, title: &str, default_name: &str, filter_label: &str, exts: &[&str]) -> Result<Value, CoreError> {
+    let suggestion = args.get("filename").and_then(Value::as_str).unwrap_or(default_name);
+    let name: String = suggestion.chars().filter(|c| !matches!(c, '/' | '\\' | '\0')).collect();
+    let chosen = app
+        .dialog()
+        .file()
+        .set_title(title)
+        .set_file_name(if name.is_empty() { default_name } else { name.as_str() })
+        .add_filter(filter_label, exts)
+        .blocking_save_file()
+        .and_then(|file| file.into_path().ok())
+        .ok_or_else(|| CoreError { code: "cancelled".into(), message: "Speichern abgebrochen.".into() })?;
+    args["path"] = Value::String(chosen.to_string_lossy().into_owned());
+    Ok(args)
+}
+
+/// Open dialog for restoring an encrypted `.easyprax` backup file.
+fn backup_open_target(app: &AppHandle, mut args: Value) -> Result<Value, CoreError> {
+    if args.get("data").and_then(Value::as_str).is_some_and(|d| !d.is_empty()) {
+        return Ok(args);
+    }
+    let chosen = app
+        .dialog()
+        .file()
+        .set_title("Sicherungsdatei (.easyprax) wählen")
+        .add_filter("easyPrax-Sicherung", &["easyprax"])
+        .blocking_pick_file()
+        .and_then(|file| file.into_path().ok())
+        .ok_or_else(|| CoreError { code: "cancelled".into(), message: "Keine Datei gewählt.".into() })?;
+    args["path"] = Value::String(chosen.to_string_lossy().into_owned());
+    Ok(args)
+}
+
 const WEBSITE: &str = "https://www.easyprax.at";
 const SUPPORT: &str = "mailto:support@easyprax.at";
+const MEET_PREFIX: &str = "https://meet.easyprax.at/#";
 
-/// Hands one of the two fixed addresses above to the system (browser or mail program). The page never passes a
-/// URL; a plain `<a href="mailto:...">` in the webview would do nothing, as the shell has no opener plugin.
-fn open_fixed(target: &'static str, what: &str) -> Result<Value, CoreError> {
+/// Hands a verified address to the system browser or mail program.
+fn open_url(target: &str, what: &str) -> Result<Value, CoreError> {
     let result = if cfg!(windows) {
         std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", target]).spawn()
     } else {
@@ -112,6 +146,22 @@ fn open_fixed(target: &'static str, what: &str) -> Result<Value, CoreError> {
         Ok(_) => Ok(serde_json::json!({})),
         Err(_) => Err(CoreError { code: "unsupported".into(), message: format!("{what} konnte nicht geöffnet werden. Adresse: {}", target.trim_start_matches("mailto:")) }),
     }
+}
+
+fn open_fixed(target: &'static str, what: &str) -> Result<Value, CoreError> {
+    open_url(target, what)
+}
+
+/// Opens a signed `https://meet.easyprax.at/#…` link in the system browser (strict prefix check).
+fn open_meet(args: &Value) -> Result<Value, CoreError> {
+    let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+    let ok = url.starts_with(MEET_PREFIX)
+        && url.len() < 400
+        && url[MEET_PREFIX.len()..].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !ok {
+        return Err(CoreError { code: "invalid".into(), message: "Ungültiger Videolink.".into() });
+    }
+    open_url(url, "Der Browser")
 }
 
 /// The single command behind `call()` in `src/lib/api.ts`.
@@ -137,6 +187,10 @@ async fn core(
     if cmd == "open_support" {
         return open_fixed(SUPPORT, "Das Mailprogramm");
     }
+    // Videotermine: opens only a signed https://meet.easyprax.at/#... link in the system browser.
+    if cmd == "open_meet" {
+        return open_meet(&args);
+    }
     if cmd.starts_with("dictation_") {
         let speech = speech.inner().clone();
         return tauri::async_runtime::spawn_blocking(move || dictation(&core, &speech, &cmd, &args))
@@ -148,6 +202,10 @@ async fn core(
             "invoice_export" | "client_notes_export" => export_target(&app, args)?,
             "file_export" => file_target(&app, args)?,
             "import_word_folder" => word_folder(&app, args)?,
+            "export_data" => save_dialog(&app, args, "Datenexport speichern unter", "easyPrax-Export.zip", "ZIP-Archiv", &["zip"])?,
+            "backup_create" => save_dialog(&app, args, "Verschlüsselte Sicherung speichern unter", "easyPrax-Sicherung.easyprax", "easyPrax-Sicherung", &["easyprax"])?,
+            "backup_restore" => backup_open_target(&app, args)?,
+            "calendar_export" => save_dialog(&app, args, "Kalender exportieren (.ics)", "easyPrax-Kalender.ics", "iCalendar", &["ics"])?,
             _ => args,
         };
         core.dispatch(&cmd, args)

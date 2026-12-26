@@ -21,14 +21,15 @@
 //! restored database, a bug), the pulled one wins the number and the sealed one's changes go back to the
 //! outbox: nothing is lost.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use easyprax_proto::api::{ChallengeRequest, ErrorCode, LoginRequest, LoginResponse, PullQuery, PullResponse, PushRequest, MAX_PUSH_BATCHES, UPDATE_NEEDED};
+use easyprax_proto::api::{ChallengeRequest, ErrorCode, LoginRequest, LoginResponse, MeetKey, PullQuery, PullResponse, PushRequest, MAX_PUSH_BATCHES, UPDATE_NEEDED};
 use easyprax_proto::change::split_into_batches;
 use easyprax_proto::registry::FoundingPin;
-use easyprax_proto::{auth, envelope, BlobId, Change, DevicePublic, Envelope, PracticeId, Registry};
+use easyprax_proto::{auth, envelope, sha256_bytes, wrap, BlobId, Change, DeviceId, DevicePublic, Envelope, KeyRing, PracticeId, Registry};
 use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -37,10 +38,10 @@ use crate::blobs;
 use crate::db::{meta_get, meta_set, meta_u64};
 use crate::domain::{Ctx, DEVICE};
 use crate::error::{err, internal, locked, CoreError};
-use crate::state::{in_tx, load_keyring, registry_head, save_registry, Problem, Session};
+use crate::state::{in_tx, load_keyring, registry_head, save_keyring, save_registry, Problem, Session};
 use crate::store::clock_plausible;
 use crate::transport::{Transport, TransportError, TransportResult};
-use crate::util::{now_iso, now_ms};
+use crate::util::{b64, now_iso, now_ms, unb64};
 use crate::Core;
 
 const MAX_PUSH_BYTES: usize = 12 * 1024 * 1024;
@@ -132,9 +133,26 @@ pub(crate) enum Settled {
     Refused,
 }
 
-fn seen_seq(ctx: &Ctx, device_id: &str) -> Result<u64, CoreError> {
+pub(crate) fn seen_seq(ctx: &Ctx, device_id: &str) -> Result<u64, CoreError> {
     let seen: Option<i64> = ctx.conn().query_row("SELECT device_seq FROM seen WHERE device_id = ?1", [device_id], |r| r.get(0)).optional()?;
     Ok(seen.unwrap_or(0).max(0) as u64)
+}
+
+/// All `(device_id -> highest seen device_seq)` entries on this device (included in sealed batches for
+/// withheld-data detection, design §13).
+pub(crate) fn all_seen(ctx: &Ctx) -> Result<BTreeMap<DeviceId, u64>, CoreError> {
+    let mut stmt = ctx.conn().prepare("SELECT device_id, device_seq FROM seen")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    let mut map = BTreeMap::new();
+    for row in rows {
+        let (id, seq) = row?;
+        if let Ok(dev) = id.parse::<DeviceId>() {
+            if seq > 0 {
+                map.insert(dev, seq as u64);
+            }
+        }
+    }
+    Ok(map)
 }
 
 pub(crate) fn server_url(session: &Session) -> Result<String, CoreError> {
@@ -300,9 +318,67 @@ impl Core {
         })
     }
 
+    /// Fetches updated practice keys from `GET /v1/keys` whenever the registry moved to a newer epoch
+    /// or `wrap_rk` is missing locally (e.g. a paired device before 0.4).
+    pub(crate) fn refresh_keys(&self, net: &Net) -> Result<(), SyncFail> {
+        let (target_epoch, need) = self.step(net, |ctx| {
+            let registry = ctx.registry()?;
+            let ring = load_keyring(ctx.conn())?;
+            let reg_epoch = registry.current_epoch();
+            let have_wrap = meta_get(ctx.conn(), "wrap_rk")?.is_some();
+            Ok((reg_epoch, reg_epoch > ring.current().epoch() || !have_wrap))
+        })?;
+        if !need {
+            return Ok(());
+        }
+        let answer = self.authed(net, |token| net.transport.keys(token))?;
+        self.step(net, |ctx| {
+            let registry = ctx.registry()?;
+            let mut ring = load_keyring(ctx.conn())?;
+            if let Some(expected) = registry.wrap_rk_hash() {
+                if answer.wrap_rk.as_deref().map(sha256_bytes) != Some(expected) {
+                    return Err(SyncFail::Fatal("Der Sync-Server hat einen falschen Wiederherstellungs-Umschlag (wrap_rk) geliefert. Es wird nicht synchronisiert.".into()));
+                }
+            }
+            if let Some(expected) = registry.key_ring_hash() {
+                if answer.key_ring.as_deref().map(sha256_bytes) != Some(expected) {
+                    return Err(SyncFail::Fatal("Der Sync-Server hat einen falschen Schlüsselbund geliefert. Es wird nicht synchronisiert.".into()));
+                }
+            }
+            if let Some(wrap_rk) = &answer.wrap_rk {
+                meta_set(ctx.conn(), "wrap_rk", &b64(wrap_rk))?;
+            }
+            if target_epoch > ring.current().epoch() {
+                let wrapped = answer
+                    .wrapped_keys
+                    .iter()
+                    .find(|k| k.recipient == net.device.device_id && k.epoch == target_epoch)
+                    .ok_or_else(|| SyncFail::Fatal("Der Sync-Server hat den neuen Praxisschlüssel für dieses Gerät nicht geliefert.".into()))?;
+                let signer = registry
+                    .device(wrapped.by)
+                    .filter(|d| d.role == easyprax_proto::Role::Admin)
+                    .ok_or_else(|| SyncFail::Fatal("Der neue Praxisschlüssel stammt von keinem Verwaltungsgerät.".into()))?;
+                let pk = wrap::unwrap_pk_for_device(wrapped, net.practice_id, ctx.keys, &signer.public).map_err(|e| {
+                    SyncFail::Fatal(format!("Der neue Praxisschlüssel lässt sich nicht entschlüsseln ({e})."))
+                })?;
+                ring = match &answer.key_ring {
+                    Some(sealed) => KeyRing::open(pk, net.practice_id, sealed).map_err(|e| {
+                        SyncFail::Fatal(format!("Der Schlüsselbund vom Sync-Server ist ungültig ({e})."))
+                    })?,
+                    None => {
+                        ring.insert(pk);
+                        ring
+                    }
+                };
+                save_keyring(ctx.conn(), &ring)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Applies one page of a pull, all of it or nothing: the server seq, the per-device counters and the
-    /// records move together.
-    fn apply_pulled(&self, net: &Net, response: &PullResponse) -> Result<(), SyncFail> {
+    /// records move together. Returns the highest `seen` counters claimed by peer batches in this page.
+    fn apply_pulled(&self, net: &Net, response: &PullResponse, claimed: &mut BTreeMap<DeviceId, u64>) -> Result<(), SyncFail> {
         self.step(net, |ctx| {
             let registry = ctx.registry()?;
             let ring = load_keyring(ctx.conn())?;
@@ -318,16 +394,25 @@ impl Core {
                     )));
                 }
                 let sender_id = item.envelope.device_id();
-                // Known gap (design change pending): `device()` includes revoked devices, because their
-                // envelopes from before the revocation must stay readable and the log does not yet say
-                // where in it a revocation took effect. The server refuses pushes of revoked devices; a
-                // malicious server could still replay or inject envelopes a revoked device signs later.
                 let Some(sender) = registry.device(sender_id) else {
                     return Err(SyncFail::Retry);
                 };
-                let batch = envelope::open(&item.envelope, net.practice_id, &sender.public, &ring).map_err(|e| {
-                    SyncFail::Fatal(format!("Eine Änderung vom Sync-Server lässt sich nicht prüfen oder entschlüsseln ({e}). Es wird nicht weiter synchronisiert."))
-                })?;
+                if let Some(limit) = sender.revoked_last_seq {
+                    if item.envelope.device_seq() > limit {
+                        return Err(SyncFail::Fatal(
+                            "Der Sync-Server hat eine Änderung eines bereits entfernten Geräts geliefert. Es wird nicht weiter synchronisiert.".into(),
+                        ));
+                    }
+                }
+                let batch = match envelope::open(&item.envelope, net.practice_id, &sender.public, &ring) {
+                    Ok(b) => b,
+                    Err(easyprax_proto::Error::UnknownEpoch(_)) => return Err(SyncFail::Retry),
+                    Err(e) => {
+                        return Err(SyncFail::Fatal(format!(
+                            "Eine Änderung vom Sync-Server lässt sich nicht prüfen oder entschlüsseln ({e}). Es wird nicht weiter synchronisiert."
+                        )));
+                    }
+                };
                 let seen = seen_seq(ctx, &sender_id.to_string())?;
                 if item.envelope.device_seq() != seen + 1 {
                     let what = if item.envelope.device_seq() <= seen { "wiederholt" } else { "ausgelassen" };
@@ -346,6 +431,12 @@ impl Core {
                 if sender_id == own {
                     reconcile_own(ctx, seen + 1, &item.envelope)?;
                 }
+                for (&dev, &seq) in &batch.seen {
+                    let slot = claimed.entry(dev).or_insert(0);
+                    if seq > *slot {
+                        *slot = seq;
+                    }
+                }
                 for change in &batch.changes {
                     if change.hlc.device_id != own && !clock_plausible(&change.hlc, now) {
                         return Err(SyncFail::Fatal(format!(
@@ -363,9 +454,11 @@ impl Core {
         })
     }
 
-    /// Pulls until the server has nothing more; returns the head.
+    /// Pulls until the server has nothing more; returns the head. Checks that the server did not withhold
+    /// any envelope another device already saw (design §13).
     fn pull_all(&self, net: &Net) -> Result<u64, SyncFail> {
         let silent = || SyncFail::Fatal("Der Sync-Server liefert Änderungen nicht aus, die er angekündigt hat.".into());
+        let mut claimed = BTreeMap::new();
         loop {
             let after = self.step(net, |ctx| Ok(meta_u64(ctx.conn(), "last_seq")?))?;
             let response = self.authed(net, |token| net.transport.pull(token, PullQuery { after, limit: None }))?;
@@ -375,10 +468,27 @@ impl Core {
                     response.head_seq
                 )));
             }
-            self.apply_pulled(net, &response)?;
+            self.apply_pulled(net, &response, &mut claimed)?;
             let last = after + response.batches.len() as u64;
             if !response.has_more {
-                return if response.head_seq > last { Err(silent()) } else { Ok(last) };
+                if response.head_seq > last {
+                    return Err(silent());
+                }
+                // Freshness check: every envelope another device claimed to have seen must have arrived here too.
+                if !claimed.is_empty() {
+                    self.step(net, |ctx| {
+                        for (dev, want) in &claimed {
+                            let have = seen_seq(ctx, &dev.to_string())?;
+                            if have < *want {
+                                return Err(SyncFail::Fatal(format!(
+                                    "Der Sync-Server hält Änderungen eines anderen Geräts zurück (erwartet mindestens Nr. {want}, erhalten Nr. {have}). Es wird nicht weiter synchronisiert."
+                                )));
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+                return Ok(last);
             }
             if response.batches.is_empty() {
                 return Err(silent());
@@ -480,11 +590,13 @@ impl Core {
                         SyncFail::Fatal("Eine Änderung ist zu groß für die Synchronisierung (über 1 MB in einem Datensatz).".into())
                     })?;
                     let ring = load_keyring(conn)?;
+                    let seen_map = all_seen(ctx)?;
                     let mut device_seq = meta_u64(conn, "device_seq")?;
                     let mut taken = 0usize;
-                    for batch in batches.iter().take(MAX_PUSH_BATCHES) {
+                    for mut batch in batches.into_iter().take(MAX_PUSH_BATCHES) {
+                        batch.seen = seen_map.clone();
                         device_seq += 1;
-                        let sealed = envelope::seal(batch, net.practice_id, ctx.keys, device_seq, ring.current()).map_err(CoreError::from)?;
+                        let sealed = envelope::seal(&batch, net.practice_id, ctx.keys, device_seq, ring.current()).map_err(CoreError::from)?;
                         // Persisted before it is sent: after a lost answer exactly these bytes go out again.
                         conn.execute(
                             "INSERT INTO sealed (device_seq, envelope, changes, base_seq, payload, blob) VALUES (?1, ?2, ?3, NULL, ?4, NULL)",
@@ -570,8 +682,36 @@ impl Core {
         }
     }
 
+    /// Registers the practice's video-link Ed25519 public key on the sync server when created offline or rotated.
+    pub(crate) fn sync_meet_key(&self, net: &Net) -> Result<(), SyncFail> {
+        let pending = self.step(net, |ctx| {
+            let p = crate::domain::practice::load_practice(ctx)?;
+            if p.meet_key_pub.is_empty() {
+                return Ok(None);
+            }
+            let registered = meta_get(ctx.conn(), "meet_key_registered")?;
+            if registered.as_deref() == Some(p.meet_key_pub.as_str()) {
+                return Ok(None);
+            }
+            let bytes = unb64(&p.meet_key_pub).and_then(|b| <[u8; 32]>::try_from(b).ok());
+            Ok(bytes.map(|k| (p.meet_key_pub, k)))
+        })?;
+        if let Some((pub_str, public_key)) = pending {
+            // An older sync server without /v1/meet-key answers 404: ignore silently so sync still works.
+            match self.authed(net, |token| net.transport.meet_key_put(token, &MeetKey { public_key })) {
+                Ok(_) => {
+                    self.step(net, |ctx| Ok(meta_set(ctx.conn(), "meet_key_registered", &pub_str)?))?;
+                }
+                Err(TransportError::Server(body)) if body.code == ErrorCode::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
     fn round_once(&self, net: &Net) -> Result<u64, SyncFail> {
         self.fetch_registry(net)?;
+        self.refresh_keys(net)?;
         self.pull_all(net)?;
         // Before anything else is numbered: an exclusive envelope whose fate is open.
         self.settle_exclusive(net)?;
@@ -579,6 +719,7 @@ impl Core {
         self.push_all(net)?;
         // Own envelopes come back with the next pull; take them now so the head is really the head.
         let head = self.pull_all(net)?;
+        self.sync_meet_key(net)?;
         self.step(net, |ctx| Ok(meta_set(ctx.conn(), "last_sync", &now_iso())?))?;
         // Another device may have deleted or destroyed records: their files and traces go from this one too.
         self.read(crate::wipe::clean_up)?;

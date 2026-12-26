@@ -6,6 +6,7 @@
   import { route } from "../lib/router.svelte";
   import { app, errorText, loadPractice, refreshSync } from "../lib/state.svelte";
   import Dashboard from "./Dashboard.svelte";
+  import Calendar from "./Calendar.svelte";
   import ClientList from "./ClientList.svelte";
   import ClientDetail from "./ClientDetail.svelte";
   import ClientForm from "./ClientForm.svelte";
@@ -68,9 +69,11 @@
         {:else if p[1] === "neu"}<ClientForm />
         {:else if p[2] === "bearbeiten"}<ClientForm id={p[1]} />
         {:else}<ClientDetail id={p[1]} />{/if}
+      {:else if p[0] === "kalender"}
+        <Calendar tab={p[1] === "video" ? "video" : "termine"} />
       {:else if p[0] === "sitzungen"}
         {#if !p[1]}<SessionList />
-        {:else if p[1] === "neu"}<SessionForm clientId={route.query.get("klient") ?? ""} />
+        {:else if p[1] === "neu"}<SessionForm clientId={route.query.get("klient") ?? ""} initialDate={route.query.get("datum") ?? ""} initialMinutes={Number(route.query.get("dauer") ?? "") || 0} appointmentId={route.query.get("termin") ?? ""} />
         {:else if p[2] === "bearbeiten"}<SessionForm id={p[1]} />
         {:else}<SessionDetail id={p[1]} />{/if}
       {:else if p[0] === "rechnungen"}

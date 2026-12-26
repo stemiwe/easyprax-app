@@ -120,6 +120,13 @@ struct Accept {
 }
 
 #[derive(Deserialize)]
+struct RevokeDevice {
+    id: String,
+    #[serde(default)]
+    recovery_key: String,
+}
+
+#[derive(Deserialize)]
 struct RecoveryKeyText {
     #[serde(default)]
     recovery_key: String,
@@ -241,6 +248,11 @@ pub(crate) fn dispatch(core: &Core, cmd: &str, a: Value) -> Result<Value> {
             let a: Rename = args(a)?;
             core.device_rename(&a.id, &a.label)
         }
+        "device_revoke" => {
+            let a: RevokeDevice = args(a)?;
+            core.device_revoke(&a.id, &a.recovery_key)
+        }
+        "rotate_key" => core.rotate_key(&args::<RecoveryKeyText>(a)?.recovery_key),
         "pairing_start" => core.pairing_start(),
         "pairing_state" => core.pairing_state(),
         "pairing_confirm" => core.pairing_confirm(args::<Accept>(a)?.accept),
@@ -248,6 +260,31 @@ pub(crate) fn dispatch(core: &Core, cmd: &str, a: Value) -> Result<Value> {
         "pairing_join" => core.pairing_join(args(a)?),
         "recover" => core.recover(args(a)?),
         "recovery_key_check" => Ok(crate::setup::recovery_key_check(&args::<RecoveryKeyText>(a)?.recovery_key)),
+
+        // ---- export & encrypted backup ----
+        "export_data" => core.export_data(&args(a)?),
+        "backup_status" => core.backup_status(),
+        "backup_create" => core.backup_create(&args(a)?),
+        "backup_restore" => core.backup_restore(&args(a)?),
+
+        // ---- calendar ----
+        "appointment_save_series" => core.appointment_save_series(&args(a)?),
+        "appointment_remove_series" => core.appointment_remove_series(&args(a)?),
+        "calendar_ics" => core.calendar_ics(&args(a)?),
+        "calendar_export" => core.calendar_export(&args(a)?),
+        "appointment_mail_preview" => core.appointment_mail_preview(&args(a)?),
+        "appointment_mail_send" => core.appointment_mail_send(&args(a)?),
+        "calendar_reminders_due" => core.calendar_reminders_due(),
+        "calendar_reminders_send" => core.calendar_reminders_send(&args(a)?),
+
+        // ---- video links (meet.easyprax.at v2) ----
+        "video_status" => core.video_status(),
+        "video_client_create" => core.video_client_create(&args(a)?),
+        "video_client_remove" => core.video_client_remove(&args(a)?),
+        "video_client_send" => core.video_client_send(&args(a)?),
+        "video_room_create" => core.video_room_create(&args(a)?),
+        "video_room_remove" => core.video_room_remove(&args(a)?),
+        "video_rotate_key" => core.video_rotate_key(),
 
         // ---- device security ----
         "disk_check" => core.disk_check(false),

@@ -54,12 +54,15 @@ import os
 import re
 import secrets
 import time
+import urllib.error
+import urllib.request
 
 import websockets
 
 import linktoken
 
 TURN_TTL = 6 * 3600
+MEET_KEY_CACHE_TTL = 60  # seconds to cache per-practice public keys from the sync server
 MAX_MSG = 64 * 1024
 MAX_THEME_MSG = 1024 * 1024  # only the therapist's theme message may be this big (it carries the picture)
 MAX_IMAGE = 700 * 1024
@@ -84,6 +87,7 @@ bans = {}  # room id -> {seat key: expiry (monotonic)}
 admitted = {}  # room id -> (client seat key, expiry (monotonic)): let in by the therapist
 connections = 0
 _public_key = None
+_practice_keys = {}  # practice_id -> (Ed25519PublicKey | None, expires_monotonic)
 
 logging.getLogger("websockets").setLevel(logging.ERROR)  # no per-connection lines in the journal
 
@@ -91,8 +95,32 @@ logging.getLogger("websockets").setLevel(logging.ERROR)  # no per-connection lin
 def public_key():
     global _public_key
     if _public_key is None:
-        _public_key = linktoken.load_public_key(os.environ["MEET_PUBLIC_KEY"])
+        raw = os.environ.get("MEET_PUBLIC_KEY", "").strip()
+        _public_key = linktoken.load_public_key(raw) if raw else None
     return _public_key
+
+
+def fetch_practice_key(practice_id, force_refresh=False):
+    """Fetch and cache a practice's Ed25519 public key from the local sync server (`SYNC_URL`)."""
+    now = time.monotonic()
+    if not force_refresh:
+        cached = _practice_keys.get(practice_id)
+        if cached and cached[1] > now:
+            return cached[0]
+    base = os.environ.get("SYNC_URL", "http://127.0.0.1:8787").strip().rstrip("/")
+    if not base:
+        return None
+    url = f"{base}/v1/meet-key/{practice_id}"
+    key = None
+    try:
+        with urllib.request.urlopen(url, timeout=3) as resp:
+            if resp.status == 200:
+                body = json.loads(resp.read().decode())
+                key = linktoken.load_raw_public_key(body.get("public_key", ""))
+    except (urllib.error.URLError, ValueError, OSError):
+        key = None
+    _practice_keys[practice_id] = (key, now + MEET_KEY_CACHE_TTL)
+    return key
 
 
 def theme_dir():
@@ -205,8 +233,25 @@ async def pair_up(room):
 
 
 def verify(token, now=None):
-    """Return (room, role) for a valid, unexpired token, else None."""
+    """Return (room, role) for a valid, unexpired v1 token, else None."""
     return linktoken.verify(token, public_key(), os.environ.get("MEET_SECRET", ""), now)
+
+
+def verify_any(token, now=None):
+    """Verify v1 or v2 token. Returns (room_key, role, theme_key) or None.
+
+    v1: room_key = room, theme_key = room (per-room look, Django app).
+    v2: room_key = "<practice>:<room>", theme_key = "practice:<practice>" (per-practice look, easyPrax 2).
+    """
+    v2 = linktoken.verify_v2(token, fetch_practice_key, now)
+    if v2:
+        practice_id, room, role = v2
+        return f"{practice_id}:{room}", role, f"practice:{practice_id}"
+    v1 = verify(token, now)
+    if v1:
+        room, role = v1
+        return room, role, room
+    return None
 
 
 def ice_servers(turn_secret, host, room, now=None):
@@ -264,13 +309,13 @@ async def session(ws):
         hello = json.loads(await asyncio.wait_for(ws.recv(), HELLO_TIMEOUT))
     except (asyncio.TimeoutError, ValueError, websockets.ConnectionClosed):
         return
-    joined = verify(hello.get("token")) if isinstance(hello, dict) else None
+    joined = verify_any(hello.get("token")) if isinstance(hello, dict) else None
     if not joined:
         await send(ws, type="error", reason="invalid")
         return
-    room, role = joined
+    room, role, theme_key = joined
     if hello.get("peek"):  # page just opened: show the look while waiting, take no seat
-        await send(ws, **(load_theme(room) or {"type": "theme"}))
+        await send(ws, **(load_theme(theme_key) or {"type": "theme"}))
         return
     other = "c" if role == "t" else "t"
     seat = hello.get("seat")
@@ -297,7 +342,7 @@ async def session(ws):
         await old.close()
     await send(ws, type="welcome", role=role,
                iceServers=ice_servers(os.environ["TURN_SECRET"], os.environ["TURN_HOST"], room))
-    await send(ws, **(load_theme(room) or {"type": "theme"}))
+    await send(ws, **(load_theme(theme_key) or {"type": "theme"}))
     if other in peers:
         await pair_up(room)
     else:
@@ -333,7 +378,7 @@ async def session(ws):
                 theme_writes += 1
                 if theme_writes > MAX_THEME_WRITES:
                     continue
-                stored = save_theme(room, data)
+                stored = save_theme(theme_key, data)
                 if stored == "need-image":
                     await send(ws, type="theme-need-image")
                 elif stored:

@@ -30,6 +30,7 @@
 pub mod api;
 pub mod auth;
 pub mod b64;
+pub mod backup;
 pub mod blob;
 pub mod change;
 pub mod codes;
@@ -40,10 +41,16 @@ pub mod hlc;
 pub mod ids;
 pub mod keyring;
 pub mod keys;
+pub mod meet;
 pub mod pairing;
 pub mod recovery;
 pub mod registry;
 pub mod wrap;
+
+/// SHA-256 digest of a byte slice (used to commit `wrap_rk` and `key_ring` hashes in the registry).
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    crypto::sha256(&[bytes])
+}
 
 pub use change::{Change, ChangeBatch, Op};
 pub use codes::CodeError;

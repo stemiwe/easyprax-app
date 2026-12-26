@@ -384,6 +384,9 @@ impl Core {
             }
             let session = state.session.as_ref().ok_or_else(locked)?;
             save_keyring(&session.conn, &ring)?;
+            if let Some(wrap_rk) = &answer.wrap_rk {
+                meta_set(&session.conn, "wrap_rk", &crate::util::b64(wrap_rk))?;
+            }
             save_registry(&session.conn, &entries, &registry)?;
             meta_set(&session.conn, "registered", "1")?;
             let file = state.vault.as_ref().ok_or_else(|| internal("vault"))?.with_payload(VaultState::Ready, &session.vault_key, &session.payload)?;

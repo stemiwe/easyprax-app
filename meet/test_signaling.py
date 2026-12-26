@@ -61,6 +61,31 @@ class Tokens(unittest.TestCase):
             with self.assertRaises(ValueError):
                 linktoken.load_public_key(bad)
 
+    def test_v2_tokens_and_key_rotation(self):
+        practice = "01900000-0000-7000-8000-000000000001"
+        room = "R" * 22
+        k1 = Ed25519PrivateKey.generate()
+        k2 = Ed25519PrivateKey.generate()
+        exp = int(time.time()) + 60
+        make = lambda k, role="t", e=exp: f"{practice}.{room}.{role}.{e}.{linktoken.b64(k.sign(f'{linktoken.PREFIX_V2}{practice}.{room}.{role}.{e}'.encode()))}"
+        t1 = make(k1, "t")
+        t2 = make(k2, "c")
+        active = {"key": k1.public_key()}
+        lookup = lambda pid, force=False: active["key"] if pid == practice else None
+        self.assertEqual(linktoken.verify_v2(t1, lookup), (practice, room, "t"))
+        self.assertIsNone(linktoken.verify_v2(t2, lookup))
+        # Rotate key: t1 stops working, t2 starts working
+        active["key"] = k2.public_key()
+        self.assertIsNone(linktoken.verify_v2(t1, lookup))
+        self.assertEqual(linktoken.verify_v2(t2, lookup), (practice, room, "c"))
+        # Expired or tampered rejected
+        self.assertIsNone(linktoken.verify_v2(make(k2, "c", int(time.time()) - 1), lookup))
+        self.assertIsNone(linktoken.verify_v2(t2.replace(".c.", ".t."), lookup))
+        # Raw 32-byte key loader round-trip
+        raw_b64 = linktoken.b64(k2.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+        loaded = linktoken.load_raw_public_key(raw_b64)
+        self.assertEqual(linktoken.verify_v2(t2, lambda pid, f=False: loaded), (practice, room, "c"))
+
     def test_turn(self):
         user = s.ice_servers("turn", "h", "ROOMROOMROOMROOM")[1]["username"]
         self.assertNotIn("ROOM", user)  # the room id must not reach coturn or the wire

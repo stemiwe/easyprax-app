@@ -148,7 +148,10 @@ export interface Client {
   last_date?: DateStr | null;    // last session of any kind; without sessions the date of the last invoice
   retention_over?: boolean;      // that is at least 10 years ago: the data has to be destroyed (`client_destroy`)
   medical?: boolean;             // a medical confirmation is there: uploaded or ticked as seen
+  video_links?: VideoLinks | null;   // signed meet.easyprax.at v2 links (therapist + client), null if none/expired
 }
+
+export interface VideoLinks { therapist: string; client: string; expires: string }
 
 export interface SessionEntry { label: string; text: string }
 
@@ -164,6 +167,7 @@ export interface Session {
   counts?: boolean | null;
   counts_session?: boolean | null;
   files: BlobRef[];              // attachments (`blob_put` with purpose "file")
+  appointment_id?: Id | null;    // linked calendar appointment (set when created via Kalender -> "Sitzung dokumentieren")
   entries: Record<Id, SessionEntry>;   // key = SessionField id; label = heading when saved
   created_at: string;
   updated_at: string;
@@ -237,7 +241,7 @@ export interface MailLog {
   client_id: Id | null;
   invoice_id: Id | null;
   recipient: string;
-  kind: "rechnung" | "test" | "info";   // info: "Informationen für Klient:in" (client_info_send / client_info_mail_open)
+  kind: "rechnung" | "test" | "info" | "invite" | "remind" | "cancel" | "video";
   subject: string;
   ok: boolean;
   error: string;
@@ -272,6 +276,51 @@ export interface Training {
   updated_at: string;
 }
 
+export type AppointmentLocation = "praxis" | "online" | "other";
+export type AppointmentStatus = "planned" | "done" | "cancelled";
+
+export interface Appointment {
+  id: Id;
+  client_id: Id | null;
+  title: string;
+  date: DateStr;
+  start_time: string;            // "HH:MM" wall-clock
+  minutes: number;
+  location: AppointmentLocation;
+  location_text: string;
+  status: AppointmentStatus;
+  note: string;                  // internal, never in ICS or mails
+  series_id: Id | null;
+  series_interval_weeks: number | null;
+  created_at: string;
+  updated_at: string;
+  // computed
+  end_time?: string;
+  client_name?: string;
+  client_kuerzel?: string;
+  label?: string;
+  place?: string;
+  overlaps?: Id[];
+  session_id?: Id | null;
+}
+
+export interface MeetRoom {
+  id: Id;
+  title: string;
+  expires: string;
+  valid_days: number;
+  created_at: string;
+  expired?: boolean;
+  therapist_link?: string;
+  client_link?: string;
+}
+
+export interface BackupStatus { last_backup: string | null; due: boolean }
+export interface BackupResult { size: number; records: number; blobs: number; missing_blobs: number; last_backup: string }
+export interface ExportResult { files: number; missing: string[] }
+export interface ReminderDue { id: Id; client_id: Id; client_name: string; email: string; date: DateStr; start_time: string; minutes: number }
+export interface VideoStatus { enabled: boolean; key_registered: boolean; meet_url: string }
+
 export interface RecordTypes {
   practice: Practice;
   session_field: SessionField;
@@ -281,6 +330,8 @@ export interface RecordTypes {
   client: Client;
   session: Session;
   invoice: Invoice;
+  appointment: Appointment;
+  meet_room: MeetRoom;
   mail_log: MailLog;             // read-only for the UI
   supervision: Supervision;
   training: Training;
@@ -321,6 +372,7 @@ export interface SyncStatus {
   last_sync: string | null;
   pending: number;               // local changes not yet pushed
   devices: number;
+  epoch?: number;                // current practice key epoch (1, 2, …)
   update_needed: boolean;        // changes from a newer app version are waiting
   outdated: string[];            // labels of other devices that still have to update
 }
@@ -550,6 +602,35 @@ export interface Commands {
   sync_now: { args: {}; result: SyncStatus };
   devices: { args: {}; result: Device[] };
   device_rename: { args: { id: Id; label: string }; result: {} };
+  /** Revokes another active device and rotates the practice key to epoch + 1 (needs recovery key). */
+  device_revoke: { args: { id: Id; recovery_key: string }; result: { epoch: number } };
+  /** Rotates the practice key to epoch + 1 without removing a device (needs recovery key). */
+  rotate_key: { args: { recovery_key: string }; result: { epoch: number } };
+  /** GDPR Art. 15/20 ZIP export (whole practice or one client); asks device passphrase again; shell picks path. */
+  export_data: { args: { client_id?: Id; passphrase: string; filename?: string }; result: ExportResult };
+  backup_status: { args: {}; result: BackupStatus };
+  /** Creates an encrypted `.easyprax` backup file; shell picks path. */
+  backup_create: { args: { filename?: string }; result: BackupResult };
+  /** Restores a practice offline from `.easyprax` + recovery key; shell picks path (or browser passes base64 `data`). */
+  backup_restore: { args: { path?: string; data?: string; recovery_key: string; passphrase: string; device_label: string }; result: AppState };
+  /** Creates/updates single appointment or recurring series (`scope`: "one" | "following"). */
+  appointment_save_series: { args: { id?: Id; fields: Partial<Appointment>; scope?: "one" | "following"; repeat?: { interval_weeks: number; count?: number; until?: DateStr } }; result: Appointment[] };
+  appointment_remove_series: { args: { id: Id; scope?: "one" | "following" }; result: { removed: number } };
+  calendar_ics: { args: { id?: Id; from?: DateStr; to?: DateStr; names?: "none" | "initials" | "full" }; result: { ics: string; filename: string; count: number } };
+  calendar_export: { args: { id?: Id; from?: DateStr; to?: DateStr; names?: "none" | "initials" | "full"; filename?: string }; result: { count: number } };
+  appointment_mail_preview: { args: { id: Id; kind: "invite" | "remind" | "cancel" }; result: MailPreview };
+  appointment_mail_send: { args: { id: Id; kind: "invite" | "remind" | "cancel"; subject?: string; body?: string; mode?: "smtp" | "program" }; result: { to: string } };
+  calendar_reminders_due: { args: {}; result: ReminderDue[] };
+  calendar_reminders_send: { args: { ids?: Id[] }; result: { sent: number; failed: number; errors: string[] } };
+  video_status: { args: {}; result: VideoStatus };
+  video_client_create: { args: { client_id: Id }; result: VideoLinks & { key_registered: boolean } };
+  video_client_remove: { args: { client_id: Id }; result: {} };
+  video_client_send: { args: { client_id: Id; mode?: "smtp" | "program" }; result: { to: string } };
+  video_room_create: { args: { title: string; days: 7 | 30 | 90 | 365 }; result: MeetRoom };
+  video_room_remove: { args: { id: Id }; result: {} };
+  video_rotate_key: { args: {}; result: { key_registered: boolean } };
+  /** Opens a meet.easyprax.at video link in the system browser (shell strictly checks prefix). */
+  open_meet: { args: { url: string }; result: Record<string, never> };
   /** On a device that is already set up: show the code for a new device. */
   pairing_start: { args: {}; result: PairingOffer };
   pairing_state: { args: {}; result: PairingState };

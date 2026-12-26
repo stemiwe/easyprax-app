@@ -454,7 +454,7 @@ impl Core {
                 // server has accepted it the invoice is a draft.
                 let device_seq = meta_u64(ctx.conn(), "device_seq")? + 1;
                 let ring = load_keyring(ctx.conn())?;
-                let batch = ChangeBatch { changes: vec![change] };
+                let batch = ChangeBatch { changes: vec![change], seen: crate::sync::all_seen(ctx)? };
                 let envelope = envelope::seal(&batch, net.practice_id, ctx.keys, device_seq, ring.current())?;
                 ctx.conn().execute(
                     "INSERT INTO sealed (device_seq, envelope, changes, base_seq, payload, blob) VALUES (?1, ?2, 1, ?3, ?4, ?5)",
