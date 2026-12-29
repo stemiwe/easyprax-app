@@ -114,25 +114,44 @@ impl Core {
         }
         let url = check_server_url(url)?;
         let transport = (self.options.connect)(&url)?;
-        let (generation, create) = {
+        let (generation, create, extra_append) = {
             let state = self.state();
             let session = state.ready()?;
             let conn = &session.conn;
-            let create = if meta_get(conn, "registered")?.as_deref() == Some("1") {
-                None
+            let (create, extra_append) = if meta_get(conn, "registered")?.as_deref() == Some("1") {
+                (None, None)
             } else {
-                let founding = registry_entries(conn)?.into_iter().next().ok_or_else(|| internal("Geräteliste fehlt"))?;
+                let entries = registry_entries(conn)?;
+                let founding = entries.first().cloned().ok_or_else(|| internal("Geräteliste fehlt"))?;
                 let ring = load_keyring(conn)?;
                 let wrap_rk = meta_get(conn, "wrap_rk")?.and_then(|t| unb64(&t)).ok_or_else(|| internal("wrap_rk fehlt"))?;
-                Some(CreatePracticeRequest {
-                    practice_id: session.practice_id,
-                    wrapped_key: wrap::wrap_pk_for_device(&session.keys.public(), session.practice_id, ring.current(), &session.keys)?,
-                    wrap_rk,
-                    founding,
-                    access_code: Some(access_code.trim()).filter(|c| !c.is_empty()).map(String::from),
-                })
+                let wrapped_key = wrap::wrap_pk_for_device(&session.keys.public(), session.practice_id, ring.current(), &session.keys)?;
+                let extra = if entries.len() > 1 {
+                    let sealed_ring = meta_get(conn, "key_ring")?
+                        .and_then(|t| unb64(&t))
+                        .unwrap_or_else(|| ring.seal(session.practice_id));
+                    Some(RegistryAppendRequest {
+                        entries: entries[1..].to_vec(),
+                        wrapped_keys: vec![wrapped_key.clone()],
+                        wrap_rk: Some(wrap_rk.clone()),
+                        key_ring: Some(sealed_ring),
+                        pairing_ticket: None,
+                    })
+                } else {
+                    None
+                };
+                (
+                    Some(CreatePracticeRequest {
+                        practice_id: session.practice_id,
+                        wrapped_key,
+                        wrap_rk,
+                        founding,
+                        access_code: Some(access_code.trim()).filter(|c| !c.is_empty()).map(String::from),
+                    }),
+                    extra,
+                )
             };
-            (state.generation, create)
+            (state.generation, create, extra_append)
         };
         if let Some(request) = &create {
             match transport.create_practice(request) {
@@ -159,6 +178,14 @@ impl Core {
             }
             other => net_error(other),
         })?;
+        if let Some(append) = &extra_append {
+            match transport.registry_append(&login.token, append) {
+                Ok(_) => {}
+                // Already pushed in an earlier interrupted attempt: fetch_registry in run_sync_locked verifies head.
+                Err(e) if e.code() == Some(ErrorCode::Conflict) => {}
+                Err(e) => return Err(net_error(e)),
+            }
+        }
         {
             let mut state = self.state();
             if state.generation != generation {
@@ -283,6 +310,7 @@ impl Core {
         let mut attempt = 0;
         let (new_epoch, next_ring, wrap_rk) = loop {
             self.fetch_registry(&net).map_err(|f| f.into_error())?;
+            self.refresh_keys(&net).map_err(|f| f.into_error())?;
             let (request, new_epoch, next_ring, wrap_rk) = self.read(|ctx| {
                 let reg = ctx.registry()?;
                 if !reg.is_active(target_id) {
@@ -321,7 +349,10 @@ impl Core {
             })?;
             match self.authed(&net, |token| net.transport.registry_append(token, &request)) {
                 Ok(_) => break (new_epoch, next_ring, wrap_rk),
-                Err(e) if e.code() == Some(ErrorCode::Conflict) && attempt < 2 => attempt += 1,
+                Err(e) if e.code() == Some(ErrorCode::Conflict) && attempt < 2 => {
+                    attempt += 1;
+                    self.run_sync_with(&net).map_err(|f| f.into_error())?;
+                }
                 Err(e) => return Err(net_error(e)),
             }
         };
@@ -350,6 +381,7 @@ impl Core {
             let mut attempt = 0;
             let (new_epoch, next_ring, wrap_rk) = loop {
                 self.fetch_registry(&net).map_err(|f| f.into_error())?;
+                self.refresh_keys(&net).map_err(|f| f.into_error())?;
                 let (request, new_epoch, next_ring, wrap_rk) = self.read(|ctx| {
                     let reg = ctx.registry()?;
                     if !reg.is_admin(ctx.store.device_id) {
@@ -421,6 +453,7 @@ impl Core {
             save_registry(ctx.conn(), &entries, &reg)?;
             save_keyring(ctx.conn(), &ring)?;
             meta_set(ctx.conn(), "wrap_rk", &b64(&wrap_rk))?;
+            meta_set(ctx.conn(), "key_ring", &b64(&key_ring))?;
             Ok(new_epoch)
         })?;
         Ok(json!({ "epoch": new_epoch }))

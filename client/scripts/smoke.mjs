@@ -164,6 +164,19 @@ try {
   if ((await page.locator(".filelist li").count()) !== 1) throw new Error("files: one should be left");
   await shot("client-files");
   step("client files added and removed");
+  // ClientDetail tabs: Berichte, Anträge & Kontingente, Chronologie
+  for (const [slug, label] of [
+    ["reports", "Berichte"],
+    ["applications", "Anträge & Kontingente"],
+    ["chronology", "Chronologie"],
+  ]) {
+    await page.getByRole("tab", { name: label, exact: true }).click();
+    await page.locator(".card").first().waitFor();
+    await shot(`client-tab-${slug}`);
+  }
+  await page.getByRole("tab", { name: "Übersicht", exact: true }).click();
+  await page.getByRole("link", { name: "Neue Sitzung" }).waitFor();
+  step("client detail tabs verified");
 
   // ---- session and invoice ----
   await page.getByRole("link", { name: "Neue Sitzung" }).click();
@@ -234,10 +247,31 @@ try {
   await page.getByRole("link", { name: "Zur Rechnung" }).waitFor();
   step("session saved with invoice draft in one go; then only Speichern");
 
+  // ---- calendar, finance, waitlist, groups ----
+  for (const [name, path, wait] of [
+    ["calendar", "/kalender", ".cal-week"],
+    ["calendar-video", "/kalender/videolinks", ".card"],
+    ["finance", "/finanzen", ".fin-tabs"],
+    ["waitlist", "/warteliste", ".card"],
+    ["groups", "/gruppen", ".card"],
+  ]) {
+    await page.goto(`${url}#${path}`);
+    await page.locator(wait).first().waitFor();
+    await shot(name);
+  }
+  // also step through Finance sub-tabs
+  for (const tabLabel of ["Buchungen", "Wiederkehrend", "Fahrtenbuch", "USt-Übersicht", "Bankimport"]) {
+    await page.goto(`${url}#/finanzen`);
+    await page.getByRole("tab", { name: tabLabel, exact: true }).click();
+    await page.locator(".card").first().waitFor();
+  }
+  step("calendar, video links, finance, waitlist, groups verified");
+
   // ---- settings and system ----
-  for (const [name, path] of [["praxis", "/einstellungen/praxis"], ["rechnungen", "/rechnungen/einstellungen"], ["sitzungsfelder", "/sitzungen/einstellungen"],
+  for (const [name, path] of [["praxis", "/einstellungen/praxis"], ["klientenfelder", "/einstellungen/klientenfelder"], ["rechnungen", "/rechnungen/einstellungen"], ["sitzungsfelder", "/sitzungen/einstellungen"],
     ["sitzungsarten", "/sitzungen/einstellungen/arten"], ["sitzungsdauer", "/sitzungen/einstellungen/dauer"], ["oberflaeche", "/einstellungen/oberflaeche"],
-    ["vorlagen", "/rechnungen/einstellungen/vorlagen"], ["versand", "/einstellungen/versand"]]) {
+    ["vorlagen", "/rechnungen/einstellungen/vorlagen"], ["versand", "/einstellungen/versand"], ["export", "/einstellungen/export"],
+    ["finanzen", "/einstellungen/finanzen"], ["berichte", "/einstellungen/berichte"]]) {
     await page.goto(`${url}#${path}`);
     await page.locator(".card").first().waitFor();
     await shot(`settings-${name}`);

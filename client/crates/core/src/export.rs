@@ -20,7 +20,10 @@ use zip::{CompressionMethod, ZipWriter};
 
 use crate::domain::client::{self, load_client};
 use crate::domain::practice::load_practice;
-use crate::domain::{invoice, session, settings, supervision, training, APPOINTMENT, CLIENT, INVOICE, MAIL_LOG, MEET_ROOM, PRACTICE, SESSION, SUPERVISION, TRAINING};
+use crate::domain::{
+    finance, invoice, reports, roadmap, session, settings, supervision, training, APPOINTMENT, CLIENT, INVOICE, MAIL_LOG, MEET_ROOM, PRACTICE,
+    REPORT, SESSION, SUPERVISION, TRAINING,
+};
 use crate::error::{err, internal, Result};
 use crate::invoices::{export_target, write_export};
 use crate::util::{german_date, now_iso, today};
@@ -142,12 +145,31 @@ fn to_json_bytes(value: &Value) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec_pretty(value)?)
 }
 
+fn is_plain_negative_number(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('-') else { return false };
+    if rest.is_empty() {
+        return false;
+    }
+    match rest.split_once(['.', ',']) {
+        Some((whole, frac)) => {
+            !whole.is_empty()
+                && !frac.is_empty()
+                && whole.bytes().all(|b| b.is_ascii_digit())
+                && frac.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => rest.bytes().all(|b| b.is_ascii_digit()),
+    }
+}
+
 fn csv_cell(v: &Value) -> String {
     let raw = match v {
         Value::Null => String::new(),
         Value::Bool(b) => if *b { "true" } else { "false" }.into(),
         Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
+        Value::String(s) => {
+            let dangerous = s.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_plain_negative_number(s);
+            if dangerous { format!("'{s}") } else { s.clone() }
+        }
         other => serde_json::to_string(other).unwrap_or_default(),
     };
     if raw.contains([';', '"', '\n', '\r']) {
@@ -195,15 +217,23 @@ impl Archive {
             self.names.insert(desired.to_string());
             return desired.to_string();
         }
-        let (stem, ext) = match desired.rsplit_once('.') {
-            Some((s, e)) => (s, Some(e)),
-            None => (desired, None),
+        let (dir_prefix, base) = match desired.rsplit_once('/') {
+            Some((dir, base)) => (Some(dir), base),
+            None => (None, desired),
+        };
+        let (stem, ext) = match base.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s, Some(e)),
+            _ => (base, None),
         };
         let mut n = 2usize;
         loop {
-            let candidate = match ext {
+            let file = match ext {
                 Some(e) => format!("{stem}_{n}.{e}"),
                 None => format!("{stem}_{n}"),
+            };
+            let candidate = match dir_prefix {
+                Some(dir) => format!("{dir}/{file}"),
+                None => file,
             };
             if !self.names.contains(&candidate) {
                 self.names.insert(candidate.clone());
@@ -241,7 +271,14 @@ fn val_str(v: Option<&Value>) -> String {
     }
 }
 
-fn client_docx(practice_name: &str, client: &Map<String, Value>, sessions: &[Map<String, Value>], invoices: &[Map<String, Value>], appointments: &[Map<String, Value>]) -> Result<Vec<u8>> {
+fn client_docx(
+    practice_name: &str,
+    client: &Map<String, Value>,
+    client_fields: &[Map<String, Value>],
+    sessions: &[Map<String, Value>],
+    invoices: &[Map<String, Value>],
+    appointments: &[Map<String, Value>],
+) -> Result<Vec<u8>> {
     let full = str_field(client, "full_name");
     let dash = |s: String| if s.trim().is_empty() { "–".to_string() } else { s };
     let date_f = |k: &str| {
@@ -274,6 +311,23 @@ fn client_docx(practice_name: &str, client: &Map<String, Value>, sessions: &[Map
     let comment = str_field(client, "comment");
     if !comment.is_empty() {
         b.push(Block::Kv("Kommentar".into(), comment));
+    }
+    if let Some(cf) = client.get("custom_fields").and_then(Value::as_object) {
+        let mut seen = BTreeSet::new();
+        for f in client_fields {
+            let fid = str_field(f, "id");
+            if let Some(val) = cf.get(&fid).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                b.push(Block::Kv(str_field(f, "label"), val.to_string()));
+                seen.insert(fid);
+            }
+        }
+        for (fid, v) in cf {
+            if !seen.contains(fid) {
+                if let Some(val) = v.as_str().filter(|s| !s.trim().is_empty()) {
+                    b.push(Block::Kv(fid.clone(), val.to_string()));
+                }
+            }
+        }
     }
 
     b.push(Block::H2(format!("Sitzungen ({})", sessions.len())));
@@ -340,6 +394,11 @@ fn sanitize_practice(mut map: Map<String, Value>) -> Map<String, Value> {
     map
 }
 
+fn sanitize_client(mut map: Map<String, Value>) -> Map<String, Value> {
+    map.remove("invoice_password");
+    map
+}
+
 impl Core {
     /// Checks `passphrase` against the open vault (used before exporting plaintext health data).
     pub(crate) fn verify_passphrase(&self, passphrase: &str) -> Result<()> {
@@ -383,10 +442,13 @@ impl Core {
                 Value::Object(m) => sanitize_practice(m),
                 _ => Map::new(),
             };
-            let clients = match &client_filter {
+            let clients: Vec<Map<String, Value>> = match &client_filter {
                 Some(cid) => vec![client::get(ctx, cid)?],
                 None => client::list(ctx, "")?,
-            };
+            }
+            .into_iter()
+            .map(sanitize_client)
+            .collect();
             let sessions = session::list(ctx, client_filter.as_deref())?;
             let invoices = invoice::list(ctx, client_filter.as_deref(), "")?;
             let appointments = crate::domain::appointment::list(ctx, client_filter.as_deref())?;
@@ -401,6 +463,32 @@ impl Core {
             let session_kinds = if client_filter.is_none() { settings::list_kinds(ctx)? } else { Vec::new() };
             let session_durations = if client_filter.is_none() { settings::list_durations(ctx)? } else { Vec::new() };
             let mail_templates = if client_filter.is_none() { settings::list_templates(ctx)? } else { Vec::new() };
+            let bookings = if client_filter.is_none() { finance::list_bookings(ctx)? } else { Vec::new() };
+            let trips = if client_filter.is_none() { finance::list_trips(ctx)? } else { Vec::new() };
+            let client_reports = reports::list_reports(ctx, client_filter.as_deref())?;
+            let status_findings = reports::list_status_findings(ctx, client_filter.as_deref())?;
+            let test_results = reports::list_test_results(ctx, client_filter.as_deref())?;
+            let insurance_applications = reports::list_applications(ctx, client_filter.as_deref())?;
+            let approved_quotas = reports::list_quotas(ctx, client_filter.as_deref())?;
+            let client_events = roadmap::list_events(ctx, client_filter.as_deref())?;
+            let client_fields = roadmap::list_client_fields(ctx)?;
+            let waitlist = if client_filter.is_none() { roadmap::list_waitlist(ctx)? } else { Vec::new() };
+            let client_groups = if client_filter.is_none() { roadmap::list_groups(ctx)? } else { Vec::new() };
+            let report_templates = if client_filter.is_none() { reports::list_templates(ctx)? } else { Vec::new() };
+            let status_categories = if client_filter.is_none() { reports::list_status_categories(ctx)? } else { Vec::new() };
+            let test_catalogue = if client_filter.is_none() { reports::list_test_catalogue(ctx)? } else { Vec::new() };
+            let insurer_forms = if client_filter.is_none() { reports::list_insurer_forms(ctx)? } else { Vec::new() };
+            let mut report_pdfs: Vec<(String, String, String)> = Vec::new();
+            for rep in &client_reports {
+                let rid = str_field(rep, "id");
+                if let Some(raw) = ctx.store.get(REPORT, &rid)? {
+                    if let Some(pid) = raw.get("pdf").and_then(|p| p.get("id")).and_then(Value::as_str) {
+                        let label = str_field(rep, "label");
+                        let rdate = str_field(rep, "date");
+                        report_pdfs.push((rid, format!("{rdate}_{label}"), pid.to_string()));
+                    }
+                }
+            }
             // Stored invoice PDF blob ids per invoice id
             let mut inv_pdfs: Vec<(String, String, Vec<String>)> = Vec::new();
             for inv in &invoices {
@@ -425,6 +513,7 @@ impl Core {
             }
             let logo_id = practice.logo.get("id").and_then(Value::as_str).map(str::to_string);
             let sig_id = practice.signature.get("id").and_then(Value::as_str).map(str::to_string);
+            let letterhead_id = practice.letterhead_file.get("id").and_then(Value::as_str).map(str::to_string);
             Ok((
                 practice.name,
                 practice_map,
@@ -440,9 +529,28 @@ impl Core {
                 session_kinds,
                 session_durations,
                 mail_templates,
+                bookings,
+                trips,
                 inv_pdfs,
                 logo_id,
                 sig_id,
+                letterhead_id,
+                (
+                    client_reports,
+                    status_findings,
+                    test_results,
+                    insurance_applications,
+                    approved_quotas,
+                    client_events,
+                    client_fields,
+                    waitlist,
+                    client_groups,
+                    report_templates,
+                    status_categories,
+                    test_catalogue,
+                    insurer_forms,
+                    report_pdfs,
+                ),
             ))
         })?;
 
@@ -461,18 +569,39 @@ impl Core {
             session_kinds,
             session_durations,
             mail_templates,
+            bookings,
+            trips,
             inv_pdfs,
             logo_id,
             sig_id,
+            letterhead_id,
+            (
+                client_reports,
+                status_findings,
+                test_results,
+                insurance_applications,
+                approved_quotas,
+                client_events,
+                client_fields,
+                waitlist,
+                client_groups,
+                report_templates,
+                status_categories,
+                test_catalogue,
+                insurer_forms,
+                report_pdfs,
+            ),
         ) = snapshot;
 
         let mut archive = Archive::new();
         let pdf_map: std::collections::BTreeMap<String, (String, Vec<String>)> =
             inv_pdfs.into_iter().map(|(id, nr, pdfs)| (id, (nr, pdfs))).collect();
+        let report_pdf_map: std::collections::BTreeMap<String, (String, String)> =
+            report_pdfs.into_iter().map(|(id, label, bid)| (id, (label, bid))).collect();
 
         for c in &clients {
             let cid = str_field(c, "id");
-            let short_id: String = cid.chars().take(8).collect();
+            let short_id = safe_name(&cid.chars().take(8).collect::<String>(), "id");
             let folder = format!(
                 "klienten/{}_{}",
                 safe_name(&format!("{}_{}", str_field(c, "last_name"), str_field(c, "first_name")), "klient"),
@@ -483,14 +612,40 @@ impl Core {
             let ci: Vec<Map<String, Value>> = invoices.iter().filter(|i| str_field(i, "client_id") == cid).cloned().collect();
             let ca: Vec<Map<String, Value>> = appointments.iter().filter(|a| str_field(a, "client_id") == cid).cloned().collect();
             let cm: Vec<Map<String, Value>> = mail_log.iter().filter(|m| str_field(m, "client_id") == cid).cloned().collect();
+            let crep: Vec<Map<String, Value>> = client_reports.iter().filter(|r| str_field(r, "client_id") == cid).cloned().collect();
+            let csf: Vec<Map<String, Value>> = status_findings.iter().filter(|s| str_field(s, "client_id") == cid).cloned().collect();
+            let ctr: Vec<Map<String, Value>> = test_results.iter().filter(|t| str_field(t, "client_id") == cid).cloned().collect();
+            let capp: Vec<Map<String, Value>> = insurance_applications.iter().filter(|a| str_field(a, "client_id") == cid).cloned().collect();
+            let cquo: Vec<Map<String, Value>> = approved_quotas.iter().filter(|q| str_field(q, "client_id") == cid).cloned().collect();
+            let cev: Vec<Map<String, Value>> = client_events.iter().filter(|e| str_field(e, "client_id") == cid).cloned().collect();
 
-            archive.add(&format!("{folder}/akte.docx"), &client_docx(&practice_name, c, &cs, &ci, &ca)?)?;
+            archive.add(&format!("{folder}/akte.docx"), &client_docx(&practice_name, c, &client_fields, &cs, &ci, &ca)?)?;
             archive.add(&format!("{folder}/stammdaten.json"), &to_json_bytes(&Value::Object(c.clone()))?)?;
             archive.add(&format!("{folder}/sitzungen.json"), &to_json_bytes(&Value::Array(cs.iter().cloned().map(Value::Object).collect()))?)?;
             archive.add(&format!("{folder}/sitzungsnotizen.txt"), notes_txt(&cs).as_bytes())?;
             archive.add(&format!("{folder}/rechnungen.json"), &to_json_bytes(&Value::Array(ci.iter().cloned().map(Value::Object).collect()))?)?;
             archive.add(&format!("{folder}/termine.json"), &to_json_bytes(&Value::Array(ca.iter().cloned().map(Value::Object).collect()))?)?;
             archive.add(&format!("{folder}/mails.json"), &to_json_bytes(&Value::Array(cm.iter().cloned().map(Value::Object).collect()))?)?;
+            archive.add(&format!("{folder}/berichte.json"), &to_json_bytes(&Value::Array(crep.iter().cloned().map(Value::Object).collect()))?)?;
+            archive.add(&format!("{folder}/status_psychicus.json"), &to_json_bytes(&Value::Array(csf.iter().cloned().map(Value::Object).collect()))?)?;
+            archive.add(&format!("{folder}/testergebnisse.json"), &to_json_bytes(&Value::Array(ctr.iter().cloned().map(Value::Object).collect()))?)?;
+            archive.add(&format!("{folder}/kassenantraege.json"), &to_json_bytes(&Value::Array(capp.iter().cloned().map(Value::Object).collect()))?)?;
+            archive.add(&format!("{folder}/kontingente.json"), &to_json_bytes(&Value::Array(cquo.iter().cloned().map(Value::Object).collect()))?)?;
+            archive.add(&format!("{folder}/ereignisse.json"), &to_json_bytes(&Value::Array(cev.iter().cloned().map(Value::Object).collect()))?)?;
+
+            // Finalized report PDFs
+            for rep in &crep {
+                let rid = str_field(rep, "id");
+                if let Some((label, bid)) = report_pdf_map.get(&rid) {
+                    let fname = format!("{}.pdf", safe_name(label, "bericht"));
+                    match self.try_blob(bid) {
+                        Some((bytes, _)) => {
+                            archive.add(&format!("{folder}/berichte/{fname}"), &bytes)?;
+                        }
+                        None => archive.missing.push(format!("{folder}/berichte/{fname}")),
+                    }
+                }
+            }
 
             // Client attachments & medical files
             for field in ["files", "medical_files"] {
@@ -511,7 +666,7 @@ impl Core {
             // Session attachments
             for s in &cs {
                 if let Some(arr) = s.get("files").and_then(Value::as_array) {
-                    let sdate = str_field(s, "date");
+                    let sdate = safe_name(&str_field(s, "date"), "datum");
                     for f in arr {
                         if let Some(bid) = f.get("id").and_then(Value::as_str) {
                             let fname = safe_name(f.get("name").and_then(Value::as_str).unwrap_or("datei"), "datei");
@@ -529,8 +684,9 @@ impl Core {
             for inv in &ci {
                 let iid = str_field(inv, "id");
                 if let Some((nr, pdfs)) = pdf_map.get(&iid) {
+                    let safe_nr = safe_name(nr, "rechnung");
                     for (idx, bid) in pdfs.iter().enumerate() {
-                        let fname = if idx == 0 { format!("{nr}.pdf") } else { format!("{nr}_fassung_{}.pdf", idx + 1) };
+                        let fname = if idx == 0 { format!("{safe_nr}.pdf") } else { format!("{safe_nr}_fassung_{}.pdf", idx + 1) };
                         match self.try_blob(bid) {
                             Some((bytes, _)) => {
                                 archive.add(&format!("{folder}/rechnungen/{fname}"), &bytes)?;
@@ -545,23 +701,29 @@ impl Core {
         // Practice files (whole practice only)
         if client_filter.is_none() {
             archive.add("praxis/praxis.json", &to_json_bytes(&Value::Object(practice_map.clone()))?)?;
-            for (label, bid) in [("logo", logo_id), ("unterschrift", sig_id)] {
+            for (label, bid) in [("logo", logo_id), ("unterschrift", sig_id), ("briefpapier", letterhead_id)] {
                 if let Some(bid) = bid {
-                    if let Some((bytes, orig)) = self.try_blob(&bid) {
-                        let ext = orig.rsplit_once('.').map(|(_, e)| safe_name(e, "bin")).unwrap_or_else(|| "png".into());
-                        archive.add(&format!("praxis/{label}.{ext}"), &bytes)?;
+                    match self.try_blob(&bid) {
+                        Some((bytes, orig)) => {
+                            let ext = orig.rsplit_once('.').map(|(_, e)| safe_name(e, "bin")).unwrap_or_else(|| "png".into());
+                            archive.add(&format!("praxis/{label}.{ext}"), &bytes)?;
+                        }
+                        None => archive.missing.push(format!("praxis/{label}")),
                     }
                 }
             }
             // Training attachments
             for tr in &trainings {
                 if let Some(arr) = tr.get("files").and_then(Value::as_array) {
-                    let tdate = str_field(tr, "date");
+                    let tdate = safe_name(&str_field(tr, "date"), "datum");
                     for f in arr {
                         if let Some(bid) = f.get("id").and_then(Value::as_str) {
                             let fname = safe_name(f.get("name").and_then(Value::as_str).unwrap_or("datei"), "datei");
-                            if let Some((bytes, _)) = self.try_blob(bid) {
-                                archive.add(&format!("ausbildungen/{tdate}_{fname}"), &bytes)?;
+                            match self.try_blob(bid) {
+                                Some((bytes, _)) => {
+                                    archive.add(&format!("ausbildungen/{tdate}_{fname}"), &bytes)?;
+                                }
+                                None => archive.missing.push(format!("ausbildungen/{tdate}_{fname}")),
                             }
                         }
                     }
@@ -576,6 +738,12 @@ impl Core {
             ("rechnungen", &invoices),
             ("termine", &appointments),
             ("mail_protokoll", &mail_log),
+            ("berichte", &client_reports),
+            ("status_psychicus", &status_findings),
+            ("testergebnisse", &test_results),
+            ("kassenantraege", &insurance_applications),
+            ("kontingente", &approved_quotas),
+            ("ereignisse", &client_events),
         ];
         let practice_rows = vec![practice_map];
         if client_filter.is_none() {
@@ -588,6 +756,15 @@ impl Core {
                 ("dienstleistungen", session_kinds.as_slice()),
                 ("sitzungsdauer", session_durations.as_slice()),
                 ("mailvorlagen", mail_templates.as_slice()),
+                ("buchungen", bookings.as_slice()),
+                ("fahrtenbuch", trips.as_slice()),
+                ("warteliste", waitlist.as_slice()),
+                ("gruppen", client_groups.as_slice()),
+                ("klientenfelder", client_fields.as_slice()),
+                ("berichtsvorlagen", report_templates.as_slice()),
+                ("statuskategorien", status_categories.as_slice()),
+                ("testkatalog", test_catalogue.as_slice()),
+                ("formulare", insurer_forms.as_slice()),
             ]);
         }
         for (name, rows) in tables {
@@ -626,5 +803,34 @@ impl Core {
         // Suppress unused constant warnings while documenting all covered types.
         let _ = (PRACTICE, CLIENT, SESSION, INVOICE, APPOINTMENT, MAIL_LOG, SUPERVISION, TRAINING, MEET_ROOM);
         Ok(json!({ "files": files, "missing": missing }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_cell_neutralizes_formulas_but_keeps_numbers() {
+        assert_eq!(csv_cell(&json!("=CMD|' /C calc'!A0")), "'=CMD|' /C calc'!A0");
+        assert_eq!(csv_cell(&json!("+1+1")), "'+1+1");
+        assert_eq!(csv_cell(&json!("-1+1")), "'-1+1");
+        assert_eq!(csv_cell(&json!("@SUM(A1:A2)")), "'@SUM(A1:A2)");
+        assert_eq!(csv_cell(&json!("\t=1")), "'\t=1");
+        assert_eq!(csv_cell(&json!("\r=1")), "\"'\r=1\"");
+        // Plain numbers stay untouched.
+        assert_eq!(csv_cell(&json!(-42)), "-42");
+        assert_eq!(csv_cell(&json!("-90.00")), "-90.00");
+        assert_eq!(csv_cell(&json!("-12,50")), "-12,50");
+        assert_eq!(csv_cell(&json!("Nina")), "Nina");
+    }
+
+    #[test]
+    fn unique_name_handles_dots_in_directories() {
+        let mut archive = Archive::new();
+        assert_eq!(archive.unique_name("klienten/Dr.Muster_1234/dateien/README"), "klienten/Dr.Muster_1234/dateien/README");
+        assert_eq!(archive.unique_name("klienten/Dr.Muster_1234/dateien/README"), "klienten/Dr.Muster_1234/dateien/README_2");
+        assert_eq!(archive.unique_name("klienten/Dr.Muster_1234/dateien/a.pdf"), "klienten/Dr.Muster_1234/dateien/a.pdf");
+        assert_eq!(archive.unique_name("klienten/Dr.Muster_1234/dateien/a.pdf"), "klienten/Dr.Muster_1234/dateien/a_2.pdf");
     }
 }

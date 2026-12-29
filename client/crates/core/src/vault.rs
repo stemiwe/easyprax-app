@@ -4,7 +4,6 @@
 //! the file in clear; changing the passphrase rewraps only this file.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -150,7 +149,14 @@ pub(crate) fn read(dir: &Path) -> Result<Option<VaultFile>> {
     Ok(Some(file))
 }
 
+const MAX_ARGON2_M_KIB: u32 = 4 * 1024 * 1024;
+const MAX_ARGON2_T: u32 = 64;
+const MAX_ARGON2_P: u32 = 16;
+
 pub(crate) fn derive(passphrase: &str, kdf: KdfParams, salt: &[u8]) -> Result<VaultKey> {
+    if kdf.m_kib > MAX_ARGON2_M_KIB || kdf.t > MAX_ARGON2_T || kdf.p > MAX_ARGON2_P {
+        return fail("vault_damaged", "Die Schlüsseldatei (vault.json) enthält unzulässige Argon2-Parameter.");
+    }
     let params = Params::new(kdf.m_kib, kdf.t, kdf.p, Some(32)).map_err(|e| internal(format!("Argon2-Parameter ({e})")))?;
     let mut key = Zeroizing::new([0u8; 32]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
@@ -206,20 +212,9 @@ pub(crate) fn create(passphrase: &str, kdf: KdfParams, state: VaultState, payloa
 
 /// Writes the vault atomically: temp file, fsync, rename, fsync of the directory.
 pub(crate) fn write(dir: &Path, file: &VaultFile) -> Result<()> {
-    fs::create_dir_all(dir)?;
+    crate::util::create_private_dir(dir)?;
     let tmp = dir.join(format!("{FILE}.tmp"));
-    {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut f = options.open(&tmp)?;
-        f.write_all(serde_json::to_string_pretty(file)?.as_bytes())?;
-        f.sync_all()?;
-    }
+    crate::util::write_private_file(&tmp, serde_json::to_string_pretty(file)?.as_bytes())?;
     fs::rename(&tmp, path(dir))?;
     if let Ok(d) = fs::File::open(dir) {
         let _ = d.sync_all();
@@ -376,6 +371,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(FILE), "{ not json").unwrap();
         assert_eq!(read(dir.path()).unwrap_err().code, "vault_damaged");
+    }
+
+    #[test]
+    fn argon2_params_are_capped() {
+        let salt = [7u8; 16];
+        for bad in [
+            KdfParams { m_kib: MAX_ARGON2_M_KIB + 1, t: 1, p: 1 },
+            KdfParams { m_kib: 32, t: MAX_ARGON2_T + 1, p: 1 },
+            KdfParams { m_kib: 32, t: 1, p: MAX_ARGON2_P + 1 },
+        ] {
+            assert_eq!(derive("passphrase", bad, &salt).unwrap_err().code, "vault_damaged", "{bad:?}");
+        }
     }
 
     #[test]

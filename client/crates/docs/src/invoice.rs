@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::header::{head_lines, map_image_err, present, push_image, push_letterhead_image, resolve_align, resolve_font, tenths_text, validate_margins};
 use crate::rich::rich;
-use crate::typeset::{image_kind, pdf_paged};
+use crate::typeset::pdf_paged;
 use crate::DocError;
 
 const TEMPLATE: &str = include_str!("invoice.typ");
@@ -216,43 +217,76 @@ pub fn default_service(kind: InvoiceKind) -> &'static [&'static str] {
     }
 }
 
-fn present(value: &Option<String>) -> Option<&str> {
-    value.as_deref().map(str::trim).filter(|v| !v.is_empty())
+/// Additional invoice options for [`invoice_pdf_ext`]: VAT breakdown, cancellation invoice (Storno),
+/// and full-page letterhead background image.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InvoiceExtras {
+    /// VAT rate in tenths of a percent (e.g. 200 = 20 %, 100 = 10 %, 135 = 13,5 %); 0 = VAT-exempt.
+    pub vat_rate_tenths: u32,
+    /// Net amount in cents (used when `vat_rate_tenths > 0`).
+    pub net_cents: i64,
+    /// VAT amount in cents (used when `vat_rate_tenths > 0`).
+    pub vat_cents: i64,
+    /// Optional practice UID number (printed when `vat_rate_tenths > 0` and non-empty).
+    pub uid: Option<String>,
+    /// True for a cancellation invoice ("Stornorechnung / Gutschrift").
+    pub is_storno: bool,
+    /// Original invoice number being cancelled.
+    pub cancels_number: Option<i64>,
+    /// Optional original invoice date (`TT.MM.JJJJ`).
+    pub cancels_date: Option<String>,
+    /// Optional reason for cancellation.
+    pub cancel_reason: String,
+    /// Optional full-page background letterhead image `(bytes, ext)` (PNG or JPEG).
+    pub letterhead_image: Option<(Vec<u8>, String)>,
+    /// Optional custom payment-term text printed instead of "Zahlbar bis: TT.MM.JJJJ" (`due_date_mode == "text"`).
+    pub due_date_text: Option<String>,
+}
+
+fn format_invoice_amount(cents: i64, is_storno: bool) -> String {
+    if is_storno {
+        let neg = if cents > 0 { -cents } else { cents };
+        format!("{} €", money(neg))
+    } else {
+        format!("€ {}", money(cents))
+    }
 }
 
 /// The invoice as an unencrypted PDF (A4, usually one page).
 pub fn invoice_pdf(doc: &InvoiceDoc) -> Result<Vec<u8>, DocError> {
+    invoice_pdf_ext(doc, &InvoiceExtras::default())
+}
+
+/// Like [`invoice_pdf`], with optional VAT lines, Storno layout, and full-page letterhead image.
+pub fn invoice_pdf_ext(doc: &InvoiceDoc, extras: &InvoiceExtras) -> Result<Vec<u8>, DocError> {
     if doc.number.trim().is_empty() {
         return Err(DocError::Input("invoice number is empty".into()));
     }
-    if doc.margin_top_mm > 150 || doc.margin_bottom_mm > 100 {
-        return Err(DocError::Input("page margins leave no room for the invoice".into()));
-    }
+    validate_margins(doc.margin_top_mm, doc.margin_bottom_mm)?;
 
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut image = |name: &str, data: &Option<Vec<u8>>| -> Result<Option<String>, DocError> {
-        let Some(data) = data else { return Ok(None) };
-        let kind = image_kind(data).ok_or_else(|| DocError::Image(format!("{name}: neither PNG nor JPEG")))?;
-        let file = format!("{name}.{kind}");
-        files.push((file.clone(), data.clone()));
-        Ok(Some(file))
-    };
-    let logo = if doc.show_head { image("logo", &doc.logo)? } else { None };
-    let signature = image("signature", &doc.signature)?;
+    let logo = if doc.show_head { push_image(&mut files, "logo", &doc.logo)? } else { None };
+    let signature = push_image(&mut files, "signature", &doc.signature)?;
+    let letterhead_image = push_letterhead_image(&mut files, &extras.letterhead_image)?;
 
+    let is_storno = extras.is_storno;
+    let has_vat = extras.vat_rate_tenths > 0;
+
+    let has_kind_text = !doc.kind_text.trim().is_empty();
     let service = default_service(doc.kind).to_vec();
     let (duration, kind_note): (Vec<String>, Option<&str>) = match doc.kind {
         InvoiceKind::Therapy => (vec![format!("{} Einheit(en)", units_text(doc.units_hundredths)), format!("{} Minuten", doc.minutes)], None),
         InvoiceKind::FirstTalk => (
             vec![format!("{} Minuten", doc.minutes)],
-            Some(
+            (!is_storno && !has_kind_text).then_some(
                 "Das Informations- und Orientierungsgespräch ist keine psychotherapeutische Behandlung und kann \
                  daher nicht bei der gesetzlichen Krankenversicherung zur Kostenrückerstattung eingereicht werden.",
             ),
         ),
         InvoiceKind::Cancellation => (
             vec!["–".to_string()],
-            Some(
+            (!is_storno && !has_kind_text).then_some(
                 "Dieses Ausfallhonorar stellt keine psychotherapeutische Leistung dar und ist nicht bei der \
                  gesetzlichen Krankenversicherung einreichbar.",
             ),
@@ -273,6 +307,11 @@ pub fn invoice_pdf(doc: &InvoiceDoc) -> Result<Vec<u8>, DocError> {
     if let Some(diagnosis) = present(&doc.diagnosis) {
         notes.push(["ICD-10 Diagnose(n):", diagnosis]);
     }
+    if has_vat {
+        if let Some(uid) = present(&extras.uid) {
+            notes.push(["UID-Nummer:", uid]);
+        }
+    }
 
     let cash = doc.payment != Payment::Transfer;
     let method_label = match doc.payment {
@@ -281,84 +320,107 @@ pub fn invoice_pdf(doc: &InvoiceDoc) -> Result<Vec<u8>, DocError> {
         Payment::Card => "Karte",
     };
     let mut pay_rows: Vec<[&str; 2]> = Vec::new();
-    if !cash {
-        pay_rows.push(["Name:", &doc.account_holder]);
-        pay_rows.push(["IBAN:", &doc.iban]);
-        pay_rows.push(["BIC:", &doc.bic]);
-        pay_rows.push(["Zahlungsreferenz:", &doc.number]);
-    }
-    if doc.show_method {
-        pay_rows.push(["Zahlungsart:", method_label]);
-    }
-    if !cash {
-        if let Some(due) = present(&doc.due_on) {
-            pay_rows.push(["Zahlbar bis:", due]);
+    if !is_storno {
+        if !cash {
+            pay_rows.push(["Name:", &doc.account_holder]);
+            pay_rows.push(["IBAN:", &doc.iban]);
+            pay_rows.push(["BIC:", &doc.bic]);
+            pay_rows.push(["Zahlungsreferenz:", &doc.number]);
         }
-        if let Some(paid) = present(&doc.paid_on) {
-            pay_rows.push(["Überwiesen am:", paid]);
+        if doc.show_method {
+            pay_rows.push(["Zahlungsart:", method_label]);
+        }
+        if !cash {
+            if let Some(due) = present(&doc.due_on) {
+                pay_rows.push(["Zahlbar bis:", due]);
+            }
+            if let Some(paid) = present(&doc.paid_on) {
+                pay_rows.push(["Überwiesen am:", paid]);
+            }
         }
     }
 
-    let qr = match epc_payload(doc) {
-        Some(payload) => {
-            files.push(("epc.svg".into(), crate::qr::try_qr_svg(&payload)?.into_bytes()));
-            Some("epc.svg")
+    let qr = if is_storno {
+        None
+    } else {
+        match epc_payload(doc) {
+            Some(payload) => {
+                files.push(("epc.svg".into(), crate::qr::try_qr_svg(&payload)?.into_bytes()));
+                Some("epc.svg")
+            }
+            None => None,
         }
-        None => None,
+    };
+
+    let title = if is_storno { "Stornorechnung / Gutschrift" } else { doc.title.as_str() };
+    let storno_ref = if is_storno {
+        extras.cancels_number.map(|n| match present(&extras.cancels_date) {
+            Some(d) => format!("Storno zu Rechnung Nr. {n} vom {d}"),
+            None => format!("Storno zu Rechnung Nr. {n}"),
+        })
+    } else {
+        None
+    };
+    let cancel_reason = if is_storno {
+        let r = extras.cancel_reason.trim();
+        (!r.is_empty()).then(|| r.to_string())
+    } else {
+        None
+    };
+    let storno_notice = if is_storno {
+        Some(match extras.cancels_number {
+            Some(n) => format!("Diese Stornorechnung hebt die Rechnung Nr. {n} zur Gänze auf. Es ist keine Zahlung zu leisten."),
+            None => "Es ist keine Zahlung zu leisten.".into(),
+        })
+    } else {
+        None
     };
 
     let vars = &doc.variables;
-    // Letterhead: one list of runs per line; without any formatting the first line is bold (as before).
-    let head_text = doc.letterhead.iter().map(|l| l.trim_end()).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
-    let legacy_head = !["<b>", "<i>", "<u>"].iter().any(|t| head_text.contains(t));
-    let mut head_lines: Vec<Vec<crate::rich::Run>> = vec![Vec::new()];
-    for run in rich(&head_text, &BTreeMap::new()) {
-        if run.br {
-            head_lines.push(Vec::new());
-        } else if let Some(line) = head_lines.last_mut() {
-            line.push(run);
-        }
-    }
-    head_lines.retain(|l| !l.is_empty());
-    if legacy_head {
-        if let Some(first) = head_lines.first_mut() {
-            first.iter_mut().for_each(|r| r.b = true);
-        }
-    }
-    let font = crate::typeset::INVOICE_FONTS.iter().find(|f| **f == doc.font.trim()).copied().unwrap_or(crate::typeset::INVOICE_FONTS[0]);
-    let align = match doc.signature_align.as_str() {
-        "center" | "right" => doc.signature_align.as_str(),
-        _ => "left",
-    };
+    let font = resolve_font(&doc.font);
+    let align = resolve_align(&doc.signature_align);
     let data = json!({
-        "doc_title": format!("{} Nr. {}", doc.title, doc.number),
+        "doc_title": format!("{title} Nr. {}", doc.number),
         "show_head": doc.show_head,
         "margin_top": doc.margin_top_mm,
         "margin_bottom": doc.margin_bottom_mm,
         "font": font,
-        "letterhead": head_lines,
+        "letterhead": head_lines(&doc.letterhead),
         "registration_note": rich(&doc.registration_note, &BTreeMap::new()),
+        "letterhead_image": letterhead_image,
         "signature_align": align,
         "kind_text": rich(&doc.kind_text, vars),
         "diagnosis_paragraph": present(&doc.diagnosis_paragraph),
         "logo": logo,
         "signature": signature,
-        "title": doc.title,
+        "title": title,
         "number": doc.number,
         "date": doc.date,
+        "storno_ref": storno_ref,
+        "cancel_reason": cancel_reason,
+        "storno_notice": storno_notice,
         "recipient": recipient,
         "service_date": doc.date,
         "duration": duration,
         "service": service,
-        "amount": money(doc.amount_cents),
+        "has_vat": has_vat,
+        "vat_rate_label": tenths_text(extras.vat_rate_tenths),
+        "net_amount": format_invoice_amount(extras.net_cents, is_storno),
+        "vat_amount": format_invoice_amount(extras.vat_cents, is_storno),
+        "amount": format_invoice_amount(doc.amount_cents, is_storno),
         "notes": notes,
         "kind_note": kind_note,
-        "vat_note": rich(&doc.vat_note, vars),
-        "pay_text": rich(if cash { &doc.text_cash } else { &doc.text_transfer }, vars),
+        "vat_note": if has_vat { Vec::new() } else { rich(&doc.vat_note, vars) },
+        "pay_text": if is_storno { Vec::new() } else { rich(if cash { &doc.text_cash } else { &doc.text_transfer }, vars) },
         "pay_rows": pay_rows,
+        "due_date_text": if !is_storno && !cash {
+            extras.due_date_text.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| rich(s, vars))
+        } else {
+            None
+        },
         "qr": qr,
-        "no_cash_register_receipt": cash,
-        "invoice_text": rich(&doc.invoice_text, vars),
+        "no_cash_register_receipt": !is_storno && cash,
+        "invoice_text": if is_storno { Vec::new() } else { rich(&doc.invoice_text, vars) },
     });
     // An invoice is always one page (Stefan 2026-12-07): when the content runs over, it is set again smaller
     // (fonts, gaps, images), step by step, until it fits.
@@ -369,13 +431,7 @@ pub fn invoice_pdf(doc: &InvoiceDoc) -> Result<Vec<u8>, DocError> {
         let bytes = serde_json::to_vec(&data).map_err(|e| DocError::Input(e.to_string()))?;
         let mut with_data = files.clone();
         with_data.push(("data.json".into(), bytes));
-        let (pdf, pages) = pdf_paged(TEMPLATE, with_data).map_err(|e| match e {
-            // The only input Typst can stumble over is an image that does not decode.
-            DocError::Typeset(text) if text.to_lowercase().contains("image") || text.to_lowercase().contains("decode") => {
-                DocError::Image(text)
-            }
-            other => other,
-        })?;
+        let (pdf, pages) = pdf_paged(TEMPLATE, with_data).map_err(map_image_err)?;
         if pages <= 1 {
             return Ok(pdf);
         }
@@ -776,5 +832,116 @@ pub(crate) mod tests {
         let text = pdf_text(&invoice_pdf(&doc).unwrap());
         assert!(text.contains("Paartherapie") && text.contains("(Doppeleinheit)"), "{text}");
         assert!(!text.contains("Einzelpsychotherapie"), "{text}");
+    }
+
+    #[test]
+    fn vat_invoice_prints_net_vat_and_gross_without_exemption_note() {
+        for (rate_tenths, label, net, vat, gross) in [
+            (200, "20 %", 10000, 2000, 12000),
+            (100, "10 %", 10000, 1000, 11000),
+            (135, "13,5 %", 10000, 1350, 11350),
+        ] {
+            let doc = InvoiceDoc { amount_cents: gross, ..transfer() };
+            let extras = InvoiceExtras {
+                vat_rate_tenths: rate_tenths,
+                net_cents: net,
+                vat_cents: vat,
+                uid: Some("ATU12345678".into()),
+                ..Default::default()
+            };
+            let pdf = invoice_pdf_ext(&doc, &extras).unwrap();
+            assert!(pdf.starts_with(b"%PDF-"));
+            let text = pdf_text(&pdf);
+            assert!(text.contains("Nettobetrag"), "{text}");
+            assert!(text.contains(&format!("zuzüglich {label} USt")), "{text}");
+            assert!(text.contains("Gesamtbetrag (Brutto)"), "{text}");
+            assert!(text.contains("ATU12345678"), "{text}");
+            assert!(!text.contains("steuerbefreit"), "VAT-exempt note should be omitted: {text}");
+        }
+    }
+
+    #[test]
+    fn storno_invoice_has_title_reference_negative_amount_and_no_qr() {
+        let doc = InvoiceDoc { qr: true, amount_cents: -9000, number: "2026018".into(), ..transfer() };
+        let extras = InvoiceExtras {
+            is_storno: true,
+            cancels_number: Some(2026017),
+            cancels_date: Some("05.11.2026".into()),
+            cancel_reason: "Irrtümlich erstellt".into(),
+            ..Default::default()
+        };
+        let pdf = invoice_pdf_ext(&doc, &extras).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        sample("invoice_storno.pdf", &pdf);
+        let text = pdf_text(&pdf);
+        for part in [
+            "Stornorechnung / Gutschrift Nr. 2026018",
+            "Storno zu Rechnung Nr. 2026017 vom 05.11.2026",
+            "Grund: Irrtümlich erstellt",
+            "-90,00 €",
+            "Es ist keine Zahlung zu leisten.",
+        ] {
+            assert!(text.contains(part), "missing {part:?} in: {text}");
+        }
+        assert!(!text.contains("IBAN"), "no transfer block on Storno: {text}");
+        // Verify no QR code SVG image was embedded
+        let parsed = lopdf::Document::load_mem(&pdf).unwrap();
+        let img_count = parsed
+            .objects
+            .values()
+            .filter(|o| o.as_stream().is_ok_and(|s| s.dict.get(b"Subtype").and_then(|v| v.as_name()).is_ok_and(|n| n == b"Image")))
+            .count();
+        assert_eq!(img_count, 0);
+    }
+
+    #[test]
+    fn invoice_with_letterhead_background_image() {
+        let doc = InvoiceDoc { show_head: false, margin_top_mm: 45, ..transfer() };
+        let extras = InvoiceExtras { letterhead_image: Some((TINY_PNG.to_vec(), "png".into())), ..Default::default() };
+        let pdf = invoice_pdf_ext(&doc, &extras).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        let parsed = lopdf::Document::load_mem(&pdf).unwrap();
+        let img_count = parsed
+            .objects
+            .values()
+            .filter(|o| o.as_stream().is_ok_and(|s| s.dict.get(b"Subtype").and_then(|v| v.as_name()).is_ok_and(|n| n == b"Image")))
+            .count();
+        assert!(img_count >= 1);
+
+        let bad = InvoiceExtras { letterhead_image: Some((b"not-an-image".to_vec(), "png".into())), ..Default::default() };
+        assert!(matches!(invoice_pdf_ext(&doc, &bad), Err(DocError::Image(_))));
+    }
+
+    #[test]
+    fn custom_kind_text_suppresses_built_in_kind_note() {
+        // FirstTalk with custom kind_text prints ONLY kind_text, not the built-in kind_note.
+        let first_custom = InvoiceDoc {
+            kind: InvoiceKind::FirstTalk,
+            kind_text: "Eigener Hinweis zum Erstgespräch.".into(),
+            ..transfer()
+        };
+        let text = pdf_text(&invoice_pdf(&first_custom).unwrap());
+        assert!(text.contains("Eigener Hinweis zum Erstgespräch."), "{text}");
+        assert!(!text.contains("keine psychotherapeutische Behandlung"), "built-in FirstTalk note must be suppressed: {text}");
+
+        // FirstTalk with empty/whitespace kind_text still prints the built-in kind_note.
+        let first_empty = InvoiceDoc { kind: InvoiceKind::FirstTalk, kind_text: "   ".into(), ..transfer() };
+        let text = pdf_text(&invoice_pdf(&first_empty).unwrap());
+        assert!(text.contains("keine psychotherapeutische Behandlung"), "built-in FirstTalk note missing: {text}");
+
+        // Cancellation with custom kind_text prints ONLY kind_text, not the built-in kind_note.
+        let cancel_custom = InvoiceDoc {
+            kind: InvoiceKind::Cancellation,
+            kind_text: "Eigener Hinweis zum Ausfallhonorar.".into(),
+            ..transfer()
+        };
+        let text = pdf_text(&invoice_pdf(&cancel_custom).unwrap());
+        assert!(text.contains("Eigener Hinweis zum Ausfallhonorar."), "{text}");
+        assert!(!text.contains("stellt keine psychotherapeutische Leistung dar"), "built-in Cancellation note must be suppressed: {text}");
+
+        // Cancellation with empty kind_text still prints the built-in kind_note.
+        let cancel_empty = InvoiceDoc { kind: InvoiceKind::Cancellation, kind_text: String::new(), ..transfer() };
+        let text = pdf_text(&invoice_pdf(&cancel_empty).unwrap());
+        assert!(text.contains("stellt keine psychotherapeutische Leistung dar"), "built-in Cancellation note missing: {text}");
     }
 }

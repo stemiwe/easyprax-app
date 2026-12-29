@@ -1,17 +1,25 @@
 <script lang="ts">
   import type { Invoice } from "../lib/api";
-  import { euro, formatDate, formatMoney, sumMoney } from "../lib/format";
+  import { ask } from "../lib/confirm.svelte";
+  import { deleteDraft } from "../lib/draft-delete";
+  import { euro, formatDate, formatMoney, sumMoney, today } from "../lib/format";
   import { href } from "../lib/router.svelte";
-  import { app, errorText, list, term } from "../lib/state.svelte";
+  import { sortRows, type SortState } from "../lib/sort";
+  import { app, core, errorText, list, term, toast } from "../lib/state.svelte";
   import { currentYear, inYear, yearOptions } from "../lib/year";
   import { INVOICE_KINDS, PAYMENT_METHODS } from "../lib/texts";
-  import InvoiceTable from "../lib/components/InvoiceTable.svelte";
+  import Dialog from "../lib/components/Dialog.svelte";
+  import Icon from "../lib/components/Icon.svelte";
   import ListHead from "../lib/components/ListHead.svelte";
+  import ListInfo, { pageOf } from "../lib/components/ListInfo.svelte";
+  import SortTh from "../lib/components/SortTh.svelte";
+  import StatusBadge from "../lib/components/StatusBadge.svelte";
 
   // Old links (/rechnungen/entwuerfe, /rechnungen/ueberfaellig) open the list with that status filter.
   let { tab = "liste" }: { tab?: string } = $props();
 
   let loading = $state(true);
+  let busy = $state("");
   let error = $state("");
   let invoices = $state<Invoice[]>([]);
   // Filters (Stefan 2026-12-07, instead of the pills): number, date, client and amount contain the typed text.
@@ -30,6 +38,17 @@
   let fYear = $state(currentYear());
   const years = $derived(yearOptions(invoices.map((i) => i.date)));
 
+  let paying = $state<Invoice | null>(null);
+  let payOpen = $state(false);
+  let paidOn = $state(today());
+  let sort = $state<SortState | null>(null);
+  let page = $state(1);
+
+  const formatVat = (tenths: number): string => {
+    const t = Math.max(0, Math.round(tenths || 0));
+    return t % 10 === 0 ? String(t / 10) : (t / 10).toFixed(1).replace(".", ",");
+  };
+
   async function loadAll(): Promise<void> {
     try {
       invoices = await list("invoice");
@@ -41,7 +60,14 @@
   }
   void loadAll();
 
-  const STATUS: [string, string][] = [["entwurf", "Entwurf"], ["offen", "offen"], ["ueberfaellig", "überfällig"], ["bezahlt", "bezahlt"]];
+  const STATUS: [string, string][] = [
+    ["entwurf", "Entwurf"],
+    ["offen", "offen"],
+    ["ueberfaellig", "überfällig"],
+    ["bezahlt", "bezahlt"],
+    ["storno", "Storno"],
+    ["storniert", "Storniert"],
+  ];
   const low = (t: string) => t.toLocaleLowerCase("de");
   const anyFilter = $derived(!!(fNumber || fDate || fClient || fStatus || fKind || fAmount || fMethod));
 
@@ -61,6 +87,68 @@
       return true;
     });
   });
+
+  const hasVat = $derived(shown.some((i) => (i.vat_rate ?? 0) > 0));
+  const pageSize = $derived(app.practice?.page_size_invoices ?? 100);
+  $effect(() => { void shown; page = 1; });
+
+  const sorted = $derived(sortRows(shown, sort, (i, key) =>
+    key === "number" ? i.number ?? i.provisional_number ?? 0
+      : key === "date" ? i.date
+      : key === "client" ? i.client_name
+      : key === "amount" ? Number(i.amount)
+      : key === "vat" ? Number(i.vat ?? 0)
+      : key === "kind" ? kindText(i)
+      : key === "method" ? PAYMENT_METHODS[i.payment_method] ?? ""
+      : key === "remarks" ? i.remarks ?? ""
+      : i.status));
+  const paged = $derived(pageOf(sorted, page, pageSize));
+
+  async function act(i: Invoice, fn: () => Promise<unknown>, done: string): Promise<void> {
+    if (busy) return;
+    busy = i.id; error = "";
+    try {
+      await fn();
+      toast(done);
+      await loadAll();
+    } catch (e) {
+      error = errorText(e);
+    } finally {
+      busy = "";
+    }
+  }
+
+  async function del(i: Invoice): Promise<void> {
+    if (await ask(`Den Rechnungsentwurf vom ${formatDate(i.date)} (${i.client_name}) wirklich löschen?`, "Löschen", true)) {
+      if (busy) return;
+      busy = i.id; error = "";
+      try {
+        await deleteDraft(i);
+      } catch (e) {
+        error = errorText(e);
+      } finally {
+        busy = "";
+        await loadAll();
+      }
+    }
+  }
+
+  function askPaid(i: Invoice): void {
+    paying = i; paidOn = today(); payOpen = true;
+  }
+
+  async function markPaid(ev: SubmitEvent): Promise<void> {
+    ev.preventDefault();
+    const i = paying;
+    payOpen = false;
+    if (i) await act(i, () => core("invoice_set_paid", { id: i.id, paid_on: paidOn }), `Rechnung ${i.number} als bezahlt markiert.`);
+  }
+
+  async function markOpen(i: Invoice): Promise<void> {
+    if (await ask(`Rechnung ${i.number} wieder als unbezahlt (offen) markieren?`, "Als unbezahlt markieren")) {
+      await act(i, () => core("invoice_set_paid", { id: i.id, paid_on: null }), `Rechnung ${i.number} ist wieder offen.`);
+    }
+  }
 </script>
 
 <ListHead title="Rechnungen" newHref={href("/rechnungen/neu")} newLabel="Rechnung ohne Sitzung anlegen" settings="/einstellungen/rechnungen" />
@@ -80,7 +168,70 @@
 {#if fStatus === "entwurf"}<p class="muted">Entwürfe haben noch keine endgültige Nummer; die graue Nummer ist die, die sie jetzt bekämen.</p>{/if}
 {#if loading}<p class="muted busy">Wird geladen</p>
 {:else}
-  <InvoiceTable invoices={shown} info all={invoices.length} onchange={loadAll} size={app.practice?.page_size_invoices ?? 100}
-    empty={anyFilter ? "Keine Rechnungen zu diesen Filtern." : "Keine Rechnungen."} />
+  <ListInfo total={shown.length} all={invoices.length} bind:page size={pageSize} noun={["Rechnung", "Rechnungen"]} />
+  <div class="card scroll">
+    <table class="reflow">
+      <thead><tr>
+        <SortTh bind:sort key="number" label="Nr." />
+        <SortTh bind:sort key="date" label="Datum" num />
+        <SortTh bind:sort key="client" label={term("Klient:in")} />
+        <SortTh bind:sort key="kind" label="Art" />
+        <th class="iconcell"><abbr title="Bemerkungen"><Icon name="note" size={16} /><span class="sr-only">Bemerkungen</span></abbr></th>
+        <SortTh bind:sort key="amount" label="Betrag" num />
+        {#if hasVat}<SortTh bind:sort key="vat" label="USt" num />{/if}
+        <SortTh bind:sort key="method" label="Zahlungsart" />
+        <SortTh bind:sort key="status" label="Status" />
+        <th class="rowacts">Aktionen</th>
+      </tr></thead>
+      <tbody>
+        {#each paged as i (i.id)}
+          <tr class:muted={i.status === "storniert"}>
+            <td data-label="Nr.">{#if i.locked}<a href={href(`/rechnungen/${i.id}`)}>{i.number}</a>{:else}<a href={href(`/rechnungen/${i.id}`)}>Entwurf</a> <span class="provisional">{i.provisional_number}</span>{/if}</td>
+            <td class="num" data-label="Datum">{formatDate(i.date)}</td>
+            <td data-label={term("Klient:in")}>{#if i.anonymized}<span class="muted">{i.client_name}</span>{:else}<a href={href(`/klienten/${i.client_id}`)}>{i.client_name}</a>{/if}</td>
+            <td data-label="Art">{kindText(i)}</td>
+            <td class="iconcell" data-label="Bemerkungen">{#if i.remarks?.trim()}<button type="button" class="noteicon" data-tip={i.remarks} aria-label="Bemerkungen: {i.remarks}"><Icon name="note" /></button>{/if}</td>
+            <td class="num" data-label="Betrag">{euro(i.amount)}</td>
+            {#if hasVat}
+              <td class="num" data-label="USt">{#if (i.vat_rate ?? 0) > 0}{formatVat(i.vat_rate)} % ({euro(i.vat)}){:else}–{/if}</td>
+            {/if}
+            <td data-label="Zahlungsart">{PAYMENT_METHODS[i.payment_method] ?? ""}</td>
+            <td data-label="Status">
+              {#if i.status === "storno"}
+                <span class="tag warn">Storno</span>{#if i.not_sent} <span class="tag warn">nicht verschickt</span>{/if}
+              {:else if i.status === "storniert"}
+                <span class="tag">Storniert</span>{#if i.not_sent} <span class="tag warn">nicht verschickt</span>{/if}
+              {:else}
+                <StatusBadge invoice={i} />
+              {/if}
+            </td>
+            <td class="rowacts" data-label="Aktionen">
+              {#if !i.locked}
+                <button type="button" class="act" class:busy={busy === i.id} disabled={!!busy} onclick={() => del(i)} title="Entwurf löschen" aria-label="Entwurf vom {formatDate(i.date)} löschen"><Icon name="trash" /></button>
+              {:else if i.status !== "storno" && i.status !== "storniert" && !i.cash && !i.paid_on}
+                <button type="button" class="act" class:busy={busy === i.id} disabled={!!busy} onclick={() => askPaid(i)} title="Als bezahlt markieren" aria-label="Rechnung {i.number} als bezahlt markieren"><Icon name="paid" /></button>
+              {:else if i.status !== "storno" && i.status !== "storniert" && !i.cash}
+                <button type="button" class="act" class:busy={busy === i.id} disabled={!!busy} onclick={() => markOpen(i)} title="Als unbezahlt markieren" aria-label="Rechnung {i.number} als unbezahlt markieren"><Icon name="unpaid" /></button>
+              {/if}
+            </td>
+          </tr>
+        {:else}
+          <tr><td colspan={hasVat ? 10 : 9} class="muted">{anyFilter ? "Keine Rechnungen zu diesen Filtern." : "Keine Rechnungen."}</td></tr>
+        {/each}
+      </tbody>
+    </table>
+  </div>
+  <ListInfo total={shown.length} bind:page size={pageSize} noun={["Rechnung", "Rechnungen"]} bottom />
   {#if shown.length}<p class="muted">Summe {euro(sumMoney(shown.map((i) => i.amount)))}</p>{/if}
+
+  <Dialog bind:open={payOpen} title={paying ? `Rechnung ${paying.number} als bezahlt markieren` : "Als bezahlt markieren"}>
+    <form onsubmit={markPaid}>
+      <div class="field"><label for="paid-on">Bezahlt am</label>
+        <input id="paid-on" type="date" bind:value={paidOn} max={today()} required></div>
+      <div class="actions">
+        <button class="btn" disabled={!paidOn || paidOn > today()}>Als bezahlt markieren</button>
+        <button type="button" class="btn secondary" onclick={() => (payOpen = false)}>Abbrechen</button>
+      </div>
+    </form>
+  </Dialog>
 {/if}

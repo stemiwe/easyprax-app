@@ -11,7 +11,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::domain::practice::Practice;
-use crate::domain::{load, settings, store_diff, Ctx, CLIENT, INVOICE, MAIL_LOG, MAIL_TEMPLATE, PRACTICE, SESSION, SESSION_DURATION, SESSION_FIELD, SESSION_KIND, SUPERVISION, TRAINING};
+use crate::domain::{
+    finance, load, reports, settings, store_diff, Ctx, APPOINTMENT, APPROVED_QUOTA, BOOKING, BOOKING_CATEGORY, CLIENT, CLIENT_EVENT,
+    CLIENT_FIELD, CLIENT_GROUP, INSURANCE_APPLICATION, INSURER_FORM, INVOICE, MAIL_LOG, MAIL_TEMPLATE, MEET_ROOM, MILEAGE_RATE, PRACTICE,
+    RECURRING_BOOKING, REMINDER, REPORT, REPORT_TEMPLATE, SESSION, SESSION_DURATION, SESSION_FIELD, SESSION_KIND, STATUS_CATEGORY,
+    STATUS_FINDING, SUPERVISION, TEST_CATALOG_ENTRY, TEST_RESULT, TRAINING, TRIP, WAITLIST_ENTRY,
+};
 use crate::error::{internal, invalid, Result};
 use crate::store::{Fields, ERASED};
 use crate::db::{meta_get, meta_set};
@@ -130,14 +135,60 @@ fn delete_all(ctx: &Ctx, reset_settings: bool) -> Result<(Value, BTreeSet<String
         ctx.store.delete(MAIL_LOG, &id)?;
         mail_log += 1;
     }
+    for (id, _) in ctx.store.list(APPOINTMENT)? {
+        ctx.store.delete(APPOINTMENT, &id)?;
+    }
+    for (id, _) in ctx.store.list(MEET_ROOM)? {
+        ctx.store.delete(MEET_ROOM, &id)?;
+    }
+    for (id, fields) in ctx.store.list(REMINDER)? {
+        record_blobs(&fields, &mut dropped);
+        ctx.store.delete(REMINDER, &id)?;
+    }
+    for (id, fields) in ctx.store.list(BOOKING)? {
+        record_blobs(&fields, &mut dropped);
+        ctx.store.delete(BOOKING, &id)?;
+    }
+    for (id, _) in ctx.store.list(RECURRING_BOOKING)? {
+        ctx.store.delete(RECURRING_BOOKING, &id)?;
+    }
+    for (id, _) in ctx.store.list(TRIP)? {
+        ctx.store.delete(TRIP, &id)?;
+    }
+    for (id, fields) in ctx.store.list(REPORT)? {
+        record_blobs(&fields, &mut dropped);
+        ctx.store.destroy_report(&id)?;
+    }
+    for rtype in [STATUS_FINDING, TEST_RESULT, INSURANCE_APPLICATION, APPROVED_QUOTA, WAITLIST_ENTRY, CLIENT_GROUP, CLIENT_EVENT] {
+        for (id, _) in ctx.store.list(rtype)? {
+            ctx.store.delete(rtype, &id)?;
+        }
+    }
 
     if reset_settings {
-        for rtype in [SESSION_FIELD, SESSION_KIND, SESSION_DURATION, MAIL_TEMPLATE] {
+        for (id, fields) in ctx.store.list(INSURER_FORM)? {
+            record_blobs(&fields, &mut dropped);
+            ctx.store.delete(INSURER_FORM, &id)?;
+        }
+        for rtype in [
+            SESSION_FIELD,
+            SESSION_KIND,
+            SESSION_DURATION,
+            MAIL_TEMPLATE,
+            BOOKING_CATEGORY,
+            MILEAGE_RATE,
+            REPORT_TEMPLATE,
+            STATUS_CATEGORY,
+            TEST_CATALOG_ENTRY,
+            CLIENT_FIELD,
+        ] {
             for (id, _) in ctx.store.list(rtype)? {
                 ctx.store.delete(rtype, &id)?;
             }
         }
         settings::seed(ctx)?;
+        finance::seed(ctx)?;
+        reports::seed(ctx)?;
         let stored = ctx.store.get(PRACTICE, &ctx.practice_key())?.ok_or_else(|| internal("Die Praxisdaten fehlen"))?;
         record_blobs(&stored, &mut dropped);
         let old: Practice = load(stored.clone())?;
@@ -149,7 +200,7 @@ fn delete_all(ctx: &Ctx, reset_settings: bool) -> Result<(Value, BTreeSet<String
 
     // A blob still referenced by a kept record (a kept client's files, a final invoice's PDF) stays.
     let mut live = BTreeSet::new();
-    for rtype in [PRACTICE, CLIENT, SESSION, INVOICE, TRAINING] {
+    for rtype in [PRACTICE, CLIENT, SESSION, INVOICE, TRAINING, BOOKING, REMINDER, REPORT, INSURER_FORM] {
         for (_, fields) in ctx.store.list(rtype)? {
             record_blobs(&fields, &mut live);
         }

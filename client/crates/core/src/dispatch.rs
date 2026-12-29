@@ -98,6 +98,12 @@ struct To {
 }
 
 #[derive(Deserialize)]
+struct EmailArg {
+    #[serde(default)]
+    email: String,
+}
+
+#[derive(Deserialize)]
 struct ServerUrl {
     #[serde(default)]
     server_url: String,
@@ -211,6 +217,7 @@ pub(crate) fn dispatch(core: &Core, cmd: &str, a: Value) -> Result<Value> {
             core.invoice_edit(&a.id, &a.fields)
         }
         "invoice_finalize" => core.invoice_finalize(&args::<Id>(a)?.id),
+        "invoice_cancel" => core.invoice_cancel(&args(a)?),
         "invoice_send" => core.invoice_send(&args(a)?),
         "invoice_mail_open" => core.invoice_mail_open(&args(a)?),
         "invoice_set_paid" => {
@@ -221,6 +228,12 @@ pub(crate) fn dispatch(core: &Core, cmd: &str, a: Value) -> Result<Value> {
             let a: Export = args(a)?;
             core.invoice_export(&a.id, &a.path, a.encrypted)
         }
+        // ---- reminders (Mahnungen) ----
+        "reminder_create" => core.reminder_create(&args(a)?),
+        "reminder_pdf" => core.reminder_pdf(&args::<Id>(a)?.id),
+        "reminder_export" => core.reminder_export(&args(a)?),
+        "reminder_send" => core.reminder_send(&args(a)?),
+        "reminder_mail_open" => core.reminder_mail_open(&args::<Id>(a)?.id),
         "file_export" => {
             let a: Export = args(a)?;
             core.file_export(&a.id, &a.path)
@@ -228,13 +241,43 @@ pub(crate) fn dispatch(core: &Core, cmd: &str, a: Value) -> Result<Value> {
         // ---- session notes of a client (PDF) ----
         "client_notes_pdf" => core.client_notes_pdf(&args(a)?),
         "client_notes_export" => core.client_notes_export(&args(a)?),
-        // ---- letters: Zeitbestätigung of a session, information for the client (encrypted ZIP by mail) ----
+        // ---- letters: Zeitbestätigung, Informationen, Leistungsnachweis ----
         "session_time_confirmation" => core.session_time_confirmation(&args(a)?),
         "client_info_pdf" => core.client_info_pdf(&args(a)?),
         "client_info_send" => core.client_info_send(&args(a)?),
         "client_info_mail_open" => core.client_info_mail_open(&args(a)?),
+        "client_statement_pdf" => core.client_statement_pdf(&args(a)?),
+        "client_statement_export" => core.client_statement_export(&args(a)?),
         "copy_invoice_password" => core.copy_invoice_password(&args::<ClientId>(a)?.client_id),
         "smtp_test" => core.smtp_test(&args::<To>(a)?.to),
+        "smtp_detect" => core.smtp_detect(&args::<EmailArg>(a)?.email),
+
+        // ---- finance ----
+        "finance_summary" => core.finance_summary(&args(a)?),
+        "finance_vat" => core.finance_vat(&args(a)?),
+        "finance_book_recurring" => core.finance_book_recurring(&args(a)?),
+        "finance_next_income_number" => core.finance_next_income_number(&args(a)?),
+        "finance_export_xlsx" => core.finance_export_xlsx(&args(a)?),
+        "finance_trips_pdf" => core.finance_trips_pdf(&args(a)?),
+        "finance_trips_export" => core.finance_trips_export(&args(a)?),
+        "finance_bank_preview" => core.finance_bank_preview(&args(a)?),
+        "finance_bank_import" => core.finance_bank_import(&args(a)?),
+
+        // ---- reports, status psychicus, insurer applications & reminders ----
+        "report_prefill" => core.report_prefill(&args(a)?),
+        "report_finalize" => core.report_finalize(&args(a)?),
+        "report_pdf" => core.report_pdf(&args(a)?),
+        "report_export" => core.report_export(&args(a)?),
+        "status_compose" => core.status_compose(&args(a)?),
+        "application_pdf" => core.application_pdf(&args(a)?),
+        "application_export" => core.application_export(&args(a)?),
+        "reports_reminders" => core.reports_reminders(&args(a)?),
+
+        // ---- waitlist, chronology & notes text ----
+        "waitlist_convert" => core.waitlist_convert(&args(a)?),
+        "waitlist_reorder" => core.waitlist_reorder(&args(a)?),
+        "client_chronology" => core.client_chronology(&args(a)?),
+        "client_notes_text" => core.client_notes_text(&args(a)?),
 
         // ---- sync and devices ----
         "sync_status" => core.sync_status(),
@@ -243,6 +286,7 @@ pub(crate) fn dispatch(core: &Core, cmd: &str, a: Value) -> Result<Value> {
             core.sync_configure(&a.server_url, &a.access_code)
         }
         "sync_now" => core.sync_now(),
+        "sync_compact" => core.sync_compact(),
         "devices" => core.devices(),
         "device_rename" => {
             let a: Rename = args(a)?;

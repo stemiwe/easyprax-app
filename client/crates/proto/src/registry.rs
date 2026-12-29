@@ -337,6 +337,7 @@ pub struct RegistryState {
     founding_hash: [u8; 32],
     head: RegistryHead,
     current_epoch: u32,
+    epoch_seq: BTreeMap<u32, u64>,
     wrap_rk_hash: Option<[u8; 32]>,
     key_ring_hash: Option<[u8; 32]>,
 }
@@ -401,6 +402,7 @@ impl RegistryState {
             founding_hash: hash,
             head: RegistryHead { seq: 0, hash },
             current_epoch: crate::FIRST_EPOCH,
+            epoch_seq: BTreeMap::from([(crate::FIRST_EPOCH, 0)]),
             wrap_rk_hash: None,
             key_ring_hash: None,
         })
@@ -496,6 +498,7 @@ impl RegistryState {
                 slot.revoked_last_seq = entry.revoked_last_seq;
                 if let Some(new_epoch) = entry.epoch {
                     self.current_epoch = new_epoch;
+                    self.epoch_seq.insert(new_epoch, seq);
                     self.wrap_rk_hash = entry.wrap_rk_hash;
                     self.key_ring_hash = entry.key_ring_hash;
                 }
@@ -521,6 +524,7 @@ impl RegistryState {
                     });
                 }
                 self.current_epoch += 1;
+                self.epoch_seq.insert(self.current_epoch, seq);
                 self.wrap_rk_hash = entry.wrap_rk_hash;
                 self.key_ring_hash = entry.key_ring_hash;
             }
@@ -532,6 +536,11 @@ impl RegistryState {
     /// Current practice key epoch committed by the registry (starts at [`crate::FIRST_EPOCH`]).
     pub fn current_epoch(&self) -> u32 {
         self.current_epoch
+    }
+
+    /// Registry entry `seq` that introduced `epoch`, if any.
+    pub fn epoch_seq(&self, epoch: u32) -> Option<u64> {
+        self.epoch_seq.get(&epoch).copied()
     }
 
     /// SHA-256 of the `wrap_rk` blob committed by the newest rotation entry, if any.
@@ -1260,5 +1269,21 @@ mod tests {
         assert_eq!(Registry::verify(&fork.entries, p.id, &p.pin(), Some(&known)).unwrap_err(), RegistryError::Rollback);
         let json = serde_json::to_string(&known).unwrap();
         assert_eq!(serde_json::from_str::<RegistryHead>(&json).unwrap(), known);
+    }
+
+    #[test]
+    fn epoch_seq_tracks_initial_and_rotation_entries() {
+        let mut p = Practice::new();
+        assert_eq!(p.state.epoch_seq(crate::FIRST_EPOCH), Some(0));
+        assert_eq!(p.state.epoch_seq(2), None);
+        let founder = DeviceKeys::from_vault_bytes(&p.founder.to_vault_bytes()).unwrap();
+        let phone = p.add(&founder, Role::Member);
+        let rev = Registry::revoke_and_rotate(&p.state, &founder, phone.device_id(), 0, 2, [1; 32], [2; 32], T).unwrap();
+        p.push(rev);
+        assert_eq!(p.state.epoch_seq(2), Some(2));
+        let rot = Registry::rotate_key(&p.state, &founder, 3, [3; 32], [4; 32], T).unwrap();
+        p.push(rot);
+        assert_eq!(p.state.epoch_seq(3), Some(3));
+        assert_eq!(p.state.epoch_seq(4), None);
     }
 }

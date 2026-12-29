@@ -18,10 +18,10 @@
   const p = $derived(app.practice);
   const cl = $derived(clientCard(clients, sessions, year));
   const iv = $derived(invoiceCard(invoices, year));
-  const sup = $derived(p?.supervision_active ? supervisionCount(supervisions, p.supervision_hours, p.supervision_period) : null);
+  const sup = $derived(p?.supervision_active ? supervisionCount(supervisions, p.supervision_hours, p.supervision_period, { years: p.supervision_years, from: p.supervision_from, until: p.supervision_until }) : null);
   const tr = $derived(p?.training_active ? trainingCount(trainings, p.trainings_needed, p.trainings_until, p.trainings_from) : null);
   const supPie = $derived(sup?.needed ? goalSlices(sup.done, sup.needed) : null);
-  const trPie = $derived(tr?.needed ? goalSlices(tr.count, tr.needed) : null);
+  const trPie = $derived(tr?.needed ? goalSlices(tr.ects, tr.needed) : null);
   const count = $derived(2 + (sup ? 1 : 0) + (tr ? 1 : 0));
   const money = (items: Invoice[]) => euro(sumMoney(items.map((i) => i.amount))) || "0,00 €";
 </script>
@@ -42,10 +42,10 @@
   <div class="card dash" class:alert={iv.overdue.length > 0}>
     <div class="body">
       <h2><a class="stretch" href={href("/rechnungen")}><span class="ico"><Icon name="money" size={20} /></span>Rechnungen</a></h2>
-      <ul class="figs">
-        <li><span class="k">dieses Jahr</span><b class="num v">{iv.thisYear}</b></li>
-        <li><span class="k">offen</span><b class="num v">{iv.open.length}<small>{money(iv.open)}</small></b></li>
-        <li class="late"><span class="k">überfällig</span><b class="num v">{iv.overdue.length}{#if iv.overdue.length}<small>{money(iv.overdue)}</small>{/if}</b></li>
+      <ul class="figs invfigs">
+        <li><span class="k">dieses Jahr</span><span class="num amt">{iv.thisYear ? money(iv.thisYearItems) : ""}</span><b class="num v">{iv.thisYear}</b></li>
+        <li><span class="k">offen</span><span class="num amt">{money(iv.open)}</span><b class="num v">{iv.open.length}</b></li>
+        <li class="late"><span class="k">überfällig</span><span class="num amt">{iv.overdue.length ? money(iv.overdue) : ""}</span><b class="num v">{iv.overdue.length}</b></li>
       </ul>
     </div>
     <MiniPie title="Rechnungen: {iv.paid} bezahlt, {iv.openNotOverdue} offen, {iv.overdueCount} überfällig" slices={[{ value: iv.paid, color: "--accent" }, { value: iv.openNotOverdue, color: "--warn" }, { value: iv.overdueCount, color: "--err" }]} />
@@ -67,8 +67,8 @@
     <div class="card dash" class:alert={tr.tone === "err"}>
       <div class="body">
         <h2><a class="stretch" href={href("/ausbildungen")}><span class="ico"><Icon name="training" size={20} /></span>Ausbildungen</a></h2>
-        <p class="big"><b class="num">{tr.needed ? `${tr.count} von ${tr.needed}` : tr.count}</b> {tr.needed === 1 || (!tr.needed && tr.count === 1) ? "Ausbildung" : "Ausbildungen"}</p>
-        <p class="muted small">{#if tr.ects}{formatUnits(tr.ects)} ECTS{/if}{#if tr.until}{tr.ects ? " · " : ""}bis {formatDate(tr.until)}{/if}</p>
+        <p class="big"><b class="num">{tr.needed ? `${formatUnits(tr.ects)} von ${formatUnits(tr.needed)}` : formatUnits(tr.ects)}</b> ECTS</p>
+        <p class="muted small">{tr.count} {tr.count === 1 ? "Ausbildung" : "Ausbildungen"}{#if tr.until} · bis {formatDate(tr.until)}{/if}{#if trPie} · {trPie.percent} %{/if}</p>
         {#if tr.state}<p class="small state {tr.tone}">{tr.state}</p>{/if}
         {#if !tr.needed}<p class="small"><a class="above" href={href("/einstellungen/ausbildungen")}>Ziel in den Einstellungen festlegen</a></p>{/if}
       </div>
@@ -90,9 +90,11 @@
   .ico { display: inline-flex; color: var(--accent); }
   .figs { list-style: none; margin: 0; padding: 0; }
   .figs li { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+  .figs.invfigs li { display: grid; grid-template-columns: 1fr auto minmax(2.4em, auto); align-items: baseline; gap: 10px; }
   .k { color: var(--muted); }
+  .amt { font-size: .9rem; color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+  .late .amt { color: var(--err); }
   .v { font-size: 1.2rem; font-variant-numeric: tabular-nums; text-align: right; }
-  .v :global(small) { font-weight: 400; font-size: .85rem; color: var(--muted); margin-left: 8px; }
   .late .v { color: var(--err); }
   .big { margin: 0; font-size: 1.05rem; }
   .big b { font-size: 1.7rem; color: var(--accent); font-variant-numeric: tabular-nums; }
@@ -116,10 +118,10 @@
     .ico { display: none; }
     .body { display: block; }
     .figs { display: inline; }
-    .figs li { display: inline; margin-right: 12px; }
-    .k, .v { display: inline; font-size: 1rem; }
+    .figs li, .figs.invfigs li { display: inline; margin-right: 12px; }
+    .k, .v, .amt { display: inline; font-size: 1rem; }
     .k::after { content: ": "; }
-    .v small { margin-left: 4px; }
+    .amt { margin-right: 4px; }
     .big { display: inline; font-size: 1rem; }
     .big b { font-size: 1rem; }
     p.small, p.muted { display: inline; margin-right: 8px; }

@@ -1,15 +1,19 @@
 <script lang="ts">
-  import type { Client, Session, SessionDuration, SessionField, SessionKind } from "../lib/api";
+  import type { BlobRef, Client, ClientGroup, Session, SessionDuration, SessionField, SessionKind } from "../lib/api";
   import { durationChoices, durationLabel, type DurationChoice } from "../lib/durations";
-  import { today } from "../lib/format";
+  import { formatDate, today } from "../lib/format";
   import { kindLabel } from "../lib/kinds";
+  import { formatUnits } from "../lib/units";
   import { go, href } from "../lib/router.svelte";
   import { app, core, errorText, list, load, save, term, toast } from "../lib/state.svelte";
   import Hint from "../lib/components/Hint.svelte";
   import Field from "../lib/components/Field.svelte";
+  import Files from "../lib/components/Files.svelte";
   import ClientSelect from "../lib/components/ClientSelect.svelte";
   import Dictation from "../lib/components/Dictation.svelte";
   import RichText from "../lib/components/RichText.svelte";
+  import Select2 from "../lib/components/Select2.svelte";
+  import SketchDialog from "../lib/components/SketchDialog.svelte";
   import { plainText } from "../lib/richtext";
 
   let { id = "", clientId = "", initialDate = "", initialMinutes = 0, appointmentId = "" }: { id?: string; clientId?: string; initialDate?: string; initialMinutes?: number; appointmentId?: string } = $props();
@@ -19,11 +23,15 @@
   let error = $state("");
   let errors = $state<Record<string, string>>({});
   let clients = $state<Client[]>([]);
+  let groups = $state<ClientGroup[]>([]);
   let fields = $state<SessionField[]>([]);
   let kinds = $state<SessionKind[]>([]);
   let old = $state<{ label: string; text: string }[]>([]);
   // svelte-ignore state_referenced_locally (the page is created anew for every route)
   let client = $state(clientId);
+  let groupId = $state("");
+  let files = $state<BlobRef[]>([]);
+  let sketchOpen = $state(false);
   // svelte-ignore state_referenced_locally
   let date = $state(initialDate || today());
   let durations = $state<SessionDuration[]>([]);
@@ -49,13 +57,19 @@
   let texts = $state<Record<string, string>>({});
   // The live invoice made from this session; without one the form offers "Speichern & Rechnung erstellen".
   let invoiceId = $state<string | null>(null);
+  const chosen = $derived(clients.find((c) => c.id === client) ?? null);
+  const formatHours = (units: number): string => {
+    const minutesPerUnit = app.practice?.minutes_per_unit ?? 50;
+    const hours = (units * minutesPerUnit) / 60;
+    return hours.toLocaleString("de-AT", { maximumFractionDigits: 1 });
+  };
 
   async function loadAll(): Promise<void> {
     try {
-      [clients, fields, kinds, durations] = await Promise.all([list("client"), list("session_field"), list("session_kind"), list("session_duration")]);
+      [clients, groups, fields, kinds, durations] = await Promise.all([list("client"), list("client_group"), list("session_field"), list("session_kind"), list("session_duration")]);
       if (id) {
         const s: Session = await load("session", id);
-        client = s.client_id; date = s.date; kind = s.kind_id ?? ""; invoiceId = s.invoice_id ?? null;
+        client = s.client_id; date = s.date; kind = s.kind_id ?? ""; groupId = s.group_id ?? ""; files = s.files ?? []; invoiceId = s.invoice_id ?? null;
         sitting = s.counts_session ?? true; treatment = s.counts ?? true;
         if (s.units && s.minutes) { own = { units: s.units, minutes: s.minutes }; length = `${s.units}|${s.minutes}`; }
         const current = new Set(fields.map((f) => f.id));
@@ -98,7 +112,7 @@
     try {
       const entries = Object.fromEntries(fields.map((f) => [f.id, { label: f.label, text: texts[f.id] ?? "" }]));
       const [units, minutes] = length ? length.split("|").map(Number) : [null, null];
-      const saved = await save("session", { client_id: client, date, units, minutes, kind_id: kind || null, counts_session: sitting, counts: treatment, ...(appointmentId ? { appointment_id: appointmentId } : {}), entries }, id || undefined);
+      const saved = await save("session", { client_id: client, date, units, minutes, kind_id: kind || null, group_id: groupId || null, files, counts_session: sitting, counts: treatment, ...(appointmentId ? { appointment_id: appointmentId } : {}), entries }, id || undefined);
       const withInvoice = !invoiceId && (ev.submitter as HTMLButtonElement | null)?.value === "invoice";
       if (withInvoice) {
         try {
@@ -127,22 +141,52 @@
 {#if error}<p class="msg error" role="alert">{error}</p>{/if}
 {#if loading}<p class="muted busy">Wird geladen</p>
 {:else}
+  {#if chosen}
+    {@const sits = chosen.sitting_count ?? 0}
+    {@const units = chosen.unit_total ?? 0}
+    {@const treats = chosen.session_count ?? 0}
+    {@const quotaWarn = (chosen.quota_over ?? 0) > 0 || (chosen.quota_left ?? 99) <= 2}
+    <div class="card client-summary" data-testid="client-summary">
+      <div class="cs-head">
+        <a href={href(`/klienten/${chosen.id}`)} class="cs-name">{chosen.full_name}</a>
+        {#if chosen.kuerzel}<span class="muted">({chosen.kuerzel})</span>{/if}
+        {#if chosen.insurer}<span class="muted">· {chosen.insurer}</span>{/if}
+        {#if chosen.diagnosis}<span class="muted">· {chosen.diagnosis}</span>{/if}
+        <span class="medical" class:ok={chosen.medical} data-testid="medical">{chosen.medical ? "✓ Ärztliche Bestätigung " + (chosen.medical_files?.length ? "hochgeladen" : "gesehen") : "✗ Keine ärztliche Bestätigung"}</span>
+      </div>
+      <div class="cs-stats">
+        <span><strong>{sits}</strong> {sits === 1 ? "Sitzung" : "Sitzungen"}</span>
+        <span><strong>{formatUnits(units)}</strong> {units === 1 ? "Einheit" : "Einheiten"} ({formatHours(units)} Std.)</span>
+        <span><strong>{treats}</strong> {treats === 1 ? "Behandlung" : "Behandlungen"}</span>
+        {#if (chosen.quota_approved ?? 0) > 0}
+          <span class="tag" class:warn={quotaWarn} class:ok={!quotaWarn}>Kontingent: {treats} / {chosen.quota_covered ?? chosen.quota_approved}</span>
+        {/if}
+        {#if chosen.last_date}<span class="muted">Letzte Sitzung: {formatDate(chosen.last_date)}</span>{/if}
+      </div>
+    </div>
+  {/if}
   <form class="card form wide" onsubmit={submit} novalidate>
     <div class="inline-fields">
       <Field label={term("Klient:in")} id="s-client" error={errors.client}>
         <ClientSelect id="s-client" bind:value={client} {clients} disabled={!!id} />
-        {#if client}{@const chosen = clients.find((c) => c.id === client)}{#if chosen}<!-- Stefan 2026-12-08: is a medical confirmation there? -->
-          <small class="medical" class:ok={chosen.medical} data-testid="medical">{chosen.medical ? "✓ Ärztliche Bestätigung " + (chosen.medical_files?.length ? "hochgeladen" : "gesehen") : "✗ Keine ärztliche Bestätigung"}</small>{/if}{/if}
       </Field>
       <Field label="Datum" id="s-date" error={errors.date}><input id="s-date" type="date" bind:value={date}></Field>
       <Field label="Dauer" id="s-min" error={errors.minutes}>
-        <select id="s-min" bind:value={length}><option value="">–</option>
+        <select id="s-min" class:non-sitting={!sitting} bind:value={length}><option value="">–</option>
           {#each choices as c (`${c.units}|${c.minutes}`)}<option value={`${c.units}|${c.minutes}`}>{durationLabel(c)}</option>{/each}</select></Field>
       <Field label="Dienstleistung" id="s-kind" error={errors.kind}>
         <select id="s-kind" bind:value={kind} required={kinds.length > 0} onchange={prefill}><option value="" disabled={kinds.length > 0}>– auswählen –</option>
           {#each kinds as k (k.id)}<option value={k.id}>{kindLabel(k)}</option>{/each}</select>
       </Field>
     </div>
+    {#if groups.length}
+      <Field label="Familie / Paar / Gruppe (optional)" id="s-group">
+        <select id="s-group" bind:value={groupId}>
+          <option value="">– keine –</option>
+          {#each groups as g (g.id)}<option value={g.id}>{g.name}{g.kind_label ? ` (${g.kind_label})` : ""}</option>{/each}
+        </select>
+      </Field>
+    {/if}
     <div class="inline-fields counting">
       <div class="field check"><label title="Zählt als Sitzung für die Anzahl an Sitzungen, die diese:r {term("Klient:in")} bereits hier war"><input type="checkbox" bind:checked={sitting} onchange={() => (touched = true)}> zählt als Sitzung</label></div>
       <div class="field check"><label title="Zählt als Behandlung für die Krankenkassa, relevant für Antrag auf Kostenrückerstattung und ärztliche Bestätigung."><input type="checkbox" bind:checked={treatment} onchange={() => (touched = true)}> zählt als Behandlung für die Krankenkassa</label></div>
@@ -154,13 +198,25 @@
     </ul></Hint>
     {#each fields as f (f.id)}
       <Field label={f.required ? `${f.label} (Pflichtfeld)` : f.label} id="s-f-{f.id}">
-        <RichText id="s-f-{f.id}" label={f.label} rows={f.rows ?? 12} full lists bind:value={texts[f.id]}>
-          {#snippet toolbar()}<Dictation target="s-f-{f.id}" bind:value={texts[f.id]} />{/snippet}
-        </RichText></Field>
+        {#if f.field_type === "select"}
+          <Select2 id="s-f-{f.id}" options={f.options ?? []} bind:value={texts[f.id]} />
+        {:else}
+          <RichText id="s-f-{f.id}" label={f.label} rows={f.rows ?? 12} full lists bind:value={texts[f.id]}>
+            {#snippet toolbar()}<Dictation target="s-f-{f.id}" bind:value={texts[f.id]} />{/snippet}
+          </RichText>
+        {/if}
+      </Field>
     {/each}
     {#each old as o, i (i)}
       <Field label="{o.label} (Feld gelöscht, Text bleibt erhalten)" id="s-old-{i}"><textarea id="s-old-{i}" rows="3" readonly value={plainText(o.text)}></textarea></Field>
     {/each}
+    <div class="field">
+      <div class="row files-head">
+        <span class="label">Dateien &amp; Skizzen</span>
+        <button type="button" class="btn small secondary" onclick={() => (sketchOpen = true)}>Skizze zeichnen</button>
+      </div>
+      <Files type="session" id="" bind:files addLabel="+ Dateien hinzufügen" />
+    </div>
     <div class="actions">
       {#if invoiceId}
         <button class="btn" class:busy disabled={busy}>Speichern</button>
@@ -175,9 +231,17 @@
   <Hint><ul>
     <li>Überschriften, Felder, Zeilen, Dienstleistungen und Sitzungsdauer: <a href={href("/einstellungen/sitzungen")}>Einstellungen → Sitzungen</a>.</li>
   </ul></Hint>
+  <SketchDialog bind:open={sketchOpen} onSaved={(ref) => { files = [...files, ref]; }} />
 {/if}
 
 <style>
-  .medical { display: block; margin-top: 4px; color: var(--err); font-weight: 600; }
+  .client-summary { border-left: 4px solid var(--accent); padding: 12px 16px; margin-bottom: 14px; display: flex; flex-direction: column; gap: 6px; }
+  .cs-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+  .cs-name { font-weight: 700; font-size: 1.05rem; }
+  .cs-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; font-size: .92rem; }
+  .medical { color: var(--err); font-weight: 600; font-size: .88rem; margin-left: auto; }
   .medical.ok { color: var(--ok); }
+  select.non-sitting { color: var(--muted); opacity: .55; }
+  .files-head { margin-bottom: 6px; }
+  .label { font-weight: 600; font-size: .9rem; }
 </style>

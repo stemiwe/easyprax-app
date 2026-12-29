@@ -1,7 +1,7 @@
 <script lang="ts">
   // Kalender (/kalender & /kalender/video): Week / Day / Month / List views, series, overlap warning,
   // ICS export, appointment mails, and "Sitzung dokumentieren".
-  import type { Appointment, AppointmentLocation, AppointmentStatus, Client, MailPreview } from "../lib/api";
+  import type { Appointment, AppointmentLocation, AppointmentStatus, Client, ClientGroup, MailPreview } from "../lib/api";
   import { addDays, formatDate, today } from "../lib/format";
   import { inTauri } from "../lib/env";
   import { go, href } from "../lib/router.svelte";
@@ -20,8 +20,19 @@
   let loading = $state(true);
   let busy = $state(false);
   let error = $state("");
+  let formError = $state("");
+  let detailError = $state("");
   let appointments = $state<Appointment[]>([]);
   let clients = $state<Client[]>([]);
+  let groups = $state<ClientGroup[]>([]);
+
+  const STATUS_LABEL: Record<AppointmentStatus, string> = {
+    planned: "geplant",
+    done: "stattgefunden",
+    no_show: "Nicht erschienen",
+    cancelled: "abgesagt",
+  };
+  const isInactive = (st: AppointmentStatus) => st === "cancelled" || st === "no_show";
 
   // Form dialog state
   let formOpen = $state(false);
@@ -29,6 +40,7 @@
   let editSeries = $state(false);
   let editScope = $state<"one" | "following">("one");
   let fClientId = $state("");
+  let fGroupId = $state("");
   let fTitle = $state("");
   let fDate = $state(today());
   let fStart = $state("09:00");
@@ -63,7 +75,7 @@
 
   async function loadAll(): Promise<void> {
     try {
-      [appointments, clients] = await Promise.all([list("appointment"), list("client")]);
+      [appointments, clients, groups] = await Promise.all([list("appointment"), list("client"), list("client_group")]);
     } catch (e) {
       error = errorText(e);
     } finally {
@@ -113,11 +125,11 @@
 
   // Live overlap check inside the form before saving
   const liveOverlaps = $derived.by(() => {
-    if (fStatus === "cancelled" || !fDate || !/^\d{2}:\d{2}$/.test(fStart)) return [];
+    if (isInactive(fStatus) || !fDate || !/^\d{2}:\d{2}$/.test(fStart)) return [];
     const toM = (t: string) => { const [h, m] = t.split(":").map(Number); return (h || 0) * 60 + (m || 0); };
     const st = toM(fStart), en = st + (Number(fMinutes) || 50);
     return (byDate.get(fDate) ?? []).filter((a) => {
-      if (a.id === editId || a.status === "cancelled") return false;
+      if (a.id === editId || isInactive(a.status)) return false;
       const ast = toM(a.start_time), aen = ast + a.minutes;
       return ast < en && aen > st;
     });
@@ -128,42 +140,48 @@
     else if (view === "week") anchor = addDays(anchor, dir * 7);
     else if (view === "month") {
       const d = parseIso(anchor);
+      d.setDate(1);
       d.setMonth(d.getMonth() + dir);
       anchor = toIso(d);
     }
   }
 
+  $effect(() => { if (!formOpen) formError = ""; });
+  $effect(() => { if (!detailOpen) detailError = ""; });
+
   function openNew(date = anchor, start = "09:00"): void {
     editId = ""; editSeries = false; editScope = "one";
-    fClientId = ""; fTitle = ""; fDate = date; fStart = start;
+    fClientId = ""; fGroupId = ""; fTitle = ""; fDate = date; fStart = start;
     fMinutes = app.practice?.minutes_per_unit ?? 50;
     fLocation = "praxis"; fLocationText = ""; fStatus = "planned"; fNote = "";
     fRepeat = false; fInterval = 1; fRepeatMode = "count"; fCount = 10; fUntil = addDays(date, 90);
-    error = ""; formOpen = true;
+    formError = ""; formOpen = true;
   }
 
   function openEdit(a: Appointment): void {
     editId = a.id; editSeries = !!a.series_id; editScope = "one";
-    fClientId = a.client_id ?? ""; fTitle = a.title; fDate = a.date; fStart = a.start_time;
+    fClientId = a.client_id ?? ""; fGroupId = a.group_id ?? ""; fTitle = a.title; fDate = a.date; fStart = a.start_time;
     fMinutes = a.minutes; fLocation = a.location; fLocationText = a.location_text;
     fStatus = a.status; fNote = a.note; fRepeat = false;
-    detailOpen = false; error = ""; formOpen = true;
+    detailOpen = false; formError = ""; formOpen = true;
   }
 
   function openDetail(a: Appointment): void {
     selected = a;
     deleteScope = "one";
+    detailError = "";
     detailOpen = true;
   }
 
   async function submitForm(ev: SubmitEvent): Promise<void> {
     ev.preventDefault();
     if (busy) return;
-    if (!fClientId && !fTitle.trim()) { error = "Bitte eine Person oder einen Titel angeben."; return; }
-    busy = true; error = "";
+    if (!fClientId && !fGroupId && !fTitle.trim()) { formError = "Bitte eine Person, eine Gruppe oder einen Titel angeben."; return; }
+    busy = true; formError = "";
     try {
       const fields = {
         client_id: fClientId || null,
+        group_id: fGroupId || null,
         title: fTitle.trim(),
         date: fDate,
         start_time: fStart,
@@ -181,7 +199,7 @@
       toast(saved.length > 1 ? `${saved.length} Termine gespeichert.` : "Termin gespeichert.");
       await loadAll();
     } catch (e) {
-      error = errorText(e);
+      formError = errorText(e);
     } finally {
       busy = false;
     }
@@ -189,33 +207,35 @@
 
   async function removeSelected(): Promise<void> {
     if (!selected || busy) return;
-    busy = true; error = "";
+    busy = true; detailError = "";
     try {
       const res = await core("appointment_remove_series", { id: selected.id, scope: selected.series_id ? deleteScope : "one" });
       detailOpen = false; selected = null;
       toast(res.removed > 1 ? `${res.removed} Termine gelöscht.` : "Termin gelöscht.");
       await loadAll();
     } catch (e) {
-      error = errorText(e);
+      detailError = errorText(e);
     } finally {
       busy = false;
     }
   }
 
+  const termCount = (n: number) => `${n} ${n === 1 ? "Termin" : "Termine"}`;
+
   async function exportIcs(singleId?: string): Promise<void> {
-    busy = true; error = "";
+    busy = true;
     try {
-      const args = singleId ? { id: singleId, names: icsNames } : { from: icsFrom || undefined, to: icsTo || undefined, names: icsNames };
+      const args = singleId ? { id: singleId, names: "none" as const } : { from: icsFrom || undefined, to: icsTo || undefined, names: icsNames };
       if (inTauri) {
         const res = await core("calendar_export", { ...args, filename: singleId ? "Termin.ics" : `easyPrax-Kalender-${today()}.ics` });
-        toast(`${res.count} Termine als .ics gespeichert.`);
+        toast(`${termCount(res.count)} als .ics gespeichert.`);
       } else {
         const res = await core("calendar_ics", args);
         const a = document.createElement("a");
         a.href = `data:text/calendar;charset=utf-8,${encodeURIComponent(res.ics)}`;
         a.download = res.filename;
         a.click();
-        toast(`${res.count} Termine exportiert.`);
+        toast(`${termCount(res.count)} exportiert.`);
       }
       icsOpen = false;
     } catch (e) {
@@ -227,7 +247,7 @@
 
   async function openMail(kind: "invite" | "remind" | "cancel"): Promise<void> {
     if (!selected) return;
-    busy = true; error = ""; mailKind = kind;
+    busy = true; detailError = ""; mailKind = kind;
     try {
       mailPreview = await core("appointment_mail_preview", { id: selected.id, kind });
       mailSubject = mailPreview.subject;
@@ -278,7 +298,7 @@
 </script>
 
 <h1>Kalender</h1>
-<div class="tabs sub" role="navigation" aria-label="Kalenderbereiche">
+<div class="tabs" role="navigation" aria-label="Kalenderbereiche">
   <a href={href("/kalender")} class:active={tab !== "video"}>Termine</a>
   <a href={href("/kalender/video")} class:active={tab === "video"}>Videolinks</a>
 </div>
@@ -295,9 +315,9 @@
     </div>
     {#if view !== "list"}
       <div class="acts">
-        <button type="button" class="btn small secondary" onclick={() => step(-1)}>←</button>
+        <button type="button" class="btn small secondary" aria-label={view === "day" ? "Voriger Tag" : view === "week" ? "Vorige Woche" : "Voriger Monat"} onclick={() => step(-1)}>←</button>
         <button type="button" class="btn small secondary" onclick={() => (anchor = today())}>Heute</button>
-        <button type="button" class="btn small secondary" onclick={() => step(1)}>→</button>
+        <button type="button" class="btn small secondary" aria-label={view === "day" ? "Nächster Tag" : view === "week" ? "Nächste Woche" : "Nächster Monat"} onclick={() => step(1)}>→</button>
         <strong>{view === "day" ? formatDate(anchor) : view === "week" ? `${formatDate(weekDays[0])} – ${formatDate(weekDays[6])}` : monthTitle}</strong>
       </div>
     {/if}
@@ -319,9 +339,10 @@
           </div>
           <div class="cal-items">
             {#each byDate.get(day) ?? [] as a (a.id)}
-              <button type="button" class="cal-ev" class:cancelled={a.status === "cancelled"} class:overlap={!!a.overlaps?.length} onclick={() => openDetail(a)}>
+              <button type="button" class="cal-ev" class:cancelled={a.status === "cancelled"} class:no-show={a.status === "no_show"} class:overlap={!!a.overlaps?.length} onclick={() => openDetail(a)}>
                 <span class="cal-time">{a.start_time}–{a.end_time}{#if a.location === "online"} · Video{/if}</span>
                 <span class="cal-label">{a.label}</span>
+                {#if a.status === "no_show"}<span class="tag warn">Nicht erschienen</span>{/if}
                 {#if a.overlaps?.length}<span class="tag warn">Überschneidung</span>{/if}
               </button>
             {:else}<p class="muted small">–</p>{/each}
@@ -333,15 +354,15 @@
     <div class="card">
       <div class="row"><h2>{formatDate(anchor)}</h2><button type="button" class="btn small" onclick={() => openNew(anchor)}>+ Termin</button></div>
       <table class="reflow">
-        <thead><tr><th>Zeit</th><th>Termin</th><th>Ort</th><th>Status</th><th>Aktionen</th></tr></thead>
+        <thead><tr><th class="num">Zeit</th><th>Termin</th><th>Ort</th><th>Status</th><th>Aktionen</th></tr></thead>
         <tbody>
           {#each byDate.get(anchor) ?? [] as a (a.id)}
-            <tr class:muted={a.status === "cancelled"}>
-              <td>{a.start_time}–{a.end_time}{#if a.overlaps?.length} <span class="tag warn">Überschneidung</span>{/if}</td>
-              <td><button type="button" class="link" onclick={() => openDetail(a)}>{a.label}</button>{#if a.series_id} <span class="tag">Serie</span>{/if}</td>
-              <td>{a.place}</td>
-              <td>{a.status === "cancelled" ? "abgesagt" : a.status === "done" ? "stattgefunden" : "geplant"}</td>
-              <td>
+            <tr class:muted={isInactive(a.status)}>
+              <td class="num" data-label="Zeit">{a.start_time}–{a.end_time}{#if a.overlaps?.length} <span class="tag warn">Überschneidung</span>{/if}</td>
+              <td data-label="Termin"><button type="button" class="link" onclick={() => openDetail(a)}>{a.label}</button>{#if a.series_id} <span class="tag">Serie</span>{/if}</td>
+              <td data-label="Ort">{a.place}</td>
+              <td data-label="Status">{#if a.status === "no_show"}<span class="tag warn">{STATUS_LABEL[a.status]}</span>{:else}{STATUS_LABEL[a.status]}{/if}</td>
+              <td data-label="Aktionen">
                 {#if a.client_id}<button type="button" class="link" onclick={() => documentSession(a)}>{a.session_id ? "Sitzung" : "Dokumentieren"}</button> · {/if}
                 <button type="button" class="link" onclick={() => openEdit(a)}>Bearbeiten</button>
               </td>
@@ -358,7 +379,7 @@
           <div class="cal-cday"><button type="button" class="link" onclick={() => { anchor = day; view = "day"; }}>{Number(day.slice(8, 10))}</button>
             <button type="button" class="link muted" onclick={() => openNew(day)}>+</button></div>
           {#each (byDate.get(day) ?? []).slice(0, 3) as a (a.id)}
-            <button type="button" class="cal-pill" class:cancelled={a.status === "cancelled"} onclick={() => openDetail(a)}>{a.start_time} {a.label}</button>
+            <button type="button" class="cal-pill" class:cancelled={a.status === "cancelled"} class:no-show={a.status === "no_show"} onclick={() => openDetail(a)}>{a.start_time} {a.label}</button>
           {/each}
           {#if (byDate.get(day)?.length ?? 0) > 3}<span class="muted small">+{(byDate.get(day)?.length ?? 0) - 3} weitere</span>{/if}
         </div>
@@ -367,16 +388,19 @@
   {:else}
     <div class="card scroll">
       <table class="reflow">
-        <thead><tr><th>Datum</th><th>Zeit</th><th>Termin</th><th>Ort</th><th>Status</th><th>Aktionen</th></tr></thead>
+        <thead><tr><th class="num">Datum</th><th class="num">Zeit</th><th>Termin</th><th>Ort</th><th>Status</th><th>Aktionen</th></tr></thead>
         <tbody>
           {#each appointments as a (a.id)}
-            <tr class:muted={a.status === "cancelled"}>
-              <td>{formatDate(a.date)}</td>
-              <td>{a.start_time}–{a.end_time}{#if a.overlaps?.length} <span class="tag warn">Überschneidung</span>{/if}</td>
-              <td><button type="button" class="link" onclick={() => openDetail(a)}>{a.label}</button>{#if a.series_id} <span class="tag">Serie</span>{/if}</td>
-              <td>{a.place}</td>
-              <td>{a.status === "cancelled" ? "abgesagt" : a.status === "done" ? "stattgefunden" : "geplant"}</td>
-              <td><button type="button" class="link" onclick={() => openEdit(a)}>Bearbeiten</button></td>
+            <tr class:muted={isInactive(a.status)}>
+              <td class="num" data-label="Datum">{formatDate(a.date)}</td>
+              <td class="num" data-label="Zeit">{a.start_time}–{a.end_time}{#if a.overlaps?.length} <span class="tag warn">Überschneidung</span>{/if}</td>
+              <td data-label="Termin"><button type="button" class="link" onclick={() => openDetail(a)}>{a.label}</button>{#if a.series_id} <span class="tag">Serie</span>{/if}</td>
+              <td data-label="Ort">{a.place}</td>
+              <td data-label="Status">{#if a.status === "no_show"}<span class="tag warn">{STATUS_LABEL[a.status]}</span>{:else}{STATUS_LABEL[a.status]}{/if}</td>
+              <td data-label="Aktionen">
+                {#if a.client_id}<button type="button" class="link" onclick={() => documentSession(a)}>{a.session_id ? "Sitzung" : "Dokumentieren"}</button> · {/if}
+                <button type="button" class="link" onclick={() => openEdit(a)}>Bearbeiten</button>
+              </td>
             </tr>
           {:else}<tr><td colspan="6" class="muted">Noch keine Termine.</td></tr>{/each}
         </tbody>
@@ -386,18 +410,26 @@
 {/if}
 
 <Dialog bind:open={formOpen} title={editId ? "Termin bearbeiten" : "Neuer Termin"}>
-  {#if error}<p class="msg error" role="alert">{error}</p>{/if}
+  {#if formError}<p class="msg error" role="alert">{formError}</p>{/if}
   {#if liveOverlaps.length}
     <p class="msg warning" role="status">Überschneidung mit: {liveOverlaps.map((o) => `${o.start_time}–${o.end_time} ${o.label}`).join(", ")}</p>
   {/if}
-  <form class="form" onsubmit={submitForm}>
+  <form onsubmit={submitForm}>
     <fieldset>
       <legend>Termin</legend>
       <Field label={`${term("Klient:in")} (optional)`} id="ap-client">
         <ClientSelect id="ap-client" {clients} bind:value={fClientId} />
       </Field>
-      <Field label={fClientId ? "Zusatz / Titel (optional)" : "Titel"} id="ap-title">
-        <input id="ap-title" type="text" bind:value={fTitle} maxlength="200" required={!fClientId} placeholder={fClientId ? "" : "z. B. Supervision, Pause"}>
+      {#if groups.length}
+        <Field label="Familie / Paar / Gruppe (optional)" id="ap-group">
+          <select id="ap-group" bind:value={fGroupId}>
+            <option value="">– keine –</option>
+            {#each groups as g (g.id)}<option value={g.id}>{g.name}{g.kind_label ? ` (${g.kind_label})` : ""}</option>{/each}
+          </select>
+        </Field>
+      {/if}
+      <Field label={fClientId || fGroupId ? "Zusatz / Titel (optional)" : "Titel"} id="ap-title">
+        <input id="ap-title" type="text" bind:value={fTitle} maxlength="200" required={!fClientId && !fGroupId} placeholder={fClientId || fGroupId ? "" : "z. B. Supervision, Pause"}>
       </Field>
       <div class="grid">
         <Field label="Datum" id="ap-date"><input id="ap-date" type="date" bind:value={fDate} required></Field>
@@ -417,6 +449,7 @@
           <select id="ap-status" bind:value={fStatus}>
             <option value="planned">geplant</option>
             <option value="done">stattgefunden</option>
+            <option value="no_show">Nicht erschienen</option>
             <option value="cancelled">abgesagt</option>
           </select>
         </Field>
@@ -463,11 +496,13 @@
 </Dialog>
 
 <Dialog bind:open={detailOpen} title={selected?.label ?? "Termin"}>
+  {#if detailError}<p class="msg error" role="alert">{detailError}</p>{/if}
   {#if selected}
     <dl>
       <dt>Zeit</dt><dd>{formatDate(selected.date)}, {selected.start_time}–{selected.end_time} ({selected.minutes} Min.)</dd>
+      {#if selected.group_name}<dt>Gruppe</dt><dd>{selected.group_name}</dd>{/if}
       <dt>Ort</dt><dd>{selected.place}</dd>
-      <dt>Status</dt><dd>{selected.status === "cancelled" ? "abgesagt" : selected.status === "done" ? "stattgefunden" : "geplant"}{#if selected.series_id} · <span class="tag">Serientermin</span>{/if}</dd>
+      <dt>Status</dt><dd>{#if selected.status === "no_show"}<span class="tag warn">{STATUS_LABEL[selected.status]}</span>{:else}{STATUS_LABEL[selected.status]}{/if}{#if selected.series_id} · <span class="tag">Serientermin</span>{/if}</dd>
       {#if selected.note}<dt>Notiz</dt><dd class="pre">{selected.note}</dd>{/if}
     </dl>
     {#if selected.overlaps?.length}<p class="msg warning">Dieser Termin überschneidet sich mit einem anderen Termin.</p>{/if}
@@ -506,7 +541,7 @@
     <li>Exportiert geplante und stattgefundene Termine im iCalendar-Format (.ics).</li>
     <li>Standardmäßig werden keine Namen exportiert (Datenschutz); interne Notizen sind nie enthalten.</li>
   </ul></Hint>
-  <Field label="Beschriftung von Klient:innenterminen" id="ics-names">
+  <Field label={term("Beschriftung von Klient:innenterminen")} id="ics-names">
     <select id="ics-names" bind:value={icsNames}>
       <option value="none">Neutral („Termin“, ohne Namen)</option>
       <option value="initials">Nur Kürzel („Termin NiMu“)</option>
@@ -538,20 +573,22 @@
 
 <style>
   .cal-bar { margin-bottom: .75rem; flex-wrap: wrap; gap: .5rem; }
-  .cal-bar .active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .cal-bar .btn.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+  .cal-bar .btn.active:hover { background: var(--accent-dark); color: var(--on-accent); border-color: var(--accent-dark); }
   .cal-week { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: .5rem; }
   @media (max-width: 900px) { .cal-week { grid-template-columns: 1fr; } }
-  .cal-col { background: var(--card); border: 1px solid var(--border); border-radius: .5rem; padding: .5rem; min-height: 12rem; }
+  .cal-col { background: var(--card); border: 1px solid var(--line); border-radius: .5rem; padding: .5rem; min-height: 12rem; }
   .cal-col.today { border-color: var(--accent); box-shadow: inset 0 2px 0 var(--accent); }
   .cal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: .4rem; font-size: .9rem; }
   .cal-items { display: flex; flex-direction: column; gap: .35rem; }
-  .cal-ev { text-align: left; border: 1px solid var(--border); border-left: 3px solid var(--accent); background: var(--bg); border-radius: .35rem; padding: .35rem .45rem; cursor: pointer; font: inherit; color: inherit; display: flex; flex-direction: column; gap: .1rem; }
+  .cal-ev { text-align: left; border: 1px solid var(--line); border-left: 3px solid var(--accent); background: var(--bg); border-radius: .35rem; padding: .35rem .45rem; cursor: pointer; font: inherit; color: inherit; display: flex; flex-direction: column; gap: .1rem; }
   .cal-ev:hover { border-color: var(--accent); }
   .cal-ev.cancelled { opacity: .55; text-decoration: line-through; }
+  .cal-ev.no-show { opacity: .72; border-left-style: dashed; border-left-color: var(--err); }
   .cal-ev.overlap { border-left-color: var(--err); }
   .cal-time { font-size: .78rem; color: var(--muted); }
   .cal-label { font-size: .88rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
-  .cal-month { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 2px; background: var(--border); border: 1px solid var(--border); border-radius: .5rem; overflow: hidden; }
+  .cal-month { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 2px; background: var(--line); border: 1px solid var(--line); border-radius: .5rem; overflow: hidden; }
   .cal-mhead { background: var(--bg); padding: .35rem .5rem; font-weight: 600; font-size: .85rem; text-align: center; }
   .cal-cell { background: var(--card); min-height: 5.5rem; padding: .3rem; display: flex; flex-direction: column; gap: .2rem; }
   .cal-cell.other { opacity: .45; }
@@ -559,5 +596,6 @@
   .cal-cday { display: flex; justify-content: space-between; font-size: .85rem; }
   .cal-pill { text-align: left; font-size: .78rem; padding: .1rem .3rem; border: 0; border-left: 2px solid var(--accent); background: var(--bg); color: inherit; cursor: pointer; border-radius: .2rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .cal-pill.cancelled { opacity: .5; text-decoration: line-through; }
+  .cal-pill.no-show { opacity: .68; border-left-color: var(--err); }
   .small { font-size: .85rem; }
 </style>

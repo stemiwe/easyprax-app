@@ -1,0 +1,45 @@
+#!/bin/bash
+# Restore-test the latest off-site restic backup of easyprax-sync.
+# Verifies SQLite PRAGMA integrity_check and blob file count.
+set -euo pipefail
+ENV_FILE=/etc/easyprax-sync-backup.env
+if [ ! -f "$ENV_FILE" ]; then
+    echo "sync-restore-test: missing $ENV_FILE" >&2
+    exit 1
+fi
+set -a
+# shellcheck source=/dev/null
+. "$ENV_FILE"
+set +a
+
+tmp=$(mktemp -d /tmp/easyprax-sync-restore-test.XXXXXX)
+chmod 700 "$tmp"
+trap 'rm -rf "$tmp"' EXIT
+
+restic restore latest --tag easyprax-sync --target "$tmp"
+db=$(find "$tmp" -name sync.db -type f | head -n 1)
+if [ -z "$db" ]; then
+    echo "sync-restore-test: sync.db missing in restored snapshot" >&2
+    exit 1
+fi
+
+check=$(sqlite3 "$db" "PRAGMA integrity_check;")
+if [ "$check" != "ok" ]; then
+    echo "sync-restore-test: SQLite integrity check failed: $check" >&2
+    exit 1
+fi
+
+db_blobs=$(sqlite3 "$db" "SELECT COUNT(*) FROM blobs;")
+blob_dir=$(find "$tmp" -type d -name blobs | head -n 1)
+if [ -n "$blob_dir" ]; then
+    file_blobs=$(find "$blob_dir" -type f | wc -l | tr -d ' ')
+else
+    file_blobs=0
+fi
+
+if [ "$file_blobs" -lt "$db_blobs" ]; then
+    echo "sync-restore-test: blob count mismatch (db=$db_blobs, files=$file_blobs)" >&2
+    exit 1
+fi
+
+echo "sync-restore-test: ok (integrity=ok, blobs_db=$db_blobs, blobs_files=$file_blobs)"

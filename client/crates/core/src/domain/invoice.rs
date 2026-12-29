@@ -10,9 +10,9 @@ use super::client::{load_client, Client};
 use super::practice::{load_practice, Practice};
 use super::session::load_session;
 use super::settings;
-use super::{load, new_id, out, patched, store_diff, Ctx, CLIENT, INVOICE, MAIL_LOG, SESSION};
+use super::{load, new_id, out, patched, store_diff, Ctx, BOOKING, CLIENT, INVOICE, MAIL_LOG, SESSION};
 use crate::error::{fail, invalid, not_found, Result};
-use crate::util::{add_days, is_date, now_iso, today, year_of, Money, Units};
+use crate::util::{add_days, is_date, now_iso, split_vat, today, year_of, Money, Units};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -23,6 +23,7 @@ pub(crate) struct Invoice {
     pub(crate) kind: String,
     /// 0,01 to 999,99 units.
     pub(crate) units: Units,
+    #[serde(deserialize_with = "crate::util::deserialize_signed_money")]
     pub(crate) amount: Money,
     pub(crate) payment_method: String,
     pub(crate) due_on: Option<String>,
@@ -37,6 +38,12 @@ pub(crate) struct Invoice {
     pub(crate) created_at: String,
     /// Stored blob reference (with key) of the final PDF; never shown to the UI.
     pub(crate) pdf: Value,
+    /// VAT rate in tenths of a percent (`0..=990`, default `0` = VAT-exempt).
+    pub(crate) vat_rate: u32,
+    /// Set on a Storno invoice: the id of the original finalized invoice being cancelled.
+    pub(crate) cancels_id: Option<String>,
+    /// Optional cancellation reason on a Storno invoice.
+    pub(crate) cancel_reason: String,
     // The invoice's own print texts and switches (Stefan 2026-12-08: an invoice is self-contained). Prefilled from the
     // session's kind when the invoice is made or its session changes, then only these count. `None` = an invoice from
     // before 0.2.2: it prints as it always did (texts from its session's kind, see `invoices::render`).
@@ -83,6 +90,9 @@ impl Default for Invoice {
             sent_to: String::new(),
             created_at: String::new(),
             pdf: Value::Null,
+            vat_rate: 0,
+            cancels_id: None,
+            cancel_reason: String::new(),
             service: None,
             extra_text: None,
             print_diagnosis: None,
@@ -103,11 +113,21 @@ impl Invoice {
 
     fn take(&mut self, p: Prefill) {
         self.kind = p.kind;
+        self.vat_rate = p.vat_rate;
         self.service = Some(p.service);
         self.extra_text = Some(p.extra_text);
         self.print_diagnosis = Some(p.print_diagnosis);
         self.print_svnr = Some(p.print_svnr);
         self.print_address = Some(p.print_address);
+    }
+
+    pub(crate) fn is_storno(&self) -> bool {
+        self.cancels_id.is_some()
+    }
+
+    pub(crate) fn net_and_vat(&self) -> (Money, Money) {
+        let (net, vat) = split_vat(self.amount.0, self.vat_rate);
+        (Money(net), Money(vat))
     }
 
     pub(crate) fn locked(&self) -> bool {
@@ -125,7 +145,7 @@ impl Invoice {
     }
 
     pub(crate) fn is_open(&self) -> bool {
-        self.locked() && !self.cash() && self.paid_on.is_none()
+        self.locked() && !self.is_storno() && !self.cash() && self.paid_on.is_none()
     }
 
     /// The due date; without one the invoice counts from its date plus the practice's payment term.
@@ -173,13 +193,15 @@ pub(crate) fn load_invoice(ctx: &Ctx, id: &str) -> Result<Invoice> {
     load(ctx.store.get(INVOICE, id)?.ok_or_else(missing)?)
 }
 
-/// Numbers are YYYYnnn, counted per year: the highest one in use plus one (2026001, 2026002, …).
+/// Numbers are YYYYnnn, counted per year: the highest one in use across both invoices and income bookings
+/// plus one (2026001, 2026002, …).
 pub(crate) fn next_number(ctx: &Ctx, year: i64) -> Result<i64> {
     let start = year * 1000;
     let last: Option<i64> = ctx.conn().query_row(
         "SELECT max(json_extract(fields, '$.number')) FROM records
-         WHERE type = ?1 AND json_extract(fields, '$.number') > ?2 AND json_extract(fields, '$.number') < ?3",
-        rusqlite::params![INVOICE, start, start + 1000],
+         WHERE type IN (?1, ?2) AND deleted_hlc IS NULL
+           AND json_extract(fields, '$.number') > ?3 AND json_extract(fields, '$.number') < ?4",
+        rusqlite::params![INVOICE, BOOKING, start, start + 1000],
         |r| r.get(0),
     )?;
     let next = last.unwrap_or(start) + 1;
@@ -187,6 +209,16 @@ pub(crate) fn next_number(ctx: &Ctx, year: i64) -> Result<i64> {
         return invalid(format!("Für {year} sind alle 999 Rechnungsnummern vergeben."));
     }
     Ok(next)
+}
+
+/// Returns the Storno invoice id if `invoice_id` has already been cancelled.
+pub(crate) fn cancelled_by(ctx: &Ctx, invoice_id: &str) -> Result<Option<String>> {
+    for (id, f) in ctx.store.list(INVOICE)? {
+        if f.get("cancels_id").and_then(Value::as_str) == Some(invoice_id) {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 /// fee × units for psychotherapy, the plain fee for a first talk or a cancellation fee. A client without an own
@@ -247,6 +279,8 @@ pub(crate) fn kind_of_session_kind(name: &str) -> &'static str {
 pub(crate) struct Prefill {
     /// Print layout: "Abrechnung als" of the kind (or the guess from its name), T without a kind.
     pub(crate) kind: String,
+    pub(crate) vat_rate: u32,
+    pub(crate) kind_fee: Option<Money>,
     pub(crate) service: String,
     pub(crate) extra_text: String,
     pub(crate) print_diagnosis: bool,
@@ -282,6 +316,8 @@ pub(crate) fn prefill(ctx: &Ctx, client: &Client, practice: &Practice, session_i
     let print_svnr = kind == "T" && !practice.in_training();
     Ok(Prefill {
         extra_text: session_kind.as_ref().map(|k| k.invoice_text.clone()).unwrap_or_default(),
+        vat_rate: session_kind.as_ref().map(|k| k.vat_rate).unwrap_or(0),
+        kind_fee: session_kind.as_ref().and_then(|k| k.fee),
         kind,
         service,
         print_diagnosis,
@@ -311,6 +347,7 @@ pub(crate) struct Defaults {
     pub(crate) amount: Money,
     pub(crate) payment_method: String,
     pub(crate) due_on: Option<String>,
+    pub(crate) vat_rate: u32,
     // the prefill from the session's kind (see `prefill`)
     pub(crate) service: String,
     pub(crate) extra_text: String,
@@ -358,13 +395,15 @@ pub(crate) fn defaults(ctx: &Ctx, args: &DefaultsArgs) -> Result<Defaults> {
     };
     let duration_fee = settings::duration_of(ctx, units)?.and_then(|d| d.fee);
     let p = prefill(ctx, &client, &practice, args.session_id.as_deref().filter(|s| !s.is_empty()), Some(&kind))?;
+    let amount = p.kind_fee.unwrap_or_else(|| default_amount(&client, &practice, units, &kind, duration_fee));
     Ok(Defaults {
-        amount: default_amount(&client, &practice, units, &kind, duration_fee),
+        amount,
         date,
         kind,
         units,
         payment_method,
         due_on,
+        vat_rate: p.vat_rate,
         service: p.service,
         extra_text: p.extra_text,
         print_diagnosis: p.print_diagnosis,
@@ -382,6 +421,8 @@ pub(crate) struct InvoiceView {
     /// Session kinds: id → (label for lists, invoice kind).
     kinds: BTreeMap<String, (String, String)>,
     failed_mail: BTreeSet<String>,
+    /// original invoice id → storno invoice id
+    cancelled_by: BTreeMap<String, String>,
     next_numbers: std::cell::RefCell<BTreeMap<i64, i64>>,
 }
 
@@ -417,7 +458,13 @@ impl InvoiceView {
                 }
             }
         }
-        Ok(Self { practice: load_practice(ctx)?, client_names, sessions, kinds, failed_mail, next_numbers: Default::default() })
+        let mut cancelled_by = BTreeMap::new();
+        for (id, fields) in ctx.store.list(INVOICE)? {
+            if let Some(orig) = fields.get("cancels_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                cancelled_by.insert(orig.to_string(), id);
+            }
+        }
+        Ok(Self { practice: load_practice(ctx)?, client_names, sessions, kinds, failed_mail, cancelled_by, next_numbers: Default::default() })
     }
 
     fn provisional(&self, ctx: &Ctx, date: &str) -> Result<Option<i64>> {
@@ -451,12 +498,20 @@ impl InvoiceView {
         if let (false, false, Some(kind)) = (locked, invoice.self_contained(), session_kind) {
             map.insert("kind".into(), json!(kind.map(|k| k.1.as_str()).unwrap_or("T")));
         }
-        let overdue = invoice.is_overdue(&self.practice);
+        let cancelled_by_id = self.cancelled_by.get(id).cloned();
+        let is_storno = invoice.is_storno();
+        let is_cancelled = cancelled_by_id.is_some();
+        let is_open = invoice.is_open() && !is_cancelled;
+        let overdue = is_open && invoice.is_overdue(&self.practice);
         if !locked {
             map.insert("provisional_number".into(), json!(self.provisional(ctx, &invoice.date)?));
         }
         // "überfällig" is not a status of its own (Stefan 2026-12-08): an overdue invoice is open, `is_overdue` on top.
-        let status = if !locked {
+        let status = if is_storno {
+            "storno"
+        } else if is_cancelled {
+            "storniert"
+        } else if !locked {
             "entwurf"
         } else if invoice.cash() {
             "bar"
@@ -465,10 +520,14 @@ impl InvoiceView {
         } else {
             "offen"
         };
+        let (net, vat) = invoice.net_and_vat();
+        map.insert("net".into(), json!(net));
+        map.insert("vat".into(), json!(vat));
+        map.insert("cancelled_by".into(), json!(cancelled_by_id));
         map.insert("locked".into(), json!(locked));
         map.insert("imported".into(), json!(invoice.imported()));
         map.insert("cash".into(), json!(invoice.cash()));
-        map.insert("is_open".into(), json!(invoice.is_open()));
+        map.insert("is_open".into(), json!(is_open));
         map.insert("is_overdue".into(), json!(overdue));
         map.insert("status".into(), json!(status));
         map.insert("not_sent".into(), json!(locked && invoice.sent_at.is_none() && self.failed_mail.contains(id)));
@@ -500,10 +559,11 @@ pub(crate) fn list(ctx: &Ctx, client_id: Option<&str>, filter: &str) -> Result<V
     let mut all = Vec::new();
     for (id, f) in rows {
         let invoice: Invoice = load(f)?;
+        let is_open = invoice.is_open() && !view.cancelled_by.contains_key(&id);
         let keep = match filter {
             "draft" => !invoice.locked(),
-            "open" => invoice.is_open(),
-            "overdue" => invoice.is_overdue(&view.practice),
+            "open" => is_open,
+            "overdue" => is_open && invoice.is_overdue(&view.practice),
             _ => true,
         };
         if keep {
@@ -535,7 +595,7 @@ pub(crate) fn was_sent(ctx: &Ctx, id: &str, invoice: &Invoice) -> Result<bool> {
 }
 
 /// Fields the core alone sets.
-const CORE_OWNED: [&str; 8] = ["number", "finalized_at", "sent_at", "sent_to", "paid_on", "last_paid_on", "created_at", "pdf"];
+const CORE_OWNED: [&str; 10] = ["number", "finalized_at", "sent_at", "sent_to", "paid_on", "last_paid_on", "created_at", "pdf", "cancels_id", "cancel_reason"];
 
 /// Trims the own texts and checks the variables of the extra text (as the session kind's text is checked).
 fn check_texts(i: &mut Invoice) -> Result<()> {
@@ -599,6 +659,7 @@ pub(crate) fn save(ctx: &Ctx, id: Option<&str>, patch: &Map<String, Value>) -> R
                 amount: d.amount,
                 payment_method: d.payment_method,
                 created_at: now_iso(),
+                vat_rate: d.vat_rate,
                 service: Some(d.service),
                 extra_text: Some(d.extra_text),
                 print_diagnosis: Some(d.print_diagnosis),
@@ -640,6 +701,12 @@ pub(crate) fn save(ctx: &Ctx, id: Option<&str>, patch: &Map<String, Value>) -> R
     if !i.units.within(1, 99999) {
         return invalid("Einheiten: bitte eine Zahl von 0,01 bis 999,99 eingeben.");
     }
+    if i.amount.0 < 0 {
+        return invalid("Betrag: bitte einen Betrag ab 0 eingeben.");
+    }
+    if i.vat_rate > 990 {
+        return invalid("USt-Satz: 0 bis 99 %.");
+    }
     if !matches!(i.show_diagnosis.as_str(), "" | "J" | "N") {
         return invalid("Diagnose angeben: ja, nein oder wie eingestellt.");
     }
@@ -650,7 +717,7 @@ pub(crate) fn save(ctx: &Ctx, id: Option<&str>, patch: &Map<String, Value>) -> R
         if found.is_none() {
             i.session_id = None;
         } else if found.as_ref().and_then(|f| f.get("client_id")).and_then(Value::as_str) != Some(i.client_id.as_str()) {
-            return invalid("Die Sitzung gehört zu einer anderen Akte.");
+            return invalid("Die Sitzung gehört zu einer anderen Person.");
         } else if ctx.store.list(INVOICE)?.iter().any(|(other, f)| *other != id && f.get("session_id").and_then(Value::as_str) == Some(&session)) {
             return invalid("Zu dieser Sitzung gibt es schon eine Rechnung.");
         }
@@ -703,13 +770,19 @@ pub(crate) fn revised(ctx: &Ctx, id: &str, patch: &Map<String, Value>) -> Result
     if !old.locked() || old.imported() {
         return invalid("Diese Rechnung lässt sich direkt bearbeiten.");
     }
+    if old.is_storno() {
+        return invalid("Eine Stornorechnung lässt sich nicht bearbeiten.");
+    }
+    if cancelled_by(ctx, id)?.is_some() {
+        return invalid("Eine stornierte Rechnung lässt sich nicht bearbeiten.");
+    }
     if was_sent(ctx, id, &old)? {
         return fail("already_sent", "Diese Rechnung wurde schon verschickt und lässt sich nicht mehr bearbeiten.");
     }
     let skip: Vec<&str> = CORE_OWNED.iter().copied().chain(["session_id"]).collect();
     let i = patched_final(ctx, &old, patch, &skip)?;
     if i.client_id != old.client_id {
-        return invalid("Zu welcher Akte die Rechnung gehört, lässt sich nach dem Abschließen nicht mehr ändern.");
+        return invalid("Zu welcher Person die Rechnung gehört, lässt sich nach dem Abschließen nicht mehr ändern.");
     }
     if year_of(&i.date) != year_of(&old.date) {
         return invalid("Datum: Das Jahr muss gleich bleiben, weil es in der Rechnungsnummer steckt.");
@@ -732,6 +805,12 @@ fn patched_final(ctx: &Ctx, old: &Invoice, patch: &Map<String, Value>, skip: &[&
     }
     if !i.units.within(1, 99999) {
         return invalid("Einheiten: bitte eine Zahl von 0,01 bis 999,99 eingeben.");
+    }
+    if i.amount.0 < 0 {
+        return invalid("Betrag: bitte einen Betrag ab 0 eingeben.");
+    }
+    if i.vat_rate > 990 {
+        return invalid("USt-Satz: 0 bis 99 %.");
     }
     if !matches!(i.show_diagnosis.as_str(), "" | "J" | "N") {
         return invalid("Diagnose angeben: ja, nein oder wie eingestellt.");
@@ -765,6 +844,12 @@ pub(crate) fn set_paid(ctx: &Ctx, args: &PaidArgs) -> Result<Map<String, Value>>
     let mut invoice = load_invoice(ctx, &args.id)?;
     if !invoice.locked() {
         return invalid("Ein Entwurf kann nicht bezahlt sein: zuerst abschließen.");
+    }
+    if invoice.is_storno() {
+        return invalid("Eine Stornorechnung kann nicht als bezahlt markiert werden.");
+    }
+    if cancelled_by(ctx, &args.id)?.is_some() {
+        return invalid("Eine stornierte Rechnung kann nicht mehr geändert werden.");
     }
     if invoice.cash() {
         return invalid("Bar- und Kartenrechnungen sind mit dem Ausstellen bezahlt.");

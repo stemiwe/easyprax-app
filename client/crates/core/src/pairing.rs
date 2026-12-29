@@ -235,6 +235,7 @@ impl Core {
         let mut attempt = 0;
         loop {
             self.fetch_registry(&net).map_err(|f| f.into_error())?;
+            self.refresh_keys(&net).map_err(|f| f.into_error())?;
             let request = self.read(|ctx| {
                 let registry = ctx.registry()?;
                 let ring = load_keyring(ctx.conn())?;
@@ -354,13 +355,23 @@ impl Core {
             return Err(tampered());
         }
         let answer = transport.keys(&token).map_err(net_error)?;
+        if let Some(expected) = registry.wrap_rk_hash() {
+            if answer.wrap_rk.as_deref().map(easyprax_proto::sha256_bytes) != Some(expected) {
+                return Err(tampered());
+            }
+        }
+        if let Some(expected) = registry.key_ring_hash() {
+            if answer.key_ring.as_deref().map(easyprax_proto::sha256_bytes) != Some(expected) {
+                return Err(tampered());
+            }
+        }
         // The practice key is accepted only from the device whose offer the pairing code authenticated, and
         // only while that device is an active admin: a revoked device (or any other admin the server might
         // pick) cannot slip in a key of its own.
         let wrapped = answer
             .wrapped_keys
             .iter()
-            .filter(|k| k.recipient == device_id && k.by == offer_admin)
+            .filter(|k| k.recipient == device_id && k.by == offer_admin && k.epoch == registry.current_epoch())
             .max_by_key(|k| k.epoch)
             .ok_or_else(tampered)?;
         let admin = registry.active_device(offer_admin).filter(|d| d.is_admin()).ok_or_else(tampered)?.public;

@@ -91,7 +91,7 @@
 {#if error}<p class="msg error" role="alert">{error}</p>{/if}
 <div class="card scroll">
   <table class="reflow sessions">
-    <thead><tr>{#if showClient}<SortTh bind:sort key="total" label="Lfd. Nr." num title="Laufende Nummer über alle Sitzungen, die älteste ist 1" />{/if}<SortTh bind:sort key="nr" label="Nr." num title="Laufende Nummer der Sitzung in der Akte" /><SortTh bind:sort key="date" label="Datum" num />
+    <thead><tr>{#if showClient}<SortTh bind:sort key="total" label="Lfd. Nr." num title="Laufende Nummer über alle Sitzungen, die älteste ist 1" />{/if}<SortTh bind:sort key="nr" label="Nr." num title="Laufende Nummer der Sitzung dieser Person" /><SortTh bind:sort key="date" label="Datum" num />
       {#if showClient}<SortTh bind:sort key="last" label="Nachname" /><SortTh bind:sort key="first" label="Vorname" />{/if}
       <SortTh bind:sort key="length" label={byUnits ? "Einheiten" : "Minuten"} num /><SortTh bind:sort key="kind" label="Dienstleistung" /><th>Notiz</th>
       {#each required as f (f.id)}<th class="check" data-tip={`Pflichtfeld „${f.label}“ ausgefüllt?`}>{truncate(f.label, 14)}</th>{/each}
@@ -101,15 +101,17 @@
         {@const c = clientOf.get(s.client_id)}
         {@const inv = s.invoice_id ? invoiceOf.get(s.invoice_id) : undefined}
         {@const missing = new Set(s.missing_fields ?? [])}
+        {@const nonSitting = s.counts_session === false}
+        {@const kindKey = s.kind_key ?? kindOf.get(s.kind_id ?? "")?.key ?? "–"}
         <tr>
-          {#if showClient}<td class="num" data-label="Lfd. Nr.">{s.total_nr ?? "–"}</td>{/if}
-          <td class="num"><a href={href(`/sitzungen/${s.id}`)} data-tip="Sitzung öffnen">{s.nr ?? "–"}</a></td>
+          {#if showClient}<td class="num" class:non-sitting={nonSitting} data-label="Lfd. Nr.">{s.total_nr ?? (nonSitting ? kindKey : "–")}</td>{/if}
+          <td class="num" class:non-sitting={nonSitting}><a href={href(`/sitzungen/${s.id}`)} data-tip="Sitzung öffnen">{s.nr ?? (nonSitting ? kindKey : "–")}</a></td>
           <td class="num" data-label="Datum">{formatDate(s.date)}</td>
           {#if showClient}
             <td class="fit" data-label="Nachname"><a href={href(`/klienten/${s.client_id}`)}>{c?.last_name ?? ""}</a></td>
             <td data-label="Vorname">{c?.first_name ?? ""}</td>
           {/if}
-          <td class="num" data-label={byUnits ? "Einheiten" : "Minuten"}>{byUnits ? formatUnits(s.units) : s.minutes ?? ""}</td>
+          <td class="num" class:non-sitting={nonSitting} data-label={byUnits ? "Einheiten" : "Minuten"}>{byUnits ? formatUnits(s.units) : s.minutes ?? ""}</td>
           <td data-label="Dienstleistung">{kindLabel(kindOf.get(s.kind_id ?? ""))}</td>
           <td class="clip" data-label="Notiz">{truncate(summary(s), 90)}</td>
           {#each required as f (f.id)}
@@ -127,7 +129,7 @@
               <button type="button" class="link" class:busy={busy === s.id} disabled={!!busy} onclick={() => makeInvoice(s)}>+ Rechnung</button>
             {/if}
           </td>
-          <td class="rowacts"><a class="act" href={href(`/sitzungen/${s.id}/bearbeiten`)} title="Bearbeiten" aria-label="Sitzung {s.nr ?? ""} bearbeiten"><Icon name="edit" /></a><TimeConfirmation session={s} icon /><button type="button" class="act" class:busy={busy === s.id} disabled={!!busy} onclick={() => del(s)} title="Löschen" aria-label="Sitzung vom {formatDate(s.date)} löschen"><Icon name="trash" /></button></td>
+          <td class="rowacts"><a class="act" href={href(`/sitzungen/${s.id}/bearbeiten`)} title="Bearbeiten" aria-label="Sitzung {s.nr ?? kindKey} bearbeiten"><Icon name="edit" /></a><TimeConfirmation session={s} icon /><button type="button" class="act" class:busy={busy === s.id} disabled={!!busy} onclick={() => del(s)} title="Löschen" aria-label="Sitzung vom {formatDate(s.date)} löschen"><Icon name="trash" /></button></td>
         </tr>
       {:else}<tr><td colspan={columns} class="muted">{empty}</td></tr>{/each}
     </tbody>
@@ -145,4 +147,5 @@
   .check { text-align: center; }
   .yes { color: var(--ok); font-weight: 700; }
   .nope { color: var(--err); font-weight: 700; }
+  .non-sitting { color: var(--muted); opacity: .55; }
 </style>

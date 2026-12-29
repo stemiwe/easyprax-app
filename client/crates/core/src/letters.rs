@@ -6,21 +6,22 @@
 //!   the client's invoice password), sent like an invoice (SMTP of the practice, mail log) or handed to the
 //!   user's mail program ("Als Mail öffnen").
 
+use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 
-use easyprax_docs::{letter_pdf, Attachment, DocError, LetterDoc, Mail};
+use easyprax_docs::{letter_pdf, render_statement, Attachment, DocError, LetterDoc, Mail, StatementData, StatementRow, StatementSummaryRow};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::blobs;
 use crate::domain::client::{load_client, Client};
 use crate::domain::practice::{load_practice, Practice};
-use crate::domain::session::{self, load_session};
+use crate::domain::session::{self, load_session, Flags, Session};
 use crate::domain::settings::{self, MailLog};
-use crate::domain::Ctx;
+use crate::domain::{load, Ctx, SESSION};
 use crate::error::{err, fail, internal, invalid, Result};
-use crate::invoices::{image, log_text, mail_failure, smtp_config, template_of};
-use crate::util::{b64, german_date, today};
+use crate::invoices::{export_target, image, letterhead_image, log_text, mail_failure, practice_header, smtp_config, template_of, write_export};
+use crate::util::{b64, german_date, is_date, today};
 use crate::Core;
 
 #[derive(Debug, Default, Deserialize)]
@@ -34,6 +35,166 @@ pub(crate) struct ConfirmationArgs {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct InfoArgs {
     pub(crate) client_id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct StatementArgs {
+    pub(crate) client_id: String,
+    #[serde(default)]
+    pub(crate) from: Option<String>,
+    #[serde(default)]
+    pub(crate) to: Option<String>,
+    #[serde(default)]
+    pub(crate) all_sessions: bool,
+    #[serde(default)]
+    pub(crate) insurer: bool,
+    /// Optional map from ICD-10 code (e.g. `"F32.1"`) to German title.
+    #[serde(default)]
+    pub(crate) diagnosis_titles: BTreeMap<String, String>,
+    /// Set by the shell's save dialog (`client_statement_export`).
+    #[serde(default)]
+    pub(crate) path: String,
+}
+
+fn some_str(s: &str) -> Option<String> {
+    let t = s.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+/// Builds the Leistungsnachweis PDF (no prices/amounts) and returns `(pdf_bytes, filename, session_count)`.
+fn build_statement(ctx: &Ctx, args: &StatementArgs) -> Result<(Vec<u8>, String, usize)> {
+    let from = args.from.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let to = args.to.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(f) = from {
+        if !is_date(f) {
+            return invalid("Von-Datum: bitte ein gültiges Datum eingeben.");
+        }
+    }
+    if let Some(t) = to {
+        if !is_date(t) {
+            return invalid("Bis-Datum: bitte ein gültiges Datum eingeben.");
+        }
+    }
+    if let (Some(f), Some(t)) = (from, to) {
+        if f > t {
+            return invalid("Der Zeitraum ist ungültig: „Von“ liegt nach „Bis“.");
+        }
+    }
+    let client = load_client(ctx, &args.client_id)?;
+    let practice = load_practice(ctx)?;
+    let kinds = settings::kinds(ctx)?;
+    let flags = Flags::load(ctx)?;
+
+    let mut sessions: Vec<(String, Session)> = Vec::new();
+    for (id, fields) in ctx.store.list_of_client(SESSION, &args.client_id)? {
+        let s: Session = load(fields)?;
+        if let Some(f) = from {
+            if s.date.as_str() < f {
+                continue;
+            }
+        }
+        if let Some(t) = to {
+            if s.date.as_str() > t {
+                continue;
+            }
+        }
+        let (counts, _) = flags.of(s.kind_id.as_deref(), s.counts, s.counts_session);
+        if !args.all_sessions && !counts {
+            continue;
+        }
+        sessions.push((id, s));
+    }
+    sessions.sort_by(|a, b| (&a.1.date, &a.1.created_at, &a.0).cmp(&(&b.1.date, &b.1.created_at, &b.0)));
+
+    let mut rows: Vec<StatementRow> = Vec::with_capacity(sessions.len());
+    let mut summary_order: Vec<String> = Vec::new();
+    let mut summary_map: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+
+    for (_, s) in &sessions {
+        let service = s
+            .kind_id
+            .as_deref()
+            .and_then(|kid| kinds.iter().find(|(id, _)| id == kid))
+            .map(|(_, k)| {
+                let first = k.name.lines().next().unwrap_or("").trim();
+                if !k.label.trim().is_empty() { k.label.trim().to_string() } else if !first.is_empty() { first.to_string() } else { "Psychotherapie".into() }
+            })
+            .unwrap_or_else(|| "Psychotherapie".into());
+        let minutes = s.minutes.or_else(|| s.units.map(|u| u.times_minutes(practice.minutes_per_unit)));
+        rows.push(StatementRow { date: german_date(&s.date), service: service.clone(), minutes });
+        if args.insurer {
+            if !summary_map.contains_key(&service) {
+                summary_order.push(service.clone());
+            }
+            let entry = summary_map.entry(service).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += minutes.unwrap_or(0);
+        }
+    }
+
+    let summary: Vec<StatementSummaryRow> = summary_order
+        .into_iter()
+        .map(|service| {
+            let (count, minutes) = summary_map[&service];
+            StatementSummaryRow { service, count, minutes }
+        })
+        .collect();
+
+    let diagnoses: Vec<String> = if args.insurer {
+        client
+            .diagnosis
+            .split(',')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(|code| match args.diagnosis_titles.get(code).map(|t| t.trim()).filter(|t| !t.is_empty()) {
+                Some(title) => format!("{code} {title}"),
+                None => code.to_string(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let from_date = match from {
+        Some(f) => german_date(f),
+        None => sessions.first().map(|(_, s)| german_date(&s.date)).unwrap_or_default(),
+    };
+    let to_date = match to {
+        Some(t) => german_date(t),
+        None => sessions.last().map(|(_, s)| german_date(&s.date)).unwrap_or_default(),
+    };
+
+    let data = StatementData {
+        header: practice_header(ctx, &practice, true)?,
+        method: some_str(&practice.therapy_method),
+        client_name: client.full_name(),
+        client_street: some_str(&client.street),
+        client_zip_city: some_str(&format!("{} {}", client.zip_code, client.city)),
+        birth_date: client.birth_date.as_deref().map(german_date),
+        svnr_full: some_str(&client.svnr_full()),
+        insurer: if args.insurer { some_str(&client.insurer) } else { None },
+        diagnoses,
+        from_date,
+        to_date,
+        date: german_date(&today()),
+        rows,
+        summary,
+        insurer_variant: args.insurer,
+        letterhead_image: letterhead_image(ctx, &practice)?,
+    };
+    let count = data.rows.len();
+    let pdf = render_statement(&data).map_err(|e| match e {
+        DocError::Image(_) => err("invalid", "Logo, Unterschrift oder Briefpapier lassen sich nicht einfügen."),
+        other => internal(format!("Leistungsnachweis-PDF ({other})")),
+    })?;
+    let short: String = client.short().chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
+    let tag = if short.is_empty() { "Akte" } else { &short };
+    let filename = if args.insurer {
+        format!("Leistungsnachweis-Kasse-{tag}.pdf")
+    } else {
+        format!("Leistungsnachweis-{tag}.pdf")
+    };
+    Ok((pdf, filename, count))
 }
 
 /// The practice's letter with its head, font and (optionally) stamp / signature.
@@ -50,7 +211,7 @@ fn letter(ctx: &Ctx, practice: &Practice, title: String, paragraphs: Vec<String>
         paragraphs,
     };
     letter_pdf(&doc).map_err(|e| match e {
-        DocError::Image(_) => err("invalid", "Logo oder Unterschrift lassen sich nicht einfügen: bitte ein PNG- oder JPEG-Bild hochladen (Einstellungen)."),
+        DocError::Image(_) => err("invalid", "Logo oder Unterschrift lassen sich nicht einfügen: bitte ein PNG- oder JPEG-Bild hochladen (Einstellungen → Praxis)."),
         other => internal(format!("PDF ({other})")),
     })
 }
@@ -114,7 +275,7 @@ fn info_texts(ctx: &Ctx, client: &Client, practice: &Practice) -> Result<(String
 fn info_pdf(ctx: &Ctx, client: &Client, practice: &Practice) -> Result<Vec<u8>> {
     let text = client.client_info.trim();
     if text.is_empty() {
-        return invalid("In der Akte stehen noch keine Informationen (Bearbeiten → Informationen).");
+        return invalid("Bei dieser Person stehen noch keine Informationen (Bearbeiten → Informationen).");
     }
     // Blank lines separate paragraphs.
     let paragraphs: Vec<String> = text.replace("\r\n", "\n").split("\n\n").map(|p| p.trim_matches('\n').to_string()).filter(|p| !p.trim().is_empty()).collect();
@@ -125,7 +286,7 @@ fn info_pdf(ctx: &Ctx, client: &Client, practice: &Practice) -> Result<Vec<u8>> 
 pub(crate) fn encrypted_zip(name: &str, data: &[u8], password: &str) -> Result<Vec<u8>> {
     use zip::write::SimpleFileOptions;
     if password.is_empty() {
-        return invalid("In der Akte fehlt das Passwort für Rechnungen.");
+        return invalid("Bei dieser Person fehlt das Passwort für Rechnungen.");
     }
     let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
@@ -141,13 +302,13 @@ pub(crate) fn encrypted_zip(name: &str, data: &[u8], password: &str) -> Result<V
 fn info_ready(ctx: &Ctx, client_id: &str, need_email: bool) -> Result<()> {
     let client = load_client(ctx, client_id)?;
     if client.client_info.trim().is_empty() {
-        return invalid("In der Akte stehen noch keine Informationen (Bearbeiten → Informationen).");
+        return invalid("Bei dieser Person stehen noch keine Informationen (Bearbeiten → Informationen).");
     }
     if need_email && client.email.is_empty() {
-        return fail("no_email", "In der Akte ist keine E-Mail-Adresse eingetragen.");
+        return fail("no_email", "Bei dieser Person ist keine E-Mail-Adresse eingetragen.");
     }
     if client.invoice_password.is_empty() {
-        return invalid("In der Akte fehlt das Passwort für Rechnungen.");
+        return invalid("Bei dieser Person fehlt das Passwort für Rechnungen.");
     }
     Ok(())
 }
@@ -180,6 +341,22 @@ impl Core {
         self.ensure_images()?;
         let pdf = self.read(|ctx| info_pdf(ctx, &load_client(ctx, &args.client_id)?, &load_practice(ctx)?))?;
         Ok(json!({ "pdf": b64(&pdf), "filename": "Informationen.pdf" }))
+    }
+
+    /// Leistungsnachweis PDF (no prices/amounts) as base64 + count.
+    pub(crate) fn client_statement_pdf(&self, args: &StatementArgs) -> Result<Value> {
+        self.ensure_images()?;
+        let (pdf, filename, count) = self.read(|ctx| build_statement(ctx, args))?;
+        Ok(json!({ "pdf": b64(&pdf), "filename": filename, "count": count }))
+    }
+
+    /// Writes Leistungsnachweis PDF to `args.path` (picked by the shell's save dialog).
+    pub(crate) fn client_statement_export(&self, args: &StatementArgs) -> Result<Value> {
+        let target = export_target(&self.data_dir, &args.path)?;
+        self.ensure_images()?;
+        let (pdf, _, count) = self.read(|ctx| build_statement(ctx, args))?;
+        write_export(&target, &pdf).map_err(|e| err("invalid", format!("Die Datei lässt sich dort nicht speichern ({e}).")))?;
+        Ok(json!({ "count": count }))
     }
 
     /// Sends the information text as an encrypted ZIP over the practice's SMTP mailbox (like an invoice).

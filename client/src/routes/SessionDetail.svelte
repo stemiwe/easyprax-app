@@ -76,7 +76,7 @@
       <button type="button" class="btn secondary" disabled={busy} onclick={del}>Löschen</button>
       <a class="btn" href={href(`/sitzungen/${id}/bearbeiten`)}>Bearbeiten</a></span></div>
   <div class="card">
-    <p class="muted">{#if kind}{kindLabel(kind)} · {/if}{#if session.counts === false}zählt nicht als Behandlung für die Krankenkassa · {/if}{#if session.counts_session === false}zählt nicht als Sitzung · {/if}{#if session.units}{unitsLabel(session.units)} · {/if}{#if session.minutes}{session.minutes} Minuten · {/if}zuletzt geändert {formatDateTime(session.updated_at)}</p>
+    <p class="muted">{#if kind}{kindLabel(kind)} · {/if}{#if session.group_name}Gruppe: {session.group_name} · {/if}{#if session.counts === false}zählt nicht als Behandlung für die Krankenkassa · {/if}{#if session.counts_session === false}zählt nicht als Sitzung · {/if}{#if session.units}<span class:non-sitting={session.counts_session === false}>{unitsLabel(session.units)}</span> · {/if}{#if session.minutes}<span class:non-sitting={session.counts_session === false}>{session.minutes} Minuten</span> · {/if}zuletzt geändert {formatDateTime(session.updated_at)}</p>
     {#each session.texts ?? [] as t, i (i)}
       <h2>{t.label}</h2>
       <div class="note"><div>{#if t.text}{@html toHtml(t.text)}{:else}–{/if}</div></div>
@@ -86,3 +86,7 @@
   <Files type="session" {id} bind:files={session.files} />
   <SessionSupervisions sessionId={id} />
 {/if}
+
+<style>
+  .non-sitting { opacity: .55; }
+</style>

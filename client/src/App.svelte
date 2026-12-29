@@ -7,7 +7,7 @@
   import Tooltip from "./lib/components/Tooltip.svelte";
   import BackToTop from "./lib/components/BackToTop.svelte";
   import UpdateBanner from "./lib/components/UpdateBanner.svelte";
-  import { checkOnStart } from "./lib/update.svelte";
+  import { checkOnStart, checkOnUnlock } from "./lib/update.svelte";
   import Start from "./routes/Start.svelte";
   import Unlock from "./routes/Unlock.svelte";
   import Main from "./routes/Main.svelte";
@@ -17,6 +17,14 @@
   const stage = $derived(app.state?.stage);
   // Nutzungsbedingungen first, on every device, before setup, unlock or anything else (lib/terms.ts).
   let termsOk = $state(acceptedAt() !== "");
+
+  // Always check for updates when the vault is unlocked and show the alert banner if a new version exists.
+  let wasUnlocked = false;
+  $effect(() => {
+    const nowUnlocked = stage === "unlocked";
+    if (nowUnlocked && !wasUnlocked) void checkOnUnlock();
+    wasUnlocked = nowUnlocked;
+  });
 
   onMount(() => {
     void refreshState();
@@ -46,6 +54,7 @@
 </script>
 
 <UpdateBanner />
+<Toasts />
 {#if !app.ready}
   <main><p class="muted busy">easyPrax wird geladen</p></main>
 {:else if !app.state}
@@ -61,6 +70,5 @@
   <Main />
 {/if}
 <ConfirmHost />
-<Toasts />
 <Tooltip />
 <BackToTop />

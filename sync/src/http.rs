@@ -43,6 +43,7 @@ pub fn app(state: State) -> Router {
         .route(paths::PAIRING_TICKET_ROUTE, get(pairing_status))
         .route(paths::PAIRING_JOIN_ROUTE, post(pairing_join))
         .route(paths::CHANGES, get(pull).post(push))
+        .route(paths::COMPACT, post(compact))
         .route(paths::BLOB_ROUTE, get(blob_get).put(blob_put))
         .route(paths::MEET_KEY, put(meet_key_put))
         .route(paths::MEET_KEY_GET_ROUTE, get(meet_key_get))
@@ -185,33 +186,42 @@ async fn create_practice(Shared(state): Shared<State>, req: Request) -> Answer<e
     let require_code = state.0.config.access_codes;
     let fail_limit = state.0.config.limits.access_code_fail_rate;
     let failures = meta.ip.access_code_failures();
-    // An address that has used up its wrong guesses gets no answer about any code, right or wrong.
-    if require_code && !state.0.limiter.has_token(failures, fail_limit) {
+    // Atomically check and charge the failure bucket before reading the body or checking the DB,
+    // so concurrent wrong guesses cannot bypass the limit; refund when the code was not refused.
+    if require_code && !state.0.limiter.allow(failures, fail_limit) {
         return Err(rate_limited());
     }
-    let body = read_json(req, state.0.config.limits.max_json_body_bytes).await?;
+    let body = match read_json(req, state.0.config.limits.max_unauth_json_body_bytes).await {
+        Ok(body) => body,
+        Err(e) => {
+            if require_code {
+                state.0.limiter.refund(failures, fail_limit);
+            }
+            return Err(e);
+        }
+    };
     let result = state.db(move |store, now| store.create_practice(body, now, require_code)).await;
-    if require_code && matches!(&result, Err(e) if e.code() == ErrorCode::Forbidden) {
-        state.0.limiter.allow(failures, fail_limit);
+    if require_code && !matches!(&result, Err(e) if e.code() == ErrorCode::Forbidden) {
+        state.0.limiter.refund(failures, fail_limit);
     }
     result.map(Json)
 }
 
 async fn challenge(Shared(state): Shared<State>, req: Request) -> Answer<easyprax_proto::api::ChallengeResponse> {
     state.limit_ip(&state.meta(&req))?;
-    let body = read_json(req, state.0.config.limits.max_json_body_bytes).await?;
+    let body = read_json(req, state.0.config.limits.max_unauth_json_body_bytes).await?;
     state.db(move |store, now| store.challenge(body, now)).await.map(Json)
 }
 
 async fn login(Shared(state): Shared<State>, req: Request) -> Answer<easyprax_proto::api::LoginResponse> {
     state.limit_ip(&state.meta(&req))?;
-    let body = read_json(req, state.0.config.limits.max_json_body_bytes).await?;
+    let body = read_json(req, state.0.config.limits.max_unauth_json_body_bytes).await?;
     state.db(move |store, now| store.login(body, now)).await.map(Json)
 }
 
 async fn recovery_login(Shared(state): Shared<State>, req: Request) -> Answer<easyprax_proto::api::RecoveryLoginResponse> {
     state.limit_ip(&state.meta(&req))?;
-    let body = read_json(req, state.0.config.limits.max_json_body_bytes).await?;
+    let body = read_json(req, state.0.config.limits.max_unauth_json_body_bytes).await?;
     state.db(move |store, now| store.recovery_login(body, now)).await.map(Json)
 }
 
@@ -242,7 +252,7 @@ async fn pairing_status(Shared(state): Shared<State>, req: Request) -> Answer<ea
 async fn pairing_join(Shared(state): Shared<State>, req: Request) -> Answer<easyprax_proto::api::Empty> {
     state.limit_ip(&state.meta(&req))?;
     let ticket = ticket_of(&req)?;
-    let body = read_json(req, state.0.config.limits.max_json_body_bytes.min(16 * 1024)).await?;
+    let body = read_json(req, state.0.config.limits.max_unauth_json_body_bytes.min(16 * 1024)).await?;
     state.db(move |store, now| store.pairing_join(&ticket, body, now)).await.map(Json)
 }
 
@@ -254,6 +264,11 @@ async fn push(Shared(state): Shared<State>, req: Request) -> Answer<easyprax_pro
 async fn pull(Shared(state): Shared<State>, req: Request) -> Answer<easyprax_proto::api::PullResponse> {
     let Query(query) = Query::<PullQuery>::try_from_uri(req.uri()).map_err(|_| ApiError::bad("malformed query"))?;
     state.authed(state.meta(&req), true, move |store, auth, _| store.pull(auth, query)).await.map(Json)
+}
+
+async fn compact(Shared(state): Shared<State>, req: Request) -> Answer<easyprax_proto::api::CompactResponse> {
+    let body = state.authed_json(req, state.0.config.limits.max_push_body_bytes).await?;
+    state.authed(body.0, false, move |store, auth, _| store.compact(auth, body.1)).await.map(Json)
 }
 
 async fn blob_put(Shared(state): Shared<State>, req: Request) -> Answer<easyprax_proto::api::BlobPutResponse> {
@@ -277,7 +292,13 @@ async fn meet_key_put(Shared(state): Shared<State>, req: Request) -> Answer<easy
 }
 
 async fn meet_key_get(Shared(state): Shared<State>, req: Request) -> Answer<easyprax_proto::api::MeetKey> {
-    state.limit_ip(&state.meta(&req))?;
+    // Local signaling.py queries loopback directly without X-Real-IP: exempt so random token floods
+    // cannot lock it out.
+    let is_local = req.headers().get("x-real-ip").is_none()
+        && req.extensions().get::<ConnectInfo<SocketAddr>>().is_some_and(|info| info.0.ip().is_loopback());
+    if !is_local {
+        state.limit_ip(&state.meta(&req))?;
+    }
     let id = practice_id_of(&req)?;
     state.db(move |store, _| store.meet_key_get(id)).await.map(Json)
 }

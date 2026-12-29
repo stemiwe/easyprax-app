@@ -1,0 +1,5 @@
+#!/bin/sh
+# On meet as root: resume a suspended practice.
+set -eu
+set -a; . /etc/easyprax-sync.env; set +a
+exec runuser -u easyprax-sync -- /opt/easyprax-sync/easyprax-sync resume "$@"

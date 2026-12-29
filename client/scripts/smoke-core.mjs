@@ -312,7 +312,8 @@ try {
   await a.locator("table.fieldset tbody tr").nth(4).waitFor();
   await a.locator("table.fieldset tbody tr").nth(0).locator('input[type="text"]').fill("Thema");
   await a.locator("table.fieldset tbody tr").nth(4).getByRole("button", { name: "nach oben" }).click();
-  // no older "Gespeichert." toast may be left, or the reload below would cut the saves off
+  // dismiss any existing toast before saving (toasts persist until dismissed, replaced, or navigation)
+  if (await a.locator(".toasts button").count()) await a.locator(".toasts button").first().click();
   await a.locator(".toasts > div").first().waitFor({ state: "detached", timeout: 15000 });
   await A.button("Speichern").click();
   await a.getByText("Gespeichert.", { exact: true }).waitFor();
@@ -506,7 +507,7 @@ try {
   await a.fill("#destroy-word", "VERNICHTEN");
   await shot(A, "a-destroy");
   await A.button("Endgültig vernichten").click();
-  await A.text("Vernichtet: die Akte und 1 Sitzung").waitFor({ timeout: 30000 });
+  await A.text("Vernichtet: alle Daten der Person und 1 Sitzung").waitFor({ timeout: 30000 });
   await A.sync();
   await B.sync();
   for (const port of [pA, pB]) {
@@ -521,6 +522,22 @@ try {
   await A.go("/rechnungen"); // the next step locks and expects to come back to this list
   await a.getByRole("link", { name: String(numberB) }).waitFor();
   step("client destroyed on A: gone on B too, its invoice stays anonymised");
+
+  // ---- A: verify calendar, finance, waitlist, groups, export ----
+  for (const [name, hash, wait] of [
+    ["calendar", "/kalender", ".cal-week"],
+    ["finance", "/finanzen", ".fin-tabs"],
+    ["waitlist", "/warteliste", ".card"],
+    ["groups", "/gruppen", ".card"],
+    ["export", "/einstellungen/export", ".card"],
+  ]) {
+    await A.go(hash);
+    await a.locator(wait).first().waitFor();
+    await shot(A, `a-${name}`);
+  }
+  await A.go("/rechnungen");
+  await a.getByRole("link", { name: String(numberB) }).waitFor();
+  step("A: calendar, finance, waitlist, groups, and export pages verified");
 
   // ---- A: lock and unlock ----
   await expecting("locked", async () => {

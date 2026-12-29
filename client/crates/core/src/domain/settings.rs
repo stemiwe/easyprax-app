@@ -13,7 +13,11 @@ use crate::util::{now_iso, sort_key, Money, Units};
 
 // ---- session fields ------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn default_field_type() -> String {
+    "text".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SessionField {
     pub(crate) label: String,
@@ -27,6 +31,26 @@ pub(crate) struct SessionField {
     /// "Zeilen": height of this field's text editor in the session form (default 12 when unset; 3 to 60).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) rows: Option<u32>,
+    /// Input type: `"text"` (default) or `"select"` (Select2-like multi/tag picker).
+    #[serde(default = "default_field_type")]
+    pub(crate) field_type: String,
+    /// Predefined choices for `field_type == "select"`.
+    #[serde(default)]
+    pub(crate) options: Vec<String>,
+}
+
+impl Default for SessionField {
+    fn default() -> Self {
+        Self {
+            label: String::new(),
+            position: 0,
+            public: false,
+            required: false,
+            rows: None,
+            field_type: default_field_type(),
+            options: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +77,11 @@ pub(crate) struct SessionKind {
     /// A Ausfallhonorar; Stefan 2026-12-08: the invoice has no own "Art" any more). Empty in older records: read
     /// through [`SessionKind::invoice_kind`], which guesses it from the name as before.
     pub(crate) invoice_kind: String,
+    /// VAT rate in tenths of a percent (`0..=990`, default `0` = VAT-exempt).
+    pub(crate) vat_rate: u32,
+    /// Optional default fee for invoices of this session kind (`None` = use client/duration/practice fee).
+    #[serde(default)]
+    pub(crate) fee: Option<Money>,
 }
 
 impl SessionKind {
@@ -77,6 +106,8 @@ impl Default for SessionKind {
             invoice_text: String::new(),
             invoice_diagnosis: false,
             invoice_kind: String::new(),
+            vat_rate: 0,
+            fee: None,
         }
     }
 }
@@ -97,7 +128,11 @@ pub(crate) struct SessionDuration {
 pub(crate) fn fields(ctx: &Ctx) -> Result<Vec<(String, SessionField)>> {
     let mut all = Vec::new();
     for (id, f) in ctx.store.list(SESSION_FIELD)? {
-        all.push((id, load::<SessionField>(f)?));
+        let mut field = load::<SessionField>(f)?;
+        if field.field_type.trim().is_empty() {
+            field.field_type = default_field_type();
+        }
+        all.push((id, field));
     }
     all.sort_by(|a, b| (a.1.position, &a.0).cmp(&(b.1.position, &b.0)));
     Ok(all)
@@ -216,7 +251,14 @@ pub(crate) fn save_field(ctx: &Ctx, id: Option<&str>, patch: &Map<String, Value>
         Some(f) => load(f.clone())?,
         None => SessionField { label: String::new(), position: fields(ctx)?.len() as u32 + 1, ..SessionField::default() },
     };
-    let mut next: SessionField = patched(&base, patch, &[])?;
+    let mut patch = patch.clone();
+    if patch.get("options").is_some_and(Value::is_null) {
+        patch.insert("options".into(), json!([]));
+    }
+    if patch.get("field_type").is_some_and(Value::is_null) {
+        patch.insert("field_type".into(), json!("text"));
+    }
+    let mut next: SessionField = patched(&base, &patch, &[])?;
     // `rows` is skipped when unset, so `patched` (which only takes keys the record already has) never sees it.
     if let Some(v) = patch.get("rows") {
         next.rows = match v {
@@ -234,6 +276,30 @@ pub(crate) fn save_field(ctx: &Ctx, id: Option<&str>, patch: &Map<String, Value>
     if next.rows.is_some_and(|r| !(3..=60).contains(&r)) {
         return invalid("Die Zeilenzahl muss zwischen 3 und 60 liegen.");
     }
+    next.field_type = next.field_type.trim().to_string();
+    if next.field_type.is_empty() {
+        next.field_type = default_field_type();
+    }
+    if !matches!(next.field_type.as_str(), "text" | "select") {
+        return invalid("Feldtyp: bitte Text oder Auswahl wählen.");
+    }
+    let mut cleaned_options = Vec::new();
+    for opt in next.options {
+        let opt = opt.trim().to_string();
+        if opt.is_empty() {
+            continue;
+        }
+        if opt.chars().count() > 100 {
+            return invalid("Auswahloptionen: höchstens 100 Zeichen pro Eintrag.");
+        }
+        if !cleaned_options.contains(&opt) {
+            cleaned_options.push(opt);
+        }
+    }
+    if cleaned_options.len() > 200 {
+        return invalid("Auswahloptionen: höchstens 200 Einträge.");
+    }
+    next.options = if next.field_type == "text" { Vec::new() } else { cleaned_options };
     let id = id.map(str::to_string).unwrap_or_else(new_id);
     store_diff(ctx, SESSION_FIELD, &id, stored.as_ref(), &next)?;
     out(&id, &next)
@@ -249,7 +315,11 @@ pub(crate) fn save_kind(ctx: &Ctx, id: Option<&str>, patch: &Map<String, Value>)
         Some((_, k)) => k.clone(),
         None => SessionKind { position: all.len() as u32 + 1, ..SessionKind::default() },
     };
-    let mut next: SessionKind = patched(&base, patch, &[])?;
+    let mut patch = patch.clone();
+    if patch.get("fee").and_then(Value::as_str).is_some_and(|s| s.trim().is_empty()) {
+        patch.insert("fee".into(), Value::Null);
+    }
+    let mut next: SessionKind = patched(&base, &patch, &[])?;
     // The name is the "Dienstleistung" printed on the invoice: several lines allowed (Stefan 2026-12-07).
     next.name = next.name.lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim().to_string();
     if next.name.is_empty() {
@@ -276,6 +346,12 @@ pub(crate) fn save_kind(ctx: &Ctx, id: Option<&str>, patch: &Map<String, Value>)
     check_variables(&[&next.invoice_text], &NAMES, false)?;
     if !matches!(next.invoice_kind.as_str(), "" | "T" | "E" | "A") {
         return invalid("Abrechnung als: Psychotherapie, Erstgespräch oder Ausfallhonorar.");
+    }
+    if next.vat_rate > 990 {
+        return invalid("USt-Satz: 0 bis 99 %.");
+    }
+    if next.fee.is_some_and(|f| f.0 < 0) {
+        return invalid("Honorar: bitte einen Betrag ab 0 eingeben (oder leer lassen).");
     }
     next.invoice_kind = next.invoice_kind();
     let id = id.map(str::to_string).unwrap_or_else(new_id);

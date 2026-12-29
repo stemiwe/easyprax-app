@@ -25,7 +25,10 @@
 
   const failed = $derived(mails.filter((m) => !m.ok).length);
   const shown = $derived(onlyFailed ? mails.filter((m) => !m.ok) : mails);
-  const KINDS: Record<string, string> = { rechnung: "Rechnung", test: "Testmail", info: "Informationen" };
+  const KINDS: Record<string, string> = {
+    rechnung: "Rechnung", reminder: "Mahnung", test: "Testmail", info: "Informationen",
+    invite: "Termineinladung", remind: "Terminerinnerung", cancel: "Terminabsage", video: "Videolink",
+  };
 </script>
 
 {#if error}<p class="msg error" role="alert">{error}</p>{/if}

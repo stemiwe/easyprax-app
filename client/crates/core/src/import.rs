@@ -652,7 +652,7 @@ fn check(ctx: &Ctx, args: &ImportArgs) -> Result<Preview> {
                         key_field = "kuerzel";
                     }
                     Some([_, _, ..]) => {
-                        row.errors.push(format!("Kürzel „{k}“ haben mehrere Akten (Kürzel in den Akten eindeutig machen): übersprungen"));
+                        row.errors.push(format!("Kürzel „{k}“ haben mehrere Klient:innen (Kürzel eindeutig machen): übersprungen"));
                         row.flag("kuerzel");
                     }
                     // Not found: the name may still find the record (and the row then sets its Kürzel).
@@ -666,11 +666,11 @@ fn check(ctx: &Ctx, args: &ImportArgs) -> Result<Preview> {
                     (true, [id]) => {
                         target = Some(id.clone());
                         if let Some(k) = &kuerzel {
-                            row.warnings.push(format!("Kürzel „{k}“ nicht gefunden: Akte über den Namen erkannt, das Kürzel wird übernommen"));
+                            row.warnings.push(format!("Kürzel „{k}“ nicht gefunden: Person über den Namen erkannt, das Kürzel wird übernommen"));
                             row.flag("kuerzel");
                         }
                     }
-                    (true, _) => row.errors.push("mehrere Akten mit diesem Namen: übersprungen".into()),
+                    (true, _) => row.errors.push("mehrere Personen mit diesem Namen: übersprungen".into()),
                     (false, _) => row.errors.push("gibt es schon (gleicher Vor- und Nachname): übersprungen".into()),
                 }
                 if target.is_none() {
@@ -724,7 +724,7 @@ fn check(ctx: &Ctx, args: &ImportArgs) -> Result<Preview> {
                         patch.insert("client_id".into(), json!(id));
                     }
                     Some([_, _, ..]) => row.errors.push(match by {
-                        MatchBy::Kuerzel => format!("Kürzel „{name}“ haben mehrere Klient:innen (Kürzel in den Akten eindeutig machen)"),
+                        MatchBy::Kuerzel => format!("Kürzel „{name}“ haben mehrere Klient:innen (Kürzel eindeutig machen)"),
                         _ => format!("Klient:in „{name}“ ist mehrdeutig"),
                     }),
                     _ => row.errors.push(format!("Klient:in „{name}“ nicht gefunden (zuerst die Klient:innen importieren)")),
@@ -871,7 +871,7 @@ fn check(ctx: &Ctx, args: &ImportArgs) -> Result<Preview> {
                         }
                         // Not found: the day may still find it (fallback as without a Nr. column).
                         None if !date.is_empty() => {
-                            row.warnings.push(format!("Nr. {n} gibt es bei dieser Akte nicht: Sitzung über das Datum gesucht"));
+                            row.warnings.push(format!("Nr. {n} gibt es bei dieser Person nicht: Sitzung über das Datum gesucht"));
                             row.flag("nr");
                         }
                         None => {}

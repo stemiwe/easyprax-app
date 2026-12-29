@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { BlobRef, Client, MailTemplate } from "../lib/api";
+  import type { BlobRef, Client, ClientField, MailTemplate } from "../lib/api";
   import { ask } from "../lib/confirm.svelte";
   import { formatDate, formatMoney, isEmail, parseMoney, today } from "../lib/format";
   import { go, href } from "../lib/router.svelte";
@@ -18,6 +18,8 @@
   let error = $state("");
   let errors = $state<Record<string, string>>({});
   let templates = $state<MailTemplate[]>([]);
+  let clientFields = $state<ClientField[]>([]);
+  let customFields = $state<Record<string, string>>({});
   let name = $state("");
   let fee = $state("");
   let birthInvalid = $state(false);
@@ -64,8 +66,11 @@
 
   async function loadAll(): Promise<void> {
     try {
-      templates = await list("mail_template");
-      others = (await list("client")).map((x) => ({ id: x.id, kuerzel: x.kuerzel, name: x.full_name ?? `${x.first_name} ${x.last_name}` }));
+      const [tpls, allClients, cFields] = await Promise.all([list("mail_template"), list("client"), list("client_field")]);
+      templates = tpls;
+      clientFields = cFields;
+      others = allClients.map((x) => ({ id: x.id, kuerzel: x.kuerzel, name: x.full_name ?? `${x.first_name} ${x.last_name}` }));
+      const initCustom: Record<string, string> = Object.fromEntries(cFields.map((f) => [f.id, ""]));
       if (id) {
         const x = await load("client", id);
         name = x.full_name ?? `${x.first_name} ${x.last_name}`;
@@ -81,6 +86,9 @@
         };
         storedSvnr = x.svnr;
         medical = x.medical_files ?? [];
+        customFields = { ...initCustom, ...(x.custom_fields ?? {}) };
+      } else {
+        customFields = initCustom;
       }
     } catch (e) {
       error = errorText(e);
@@ -109,6 +117,7 @@
     return {
       ...c, kuerzel: c.kuerzel.trim(), comment: c.comment.trim(), first_name: c.first_name.trim(), last_name: c.last_name.trim(), email: c.email.trim(), diagnosis: icd.value, fee: amount,
       birth_date: c.birth_date || null, mail_template_id: c.mail_template_id || null, medical_files: medical,
+      custom_fields: Object.fromEntries(Object.entries(customFields).filter(([, v]) => v.trim())),
     };
   }
 
@@ -130,11 +139,11 @@
   }
 
   async function del(): Promise<void> {
-    if (!(await ask(term(`Akte von ${name} mit allen Sitzungen wirklich löschen? Das lässt sich nicht rückgängig machen.`), "Löschen", true))) return;
+    if (!(await ask(term(`Eintrag von ${name} mit allen Sitzungen wirklich löschen? Das lässt sich nicht rückgängig machen.`), "Löschen", true))) return;
     busy = true; error = "";
     try {
       await remove("client", id);
-      toast("Die Akte wurde gelöscht.");
+      toast(`${term("Klient:in")} wurde gelöscht.`);
       go("/klienten");
     } catch (e) {
       error = errorText(e);
@@ -193,7 +202,7 @@
           onclick={() => (medical = medical.filter((x) => x.id !== f.id))}>entfernen</button></li>{/each}</ul>{/if}
         <label class="btn small secondary medbtn" class:busy={medicalBusy}>+ Datei hochladen
           <input bind:this={medicalInput} type="file" multiple class="sr-only" disabled={medicalBusy} onchange={(e) => addMedical(e.currentTarget.files)}></label>
-        <small class="muted help"><ul><li>Verschlüsselt gespeichert, getrennt von den übrigen Dateien der Akte.</li><li>Fotos über 500 KB werden verkleinert (höchstens 2400 Pixel, JPEG).</li></ul></small></div>
+        <small class="muted help"><ul><li>Verschlüsselt gespeichert, getrennt von den übrigen Dateien.</li><li>Fotos über 500 KB werden verkleinert (höchstens 2400 Pixel, JPEG).</li></ul></small></div>
       <Field label="Ärztliche Bestätigung gesehen" check help="Wenn die Bestätigung vorgelegt, aber nicht hochgeladen wurde."><input id="c-medseen" type="checkbox" bind:checked={c.medical_seen}></Field>
     </fieldset>
     <fieldset><legend>E-Mail</legend>
@@ -218,12 +227,25 @@
       <Field label="Passwort für Rechnungen" id="c-pw" help={["Leer = aus der Vorlage (Rechnungseinstellungen), sonst zufällig.", term("Der Klientin / dem Klienten persönlich mitteilen.")]}>
         <input id="c-pw" type="text" bind:value={c.invoice_password} maxlength="100" autocomplete="off" autocapitalize="off"></Field>
     </fieldset>
+    {#if clientFields.length}
+      <fieldset><legend>Zusatzfelder</legend>
+        {#each clientFields as f (f.id)}
+          <Field label={f.label} id="c-cf-{f.id}">
+            {#if f.multiline}
+              <textarea id="c-cf-{f.id}" rows="3" bind:value={customFields[f.id]} maxlength="10000"></textarea>
+            {:else}
+              <input id="c-cf-{f.id}" type="text" bind:value={customFields[f.id]} maxlength="10000" autocomplete="off">
+            {/if}
+          </Field>
+        {/each}
+      </fieldset>
+    {/if}
     <fieldset><legend>Kommentar</legend>
       <Field label="Kommentar" id="c-comment" error={errors.comment} help={["Nur intern.", term("Symbol in der Liste der Klient:innen; Text beim Darüberfahren.")]}>
         <textarea id="c-comment" rows="3" bind:value={c.comment} maxlength="2000"></textarea></Field>
     </fieldset>
     <fieldset><legend>{term("Informationen für Klient:in")}</legend>
-      <Field label="Informationen" id="c-info" error={errors.client_info} help={[term("Freier Text für die Klientin / den Klienten (z. B. Absageregeln, Notfallnummern)."), "In der Akte als passwortgeschützte ZIP-Datei per E-Mail senden.", "Passwort wie für Rechnungen."]}>
+      <Field label="Informationen" id="c-info" error={errors.client_info} help={[term("Freier Text für die Klientin / den Klienten (z. B. Absageregeln, Notfallnummern)."), "In der Übersicht als passwortgeschützte ZIP-Datei per E-Mail senden.", "Passwort wie für Rechnungen."]}>
         <textarea id="c-info" rows="6" bind:value={c.client_info} maxlength="20000"></textarea></Field>
     </fieldset>
     <div class="actions"><button class="btn" class:busy disabled={busy}>Speichern</button> <a href={href(backTo)} class="muted">Abbrechen</a></div>

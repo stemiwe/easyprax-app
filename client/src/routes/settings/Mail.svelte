@@ -17,11 +17,40 @@
   let testTo = $state(p.sender_email);
   let busy = $state("");
   let error = $state("");
+  let detectHint = $state("");
   let errors = $state<Record<string, string>>({});
 
   function security(next: Practice["smtp_security"]): void {
     f.smtp_security = next;
     if (f.smtp_port === 587 || f.smtp_port === 465 || !f.smtp_port) f.smtp_port = next === "tls" ? 465 : 587;
+  }
+
+  async function detectSmtp(silent = false): Promise<void> {
+    if (busy) return;
+    const addr = f.sender_email.trim();
+    if (!isEmail(addr)) {
+      if (!silent) error = "Bitte zuerst eine gültige Absender-Adresse eingeben.";
+      return;
+    }
+    busy = "detect"; error = ""; detectHint = "";
+    try {
+      const res = await core("smtp_detect", { email: addr });
+      if (res.found) {
+        f.smtp_host = res.host;
+        f.smtp_port = res.port;
+        f.smtp_security = res.security;
+        if (!f.smtp_user.trim()) f.smtp_user = res.user || addr;
+        detectHint = res.hint || "";
+        toast(`SMTP-Einstellungen erkannt (${res.provider || res.host}: ${res.host}, Port ${res.port}).`);
+      } else if (!silent) {
+        detectHint = res.hint;
+        toast(res.hint || "Keine automatischen SMTP-Einstellungen gefunden.", "error");
+      }
+    } catch (err) {
+      if (!silent) error = errorText(err);
+    } finally {
+      busy = "";
+    }
   }
 
   async function submit(ev: SubmitEvent): Promise<void> {
@@ -72,7 +101,14 @@
 <form class="card form" onsubmit={submit} novalidate>
   <fieldset><legend>Absender</legend>
   <Field label="Absender-Name" id="m-name"><input id="m-name" type="text" bind:value={f.sender_name} maxlength="200" autocomplete="off"></Field>
-  <Field label="Absender-Adresse" id="m-from" error={errors.sender_email}><input id="m-from" type="email" bind:value={f.sender_email} autocomplete="off" autocapitalize="off"></Field>
+  <Field label="Absender-Adresse" id="m-from" error={errors.sender_email}>
+    <div class="detect-row">
+      <input id="m-from" type="email" bind:value={f.sender_email} autocomplete="off" autocapitalize="off"
+        onblur={() => { if (!f.smtp_host.trim() && isEmail(f.sender_email.trim())) void detectSmtp(true); }}>
+      <button type="button" class="btn small secondary" class:busy={busy === "detect"} disabled={!!busy || !isEmail(f.sender_email.trim())} onclick={() => detectSmtp(false)}>SMTP erkennen</button>
+    </div>
+  </Field>
+  {#if detectHint}<p class="msg warning" role="note">{detectHint}</p>{/if}
   </fieldset>
   <fieldset><legend>Mailserver</legend>
   <div class="inline-fields">
@@ -104,3 +140,8 @@
   </fieldset>
   <div class="actions"><button class="btn secondary" class:busy={busy === "test"} disabled={!!busy}>Testmail senden</button></div>
 </form>
+
+<style>
+  .detect-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .detect-row input { flex: 1 1 220px; }
+</style>

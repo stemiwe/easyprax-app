@@ -35,6 +35,9 @@
 #set page(
   paper: "a4",
   margin: (top: d.margin_top * 1mm + 6pt, right: 20mm + 6pt, bottom: d.margin_bottom * 1mm + 6pt, left: 22mm + 6pt),
+  background: if d.at("letterhead_image", default: none) != none {
+    image(d.letterhead_image, width: 100%, height: 100%)
+  },
 )
 #set text(
   font: d.font, size: 10pt * s, fill: ink, lang: "de", region: "AT", hyphenate: false,
@@ -65,28 +68,57 @@
 #block(grid(columns: (1fr, auto), column-gutter: 6mm,
   text(weight: "bold", d.title + " Nr. " + d.number), align(right, text(weight: "bold", d.date))))
 #block(above: 2.5mm * s, line(length: 100%, stroke: rule))
+#if d.at("storno_ref", default: none) != none {
+  block(above: 2.5mm * s, text(size: 9.5pt * s, fill: grey, d.storno_ref))
+}
+#if d.at("cancel_reason", default: none) != none {
+  block(above: 1.5mm * s, text(size: 9.5pt * s, fill: grey, "Grund: " + d.cancel_reason))
+}
 
 #v(10mm * s)
 #block(lh(1.45, text(fill: grey, "Empfänger:in:") + linebreak() + lines(d.recipient)))
 
 #v(14mm * s)
-#table(
-  columns: (93.1pt * s, 104.8pt * s, 1fr, auto),
-  stroke: none,
-  align: (left + top, left + top, left + top, right + top),
-  // the 1px borders of the HTML table take part in the row heights
-  inset: (x, y) => (
-    left: 0pt,
-    right: if x < 3 { 3mm * s } else { 0pt },
-    top: if y == 0 { 2mm * s } else if y == 2 { 2.5mm * s + 0.75pt } else { 2.5mm * s },
-    bottom: if y == 0 { 2mm * s + 0.75pt } else { 2.5mm * s },
-  ),
-  table.header(..("Datum", "Dauer", "Dienstleistung", "Kosten").map(t => text(weight: "bold", t))),
-  table.hline(stroke: rule),
-  d.service_date, lines(d.duration), lines(d.service), "€ " + d.amount,
-  table.hline(stroke: rule),
-  [], [], text(weight: "bold", "Gesamtbetrag"), text(weight: "bold", "€ " + d.amount),
-)
+#let has_vat = d.at("has_vat", default: false)
+#if has_vat {
+  table(
+    columns: (93.1pt * s, 104.8pt * s, 1fr, auto),
+    stroke: none,
+    align: (left + top, left + top, left + top, right + top),
+    inset: (x, y) => (
+      left: 0pt,
+      right: if x < 3 { 3mm * s } else { 0pt },
+      top: if y == 0 { 2mm * s } else if y == 2 { 2.5mm * s + 0.75pt } else if y == 3 { 0.8mm * s } else if y == 4 { 2mm * s } else { 2.5mm * s },
+      bottom: if y == 0 { 2mm * s + 0.75pt } else if y == 2 or y == 3 { 1mm * s } else { 2.5mm * s },
+    ),
+    table.header(..("Datum", "Dauer", "Dienstleistung", "Kosten").map(t => text(weight: "bold", t))),
+    table.hline(stroke: rule),
+    d.service_date, lines(d.duration), lines(d.service), d.net_amount,
+    table.hline(stroke: rule),
+    [], [], "Nettobetrag", d.net_amount,
+    [], [], "zuzüglich " + d.vat_rate_label + " % USt", d.vat_amount,
+    table.hline(stroke: 0.5pt + grey),
+    [], [], text(weight: "bold", "Gesamtbetrag (Brutto)"), text(weight: "bold", d.amount),
+  )
+} else {
+  table(
+    columns: (93.1pt * s, 104.8pt * s, 1fr, auto),
+    stroke: none,
+    align: (left + top, left + top, left + top, right + top),
+    // the 1px borders of the HTML table take part in the row heights
+    inset: (x, y) => (
+      left: 0pt,
+      right: if x < 3 { 3mm * s } else { 0pt },
+      top: if y == 0 { 2mm * s } else if y == 2 { 2.5mm * s + 0.75pt } else { 2.5mm * s },
+      bottom: if y == 0 { 2mm * s + 0.75pt } else { 2.5mm * s },
+    ),
+    table.header(..("Datum", "Dauer", "Dienstleistung", "Kosten").map(t => text(weight: "bold", t))),
+    table.hline(stroke: rule),
+    d.service_date, lines(d.duration), lines(d.service), d.amount,
+    table.hline(stroke: rule),
+    [], [], text(weight: "bold", "Gesamtbetrag"), text(weight: "bold", d.amount),
+  )
+}
 
 #v(10mm * s)
 #block(lh(1.5, {
@@ -109,6 +141,9 @@
 
 #v(8mm * s)
 #block(lh(1.5, {
+  if d.at("storno_notice", default: none) != none {
+    par(d.storno_notice)
+  }
   if d.pay_text.len() > 0 {
     par(rich(d.pay_text))
   }
@@ -120,6 +155,9 @@
     } else {
       rows
     }
+  }
+  if d.at("due_date_text", default: none) != none {
+    par(rich(d.due_date_text))
   }
   if d.no_cash_register_receipt {
     block(above: 8pt * s, below: 10pt * s, text(size: 8pt * s, fill: rgb("#666666"), "Kein Registrierkassenbeleg."))

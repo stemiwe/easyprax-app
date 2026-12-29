@@ -7,10 +7,11 @@
 //! addresses.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use easyprax_proto::{
@@ -35,7 +36,11 @@ CREATE TABLE IF NOT EXISTS practices (
     wrap_rk BLOB NOT NULL,
     key_ring BLOB,
     head_seq INTEGER NOT NULL DEFAULT 0,
-    bytes_used INTEGER NOT NULL DEFAULT 0
+    bytes_used INTEGER NOT NULL DEFAULT 0,
+    suspended_at INTEGER,
+    compacted_before INTEGER NOT NULL DEFAULT 0,
+    video_enabled INTEGER NOT NULL DEFAULT 1,
+    label TEXT NOT NULL DEFAULT ''
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS registry (
     practice_id BLOB NOT NULL,
@@ -82,6 +87,13 @@ CREATE TABLE IF NOT EXISTS changes (
     PRIMARY KEY (practice_id, seq)
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS changes_device ON changes (practice_id, device_id, device_seq);
+-- highest device_seq ever accepted per device, preserved across compaction
+CREATE TABLE IF NOT EXISTS device_seqs (
+    practice_id BLOB NOT NULL,
+    device_id BLOB NOT NULL,
+    last_seq INTEGER NOT NULL,
+    PRIMARY KEY (practice_id, device_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS blobs (
     practice_id BLOB NOT NULL,
     id BLOB NOT NULL,
@@ -108,7 +120,8 @@ CREATE TABLE IF NOT EXISTS access_codes (
     hash BLOB PRIMARY KEY,       -- codes::access_code_hash
     created_at INTEGER NOT NULL,
     used_at INTEGER,             -- NULL: unused
-    practice_id BLOB             -- the practice it created
+    practice_id BLOB,            -- the practice it created
+    video_enabled INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 ";
 
@@ -123,10 +136,89 @@ pub struct AccessCode {
     pub used_at: Option<u64>,
     /// The practice the code created.
     pub practice_id: Option<PracticeId>,
+    /// Whether practices created with this code start with video meetings enabled.
+    pub video_enabled: bool,
+}
+
+/// One practice as `list-practices` shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PracticeInfo {
+    /// Practice UUID.
+    pub practice_id: PracticeId,
+    /// Unix seconds when created.
+    pub created_at: u64,
+    /// Count of active devices in the practice's registry.
+    pub devices: u64,
+    /// Storage accounted to the practice in bytes.
+    pub used_bytes: u64,
+    /// Latest server sequence number.
+    pub head_seq: u64,
+    /// Unix seconds when suspended; `None` if active.
+    pub suspended_at: Option<u64>,
+    /// Whether the practice may register/rotate video meeting keys (`PUT /v1/meet-key`).
+    pub video_enabled: bool,
+    /// Whether a video meeting public key is currently stored in `meet_keys`.
+    pub has_meet_key: bool,
+    /// Optional operator note (never sent to clients).
+    pub label: String,
+}
+
+/// Idempotently adds columns introduced after initial release to `practices` and `access_codes`,
+/// and creates `device_seqs`.
+fn migrate_schema(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn.prepare("PRAGMA table_info(practices)").map_err(|e| e.to_string())?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    if !cols.is_empty() {
+        if !cols.iter().any(|c| c == "suspended_at") {
+            conn.execute_batch("ALTER TABLE practices ADD COLUMN suspended_at INTEGER;").map_err(|e| e.to_string())?;
+        }
+        if !cols.iter().any(|c| c == "compacted_before") {
+            conn.execute_batch("ALTER TABLE practices ADD COLUMN compacted_before INTEGER NOT NULL DEFAULT 0;")
+                .map_err(|e| e.to_string())?;
+        }
+        if !cols.iter().any(|c| c == "video_enabled") {
+            // Existing practices default to enabled so nothing breaks on upgrade.
+            conn.execute_batch("ALTER TABLE practices ADD COLUMN video_enabled INTEGER NOT NULL DEFAULT 1;")
+                .map_err(|e| e.to_string())?;
+        }
+        if !cols.iter().any(|c| c == "label") {
+            conn.execute_batch("ALTER TABLE practices ADD COLUMN label TEXT NOT NULL DEFAULT '';")
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    let mut code_stmt = conn.prepare("PRAGMA table_info(access_codes)").map_err(|e| e.to_string())?;
+    let code_cols: Vec<String> = code_stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    if !code_cols.is_empty() && !code_cols.iter().any(|c| c == "video_enabled") {
+        conn.execute_batch("ALTER TABLE access_codes ADD COLUMN video_enabled INTEGER NOT NULL DEFAULT 0;")
+            .map_err(|e| e.to_string())?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS device_seqs (
+             practice_id BLOB NOT NULL,
+             device_id BLOB NOT NULL,
+             last_seq INTEGER NOT NULL,
+             PRIMARY KEY (practice_id, device_id)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS meet_keys (
+             practice_id BLOB PRIMARY KEY,
+             public_key BLOB NOT NULL,
+             updated_at INTEGER NOT NULL
+         ) WITHOUT ROWID;",
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Opens `sync.db` for the admin commands: waits for a running server's write lock, adds the
-/// access-code table if missing, changes nothing else.
+/// access-code table and any missing practice columns, changes nothing else.
 pub(crate) fn open_admin(dir: &Path) -> Result<Connection, String> {
     let path = dir.join("sync.db");
     if !path.exists() {
@@ -135,16 +227,125 @@ pub(crate) fn open_admin(dir: &Path) -> Result<Connection, String> {
     let conn = Connection::open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     conn.busy_timeout(std::time::Duration::from_secs(10)).map_err(|e| e.to_string())?;
     conn.execute_batch(ACCESS_CODES_SCHEMA).map_err(|e| e.to_string())?;
+    migrate_schema(&conn)?;
     Ok(conn)
 }
 
-pub(crate) fn new_access_codes(conn: &Connection, count: usize, now: u64) -> Result<Vec<String>, String> {
+pub(crate) fn list_practices(conn: &Connection) -> Result<Vec<PracticeInfo>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.id, p.created_at, p.bytes_used, p.head_seq, p.suspended_at, p.video_enabled, p.label,
+                    EXISTS(SELECT 1 FROM meet_keys mk WHERE mk.practice_id = p.id)
+             FROM practices p ORDER BY p.created_at, p.id",
+        )
+        .map_err(|e| e.to_string())?;
+    type PracticeRow = (PracticeId, u64, u64, u64, Option<u64>, bool, String, bool);
+    let rows: Vec<PracticeRow> = stmt
+        .query_map([], |r| {
+            let raw: [u8; 16] = r.get(0)?;
+            Ok((
+                PracticeId::from_bytes(raw),
+                r.get::<_, i64>(1)?.max(0) as u64,
+                r.get::<_, i64>(2)?.max(0) as u64,
+                r.get::<_, i64>(3)?.max(0) as u64,
+                r.get::<_, Option<i64>>(4)?.map(|t| t.max(0) as u64),
+                r.get::<_, i64>(5)? != 0,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)? != 0,
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let mut reg_stmt = conn
+        .prepare("SELECT entry FROM registry WHERE practice_id = ?1 ORDER BY seq")
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (practice_id, created_at, used_bytes, head_seq, suspended_at, video_enabled, label, has_meet_key) in rows {
+        let entries: Vec<RegistryEntry> = reg_stmt
+            .query_map(params![practice_id.as_bytes()], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter_map(|s| serde_json::from_str(&s).ok())
+            .collect();
+        let devices = match entries.split_first() {
+            Some((first, rest)) => match RegistryState::from_founding(first, practice_id, &FoundingPin::Unpinned) {
+                Ok(mut state) => {
+                    for e in rest {
+                        let _ = state.apply(e);
+                    }
+                    state.active().count() as u64
+                }
+                Err(_) => 0,
+            },
+            None => 0,
+        };
+        out.push(PracticeInfo { practice_id, created_at, devices, used_bytes, head_seq, suspended_at, video_enabled, has_meet_key, label });
+    }
+    Ok(out)
+}
+
+pub(crate) fn set_video_enabled(conn: &Connection, practice_id: PracticeId, enabled: bool) -> Result<(), String> {
+    let changed = conn
+        .execute("UPDATE practices SET video_enabled = ?1 WHERE id = ?2", params![i64::from(enabled), practice_id.as_bytes()])
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err(format!("no such practice: {practice_id}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn set_practice_label(conn: &Connection, practice_id: PracticeId, label: &str) -> Result<(), String> {
+    let clean: String = label
+        .chars()
+        .map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(200)
+        .collect();
+    let changed = conn
+        .execute("UPDATE practices SET label = ?1 WHERE id = ?2", params![clean, practice_id.as_bytes()])
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err(format!("no such practice: {practice_id}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn suspend_practice(conn: &Connection, practice_id: PracticeId, now: u64) -> Result<(), String> {
+    let changed = conn
+        .execute("UPDATE practices SET suspended_at = ?1 WHERE id = ?2", params![db_int(now), practice_id.as_bytes()])
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err(format!("no such practice: {practice_id}"));
+    }
+    conn.execute("DELETE FROM pairings WHERE practice_id = ?1", params![practice_id.as_bytes()])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn resume_practice(conn: &Connection, practice_id: PracticeId) -> Result<(), String> {
+    let changed = conn
+        .execute("UPDATE practices SET suspended_at = NULL WHERE id = ?1", params![practice_id.as_bytes()])
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err(format!("no such practice: {practice_id}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn new_access_codes(conn: &Connection, count: usize, now: u64, video_enabled: bool) -> Result<Vec<String>, String> {
     let mut codes = Vec::with_capacity(count);
-    let mut stmt = conn.prepare("INSERT INTO access_codes (hash, created_at) VALUES (?1, ?2)").map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare("INSERT INTO access_codes (hash, created_at, video_enabled) VALUES (?1, ?2, ?3)")
+        .map_err(|e| e.to_string())?;
     for _ in 0..count {
         let code = codes::new_access_code();
         let hash = codes::access_code_hash(&code).map_err(|e| e.to_string())?;
-        stmt.execute(params![hash, db_int(now)]).map_err(|e| e.to_string())?;
+        stmt.execute(params![hash, db_int(now), i64::from(video_enabled)]).map_err(|e| e.to_string())?;
         codes.push(code.to_string());
     }
     Ok(codes)
@@ -152,7 +353,7 @@ pub(crate) fn new_access_codes(conn: &Connection, count: usize, now: u64) -> Res
 
 pub(crate) fn list_access_codes(conn: &Connection) -> Result<Vec<AccessCode>, String> {
     let mut stmt = conn
-        .prepare("SELECT hash, created_at, used_at, practice_id FROM access_codes ORDER BY created_at, hash")
+        .prepare("SELECT hash, created_at, used_at, practice_id, video_enabled FROM access_codes ORDER BY created_at, hash")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |r| {
@@ -163,6 +364,7 @@ pub(crate) fn list_access_codes(conn: &Connection) -> Result<Vec<AccessCode>, St
                 created_at: r.get::<_, i64>(1)?.max(0) as u64,
                 used_at: r.get::<_, Option<i64>>(2)?.map(|t| t.max(0) as u64),
                 practice_id: practice.and_then(|p| <[u8; 16]>::try_from(p.as_slice()).ok()).map(PracticeId::from_bytes),
+                video_enabled: r.get::<_, i64>(4)? != 0,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -279,6 +481,25 @@ impl BlobStore {
             },
         }
     }
+
+    /// Deletes a blob's bytes; missing files are ignored.
+    fn delete(&mut self, practice_id: PracticeId, id: BlobId) {
+        match self {
+            BlobStore::Memory(map) => {
+                map.remove(&(practice_id, id));
+            }
+            BlobStore::Dir(dir) => {
+                let _ = fs::remove_file(blob_path(dir, practice_id, id));
+            }
+        }
+    }
+
+    fn dir(&self) -> Option<&Path> {
+        match self {
+            BlobStore::Dir(dir) => Some(dir.as_path()),
+            BlobStore::Memory(_) => None,
+        }
+    }
 }
 
 pub(crate) struct Store {
@@ -287,6 +508,12 @@ pub(crate) struct Store {
     registries: HashMap<PracticeId, RegistryState>,
     blobs: BlobStore,
     limits: Limits,
+    /// Cached available disk bytes on `data_dir` (refreshed at most every 5 seconds).
+    disk_avail_cache: Option<(Instant, u64)>,
+}
+
+fn quota(message: &str) -> ApiError {
+    ApiError::new(ErrorCode::Quota, message)
 }
 
 fn forbidden(message: &str) -> ApiError {
@@ -354,6 +581,19 @@ fn blob_path(dir: &Path, practice_id: PracticeId, id: BlobId) -> PathBuf {
     dir.join(hex(practice_id.as_bytes())).join(hex(&name))
 }
 
+fn sweep_blob_temps(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        let path = entry.path();
+        if ft.is_dir() {
+            sweep_blob_temps(&path);
+        } else if ft.is_file() && entry.file_name().to_str().is_some_and(|n| n.contains(".tmp-")) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 impl Store {
     /// Opens (and creates) the database and blob directory under `data_dir`; `None` keeps
     /// everything in memory.
@@ -362,6 +602,7 @@ impl Store {
             Some(dir) => {
                 let blob_dir = dir.join("blobs");
                 fs::create_dir_all(&blob_dir).map_err(|e| format!("cannot create {}: {e}", blob_dir.display()))?;
+                sweep_blob_temps(&blob_dir);
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -382,7 +623,39 @@ impl Store {
         conn.execute_batch("DROP TABLE IF EXISTS challenges").map_err(|e| e.to_string())?;
         conn.execute_batch(SCHEMA).map_err(|e| format!("cannot create the schema: {e}"))?;
         conn.execute_batch(ACCESS_CODES_SCHEMA).map_err(|e| format!("cannot create the schema: {e}"))?;
-        Ok(Self { conn, registries: HashMap::new(), blobs, limits })
+        migrate_schema(&conn)?;
+        Ok(Self { conn, registries: HashMap::new(), blobs, limits, disk_avail_cache: None })
+    }
+
+    /// Queries available disk space on the blob directory (cached for 5 seconds, zero unsafe).
+    fn available_disk_bytes(&mut self) -> Option<u64> {
+        let dir = self.blobs.dir()?.to_path_buf();
+        let now = Instant::now();
+        if let Some((at, avail)) = self.disk_avail_cache {
+            if now.duration_since(at) < Duration::from_secs(5) {
+                return Some(avail);
+            }
+        }
+        let avail = query_disk_avail(&dir)?;
+        self.disk_avail_cache = Some((now, avail));
+        Some(avail)
+    }
+
+    fn note_disk_written(&mut self, written: u64) {
+        if let Some((_, avail)) = self.disk_avail_cache.as_mut() {
+            *avail = avail.saturating_sub(written);
+        }
+    }
+
+    fn check_not_suspended(&self, practice_id: PracticeId) -> Result<(), ApiError> {
+        let suspended: Option<Option<i64>> = self
+            .conn
+            .query_row("SELECT suspended_at FROM practices WHERE id = ?1", params![practice_id.as_bytes()], |r| r.get(0))
+            .optional()?;
+        if suspended.flatten().is_some() {
+            return Err(forbidden("practice suspended"));
+        }
+        Ok(())
     }
 
     pub(crate) fn conn(&self) -> &Connection {
@@ -439,20 +712,23 @@ impl Store {
         }
         let recovery_pub = state.recovery_public().0;
         let tx = Self::tx(&mut self.conn)?;
-        let code = if require_code {
+        let (code, video_enabled) = if require_code {
             let refused = || forbidden("invalid access code");
             let hash = req.access_code.as_deref().and_then(|c| codes::access_code_hash(c).ok()).ok_or_else(refused)?;
-            let row: Option<Option<Vec<u8>>> = tx
-                .query_row("SELECT practice_id FROM access_codes WHERE hash = ?1", params![hash], |r| r.get(0))
+            let row: Option<(Option<Vec<u8>>, i64)> = tx
+                .query_row("SELECT practice_id, video_enabled FROM access_codes WHERE hash = ?1", params![hash], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
                 .optional()?;
             match row {
                 None => return Err(refused()),
-                Some(Some(used_for)) if used_for == practice_id.as_bytes() => return Err(conflict("the practice exists already")),
-                Some(Some(_)) => return Err(refused()),
-                Some(None) => Some(hash),
+                Some((Some(used_for), _)) if used_for == practice_id.as_bytes() => return Err(conflict("the practice exists already")),
+                Some((Some(_), _)) => return Err(refused()),
+                Some((None, vid)) => (Some(hash), vid != 0),
             }
         } else {
-            None
+            // Open/test mode keeps video enabled by default.
+            (None, true)
         };
         let taken: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM practices WHERE id = ?1 OR recovery_pub = ?2)",
@@ -463,8 +739,8 @@ impl Store {
             return Err(conflict("the practice exists already"));
         }
         tx.execute(
-            "INSERT INTO practices (id, created_at, recovery_pub, wrap_rk) VALUES (?1, ?2, ?3, ?4)",
-            params![practice_id.as_bytes(), db_int(now), recovery_pub, req.wrap_rk],
+            "INSERT INTO practices (id, created_at, recovery_pub, wrap_rk, video_enabled) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![practice_id.as_bytes(), db_int(now), recovery_pub, req.wrap_rk, i64::from(video_enabled)],
         )?;
         let founding = json(&req.founding)?;
         tx.execute(
@@ -670,6 +946,7 @@ impl Store {
 
     pub(crate) fn registry_append(&mut self, auth: &Auth, req: RegistryAppendRequest, now: u64) -> Result<RegistryAppendResponse, ApiError> {
         let practice_id = auth.practice_id;
+        self.check_not_suspended(practice_id)?;
         let mut state = self.registry(practice_id)?;
         if req.entries.len() > MAX_APPEND_ENTRIES || req.wrapped_keys.len() > MAX_APPEND_KEYS {
             return Err(too_large("too many entries or wrapped keys"));
@@ -709,8 +986,8 @@ impl Store {
         }
         // The chain is served whole, so it has a maximum length. Revocations are exempt (there
         // are never more of them than additions): a full chain must not keep a device in.
-        let adds = req.entries.iter().any(|e| e.action == Action::Add);
-        if adds && chain_len + req.entries.len() as u64 > MAX_REGISTRY_ENTRIES {
+        let capped = req.entries.iter().any(|e| matches!(e.action, Action::Add | Action::Rotate));
+        if capped && chain_len + req.entries.len() as u64 > MAX_REGISTRY_ENTRIES {
             return Err(too_large("the registry chain is full"));
         }
         let (mut added, mut revoked, mut rotated) = (Vec::new(), Vec::new(), None::<(u32, Option<[u8; 32]>, Option<[u8; 32]>)>);
@@ -718,7 +995,7 @@ impl Store {
             state.apply(entry).map_err(|e| ApiError::bad(e.to_string()))?;
             match entry.action {
                 Action::Add => added.push(entry.device.device_id),
-                Action::Revoke => revoked.push(entry.device.device_id),
+                Action::Revoke => revoked.push((entry.device.device_id, entry.revoked_last_seq)),
                 Action::Rotate => {}
             }
             if let Some(epoch) = entry.epoch {
@@ -737,9 +1014,12 @@ impl Store {
                 return Err(ApiError::bad("a wrapped key is for a device that is not active"));
             }
         }
+        let current_epoch = state.current_epoch();
         for device_id in &added {
-            if state.is_active(*device_id) && !req.wrapped_keys.iter().any(|k| k.recipient == *device_id) {
-                return Err(ApiError::bad("an added device has no wrapped key"));
+            if state.is_active(*device_id)
+                && !req.wrapped_keys.iter().any(|k| k.recipient == *device_id && k.epoch == current_epoch)
+            {
+                return Err(ApiError::bad("an added device has no wrapped key for the current epoch"));
             }
         }
         if let Some((epoch, wrap_rk_hash, key_ring_hash)) = rotated {
@@ -748,15 +1028,19 @@ impl Store {
                     return Err(ApiError::bad("rotation must include a wrapped key for every active device"));
                 }
             }
+            let Some(wrap_rk) = req.wrap_rk.as_deref() else {
+                return Err(ApiError::bad("rotation must include wrap_rk"));
+            };
+            let Some(key_ring) = req.key_ring.as_deref() else {
+                return Err(ApiError::bad("rotation must include key_ring"));
+            };
             if let Some(expected) = wrap_rk_hash {
-                let got = req.wrap_rk.as_deref().map(|w| sha256(&[w]));
-                if got != Some(expected) {
+                if sha256(&[wrap_rk]) != expected {
                     return Err(ApiError::bad("wrap_rk does not match the hash signed in the registry"));
                 }
             }
             if let Some(expected) = key_ring_hash {
-                let got = req.key_ring.as_deref().map(|k| sha256(&[k]));
-                if got != Some(expected) {
+                if sha256(&[key_ring]) != expected {
                     return Err(ApiError::bad("key_ring does not match the hash signed in the registry"));
                 }
             }
@@ -769,6 +1053,14 @@ impl Store {
         }
 
         let tx = Self::tx(&mut self.conn)?;
+        for &(device_id, revoked_last_seq) in &revoked {
+            if let Some(limit) = revoked_last_seq {
+                let max_seq = last_device_seq(&tx, practice_id, device_id)?;
+                if max_seq > limit {
+                    return Err(conflict("the revoked device pushed newer changes; pull and retry"));
+                }
+            }
+        }
         if let Some(ticket) = &req.pairing_ticket {
             let row: Option<([u8; 16], Option<String>, i64, i64)> = tx
                 .query_row("SELECT practice_id, joined, state, expires_at FROM pairings WHERE ticket = ?1", params![ticket], |r| {
@@ -803,7 +1095,7 @@ impl Store {
                 params![practice_id.as_bytes(), db_int(entry.seq), text],
             )?;
         }
-        for device_id in &revoked {
+        for &(device_id, _) in &revoked {
             // The revoked device loses its login and its keys at once.
             tx.execute("DELETE FROM tokens WHERE practice_id = ?1 AND device_id = ?2", params![practice_id.as_bytes(), device_id.as_bytes()])?;
             tx.execute("DELETE FROM wrapped_keys WHERE practice_id = ?1 AND recipient = ?2", params![practice_id.as_bytes(), device_id.as_bytes()])?;
@@ -858,9 +1150,18 @@ impl Store {
 
     pub(crate) fn meet_key_put(&mut self, auth: &Auth, req: MeetKey, now: u64) -> Result<Empty, ApiError> {
         let caller = auth.device()?;
+        self.check_not_suspended(auth.practice_id)?;
         let state = self.registry(auth.practice_id)?;
         if !state.is_admin(caller) {
             return Err(forbidden("not an admin device"));
+        }
+        let video_enabled: i64 = self.conn.query_row(
+            "SELECT video_enabled FROM practices WHERE id = ?1",
+            params![auth.practice_id.as_bytes()],
+            |r| r.get(0),
+        )?;
+        if video_enabled == 0 {
+            return Err(forbidden("video meetings are not enabled for this practice"));
         }
         self.conn.execute(
             "INSERT INTO meet_keys (practice_id, public_key, updated_at) VALUES (?1, ?2, ?3)
@@ -870,6 +1171,7 @@ impl Store {
         Ok(Empty {})
     }
 
+    /// Returns any stored meet key regardless of `video_enabled` so existing meeting links are never invalidated.
     pub(crate) fn meet_key_get(&self, practice_id: PracticeId) -> Result<MeetKey, ApiError> {
         let row: Option<Vec<u8>> = self
             .conn
@@ -896,6 +1198,7 @@ impl Store {
 
     pub(crate) fn pairing_create(&mut self, auth: &Auth, req: PairingCreateRequest, now: u64) -> Result<PairingCreateResponse, ApiError> {
         let caller = auth.device()?;
+        self.check_not_suspended(auth.practice_id)?;
         let state = self.registry(auth.practice_id)?;
         let admin = state.device(caller).filter(|d| d.is_admin()).ok_or_else(|| forbidden("not an admin device"))?;
         if !pairing::is_valid_ticket(&req.ticket) {
@@ -997,6 +1300,7 @@ impl Store {
     pub(crate) fn push(&mut self, auth: &Auth, req: PushRequest) -> Result<PushResponse, ApiError> {
         let device_id = auth.device()?;
         let practice_id = auth.practice_id;
+        self.check_not_suspended(practice_id)?;
         if req.batches.len() > MAX_PUSH_BATCHES {
             return Err(too_large("too many batches in one push"));
         }
@@ -1012,18 +1316,17 @@ impl Store {
             })?;
         }
 
-        let quota = self.limits.quota_bytes;
+        let quota_limit = self.limits.quota_bytes;
+        let max_total = self.limits.max_total_bytes;
+        let min_free = self.limits.min_free_bytes;
+        let avail = if min_free > 0 { self.available_disk_bytes() } else { None };
         let tx = Self::tx(&mut self.conn)?;
         let (head, used): (u64, u64) = tx.query_row(
             "SELECT head_seq, bytes_used FROM practices WHERE id = ?1",
             params![practice_id.as_bytes()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let last: u64 = tx.query_row(
-            "SELECT COALESCE(MAX(device_seq), 0) FROM changes WHERE practice_id = ?1 AND device_id = ?2",
-            params![practice_id.as_bytes(), device_id.as_bytes()],
-            |r| r.get(0),
-        )?;
+        let last = last_device_seq(&tx, practice_id, device_id)?;
         let gap = || ApiError(ErrorBody::gap(last + 1));
 
         // Consecutive device seqs that start no later than the next expected one.
@@ -1041,11 +1344,16 @@ impl Store {
         let known = usize::try_from(last + 1 - first).unwrap_or(usize::MAX).min(req.batches.len());
         let mut seqs = Vec::with_capacity(req.batches.len());
         for envelope in &req.batches[..known] {
-            let (seq, stored): (u64, Vec<u8>) = tx.query_row(
-                "SELECT seq, envelope FROM changes WHERE practice_id = ?1 AND device_id = ?2 AND device_seq = ?3",
-                params![practice_id.as_bytes(), device_id.as_bytes(), db_int(envelope.device_seq())],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
+            let row: Option<(u64, Vec<u8>)> = tx
+                .query_row(
+                    "SELECT seq, envelope FROM changes WHERE practice_id = ?1 AND device_id = ?2 AND device_seq = ?3",
+                    params![practice_id.as_bytes(), device_id.as_bytes(), db_int(envelope.device_seq())],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((seq, stored)) = row else {
+                return Err(gap());
+            };
             if stored != envelope.to_bytes() {
                 return Err(gap());
             }
@@ -1062,9 +1370,10 @@ impl Store {
         }
 
         let new_bytes: u64 = fresh.iter().map(|e| e.stored_size() as u64).sum();
-        if used.saturating_add(new_bytes) > quota {
+        if used.saturating_add(new_bytes) > quota_limit {
             return Err(too_large("the practice's storage quota is used up"));
         }
+        check_global_tx(&tx, max_total, min_free, avail, new_bytes)?;
         let mut next = head;
         for envelope in fresh {
             next += 1;
@@ -1081,6 +1390,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        self.note_disk_written(new_bytes);
         Ok(PushResponse { seqs, head_seq: next })
     }
 
@@ -1088,12 +1398,20 @@ impl Store {
         auth.device()?;
         let practice_id = auth.practice_id;
         let limit = query.limit.unwrap_or(DEFAULT_PULL_LIMIT).clamp(1, MAX_PULL_LIMIT);
-        let head_seq: u64 =
-            self.conn.query_row("SELECT head_seq FROM practices WHERE id = ?1", params![practice_id.as_bytes()], |r| r.get(0))?;
+        let (head_seq, compacted_before): (u64, u64) = self.conn.query_row(
+            "SELECT head_seq, compacted_before FROM practices WHERE id = ?1",
+            params![practice_id.as_bytes()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let (fetch_after, reported_compacted) = if compacted_before > 0 && query.after + 1 < compacted_before {
+            (compacted_before - 1, Some(compacted_before))
+        } else {
+            (query.after, None)
+        };
         let mut stmt = self
             .conn
             .prepare_cached("SELECT seq, envelope FROM changes WHERE practice_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3")?;
-        let mut rows = stmt.query(params![practice_id.as_bytes(), db_int(query.after), limit])?;
+        let mut rows = stmt.query(params![practice_id.as_bytes(), db_int(fetch_after), limit])?;
         let mut batches = Vec::new();
         let mut bytes = 0usize;
         while let Some(row) = rows.next()? {
@@ -1106,8 +1424,135 @@ impl Store {
             let envelope = Envelope::from_bytes(&stored).map_err(|_| ApiError::internal("stored envelope is unreadable"))?;
             batches.push(SequencedEnvelope { seq, envelope });
         }
-        let last = batches.last().map_or(query.after, |b| b.seq);
-        Ok(PullResponse { batches, head_seq, has_more: last < head_seq })
+        let last = batches.last().map_or(fetch_after, |b| b.seq);
+        Ok(PullResponse { batches, head_seq, has_more: last < head_seq, compacted_before: reported_compacted })
+    }
+
+    /// Atomically replaces all envelopes `<= req.up_to_seq` with admin-signed snapshot envelopes
+    /// and deletes all blobs of the practice not listed in `req.keep_blobs` (GDPR Art. 17).
+    pub(crate) fn compact(&mut self, auth: &Auth, req: CompactRequest) -> Result<CompactResponse, ApiError> {
+        let device_id = auth.device()?;
+        let practice_id = auth.practice_id;
+        self.check_not_suspended(practice_id)?;
+        if req.snapshots.is_empty() {
+            return Err(ApiError::bad("at least one snapshot envelope is required"));
+        }
+        if req.snapshots.len() > MAX_PUSH_BATCHES {
+            return Err(too_large("too many snapshot envelopes"));
+        }
+        let state = self.registry(practice_id)?;
+        let sender = state
+            .active_device(device_id)
+            .filter(|d| d.is_admin())
+            .ok_or_else(|| forbidden("not an admin device"))?
+            .public;
+        for envelope in &req.snapshots {
+            if envelope.device_id() != device_id {
+                return Err(ApiError::bad("a snapshot envelope is from another device"));
+            }
+            envelope.verify_signature(practice_id, &sender).map_err(|e| match e {
+                ProtoError::TooLarge => too_large("an envelope is too large"),
+                other => ApiError::bad(other.to_string()),
+            })?;
+        }
+
+        let quota_limit = self.limits.quota_bytes;
+        let max_total = self.limits.max_total_bytes;
+        let min_free = self.limits.min_free_bytes;
+        let avail = if min_free > 0 { self.available_disk_bytes() } else { None };
+        let tx = Self::tx(&mut self.conn)?;
+        let (head, used): (u64, u64) = tx.query_row(
+            "SELECT head_seq, bytes_used FROM practices WHERE id = ?1",
+            params![practice_id.as_bytes()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if req.up_to_seq != head {
+            return Err(ApiError(ErrorBody::conflict(head)));
+        }
+        let last = last_device_seq(&tx, practice_id, device_id)?;
+        for (i, envelope) in req.snapshots.iter().enumerate() {
+            if envelope.device_seq() != last + 1 + i as u64 {
+                return Err(ApiError(ErrorBody::gap(last + 1)));
+            }
+        }
+
+        // Preserve highest seen device_seq per device before deleting compacted envelopes.
+        tx.execute(
+            "INSERT INTO device_seqs (practice_id, device_id, last_seq)
+             SELECT practice_id, device_id, MAX(device_seq)
+             FROM changes
+             WHERE practice_id = ?1 AND seq <= ?2
+             GROUP BY practice_id, device_id
+             ON CONFLICT (practice_id, device_id) DO UPDATE SET last_seq = MAX(device_seqs.last_seq, excluded.last_seq)",
+            params![practice_id.as_bytes(), db_int(req.up_to_seq)],
+        )?;
+        let dropped_envelopes = tx.execute(
+            "DELETE FROM changes WHERE practice_id = ?1 AND seq <= ?2",
+            params![practice_id.as_bytes(), db_int(req.up_to_seq)],
+        )? as u64;
+
+        let compacted_before = req.up_to_seq + 1;
+        let mut next = req.up_to_seq;
+        for envelope in &req.snapshots {
+            next += 1;
+            tx.execute(
+                "INSERT INTO changes (practice_id, seq, device_id, device_seq, envelope) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![practice_id.as_bytes(), db_int(next), device_id.as_bytes(), db_int(envelope.device_seq()), envelope.to_bytes()],
+            )?;
+        }
+
+        let keep: HashSet<BlobId> = req.keep_blobs.into_iter().collect();
+        let all_blobs: Vec<BlobId> = {
+            let mut stmt = tx.prepare("SELECT id FROM blobs WHERE practice_id = ?1")?;
+            let rows = stmt.query_map(params![practice_id.as_bytes()], |r| {
+                let raw: [u8; 16] = r.get(0)?;
+                Ok(BlobId::from_bytes(raw))
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let to_drop: Vec<BlobId> = all_blobs.into_iter().filter(|id| !keep.contains(id)).collect();
+        for id in &to_drop {
+            tx.execute("DELETE FROM blobs WHERE practice_id = ?1 AND id = ?2", params![practice_id.as_bytes(), id.as_bytes()])?;
+        }
+        let dropped_blobs = to_drop.len() as u64;
+
+        let changes_bytes: u64 = tx.query_row(
+            "SELECT COALESCE(SUM(LENGTH(envelope)), 0) FROM changes WHERE practice_id = ?1",
+            params![practice_id.as_bytes()],
+            |r| r.get(0),
+        )?;
+        let blobs_bytes: u64 = tx.query_row(
+            "SELECT COALESCE(SUM(size), 0) FROM blobs WHERE practice_id = ?1",
+            params![practice_id.as_bytes()],
+            |r| r.get(0),
+        )?;
+        let registry_bytes: u64 = tx.query_row(
+            "SELECT COALESCE(SUM(LENGTH(entry)), 0) FROM registry WHERE practice_id = ?1",
+            params![practice_id.as_bytes()],
+            |r| r.get(0),
+        )?;
+        let new_used = changes_bytes + blobs_bytes + registry_bytes + key_bytes(&tx, practice_id)?;
+        if new_used > used {
+            if new_used > quota_limit {
+                return Err(too_large("the practice's storage quota is used up"));
+            }
+            check_global_tx(&tx, max_total, min_free, avail, new_used - used)?;
+        }
+        tx.execute(
+            "UPDATE practices SET head_seq = ?1, compacted_before = ?2, bytes_used = ?3 WHERE id = ?4",
+            params![db_int(next), db_int(compacted_before), db_int(new_used), practice_id.as_bytes()],
+        )?;
+        tx.commit()?;
+
+        for id in to_drop {
+            self.blobs.delete(practice_id, id);
+        }
+        if new_used > used {
+            self.note_disk_written(new_used - used);
+        } else {
+            self.disk_avail_cache = None;
+        }
+        Ok(CompactResponse { seq: next, dropped_envelopes, dropped_blobs })
     }
 
     // ---- blobs -------------------------------------------------------------------------------
@@ -1115,12 +1560,16 @@ impl Store {
     pub(crate) fn blob_put(&mut self, auth: &Auth, id: BlobId, bytes: Vec<u8>) -> Result<BlobPutResponse, ApiError> {
         auth.device()?;
         let practice_id = auth.practice_id;
+        self.check_not_suspended(practice_id)?;
         blob::check_stored_size(bytes.len()).map_err(|e| match e {
             ProtoError::TooLarge => too_large("the blob is too large"),
             _ => ApiError::bad("a blob must be a power of two of at least 4096 bytes"),
         })?;
         let size = bytes.len() as u64;
         let digest = sha256(&[&bytes]);
+        let max_total = self.limits.max_total_bytes;
+        let min_free = self.limits.min_free_bytes;
+        let avail = if min_free > 0 { self.available_disk_bytes() } else { None };
         let tx = Self::tx(&mut self.conn)?;
         let existing: Option<[u8; 32]> = tx
             .query_row("SELECT sha256 FROM blobs WHERE practice_id = ?1 AND id = ?2", params![practice_id.as_bytes(), id.as_bytes()], |r| {
@@ -1143,6 +1592,7 @@ impl Store {
         if used.saturating_add(size) > self.limits.quota_bytes {
             return Err(too_large("the practice's storage quota is used up"));
         }
+        check_global_tx(&tx, max_total, min_free, avail, size)?;
         tx.execute(
             "INSERT INTO blobs (practice_id, id, size, sha256) VALUES (?1, ?2, ?3, ?4)",
             params![practice_id.as_bytes(), id.as_bytes(), db_int(size), digest],
@@ -1151,6 +1601,7 @@ impl Store {
         // The file is durable (file and directory synced) before the row that promises it.
         self.blobs.write(practice_id, id, bytes)?;
         tx.commit()?;
+        self.note_disk_written(size);
         Ok(BlobPutResponse { id, size })
     }
 
@@ -1185,6 +1636,79 @@ impl Store {
     }
 }
 
+/// Highest `device_seq` ever stored for `(practice_id, device_id)` (including compacted history).
+fn last_device_seq(tx: &Transaction<'_>, practice_id: PracticeId, device_id: DeviceId) -> Result<u64, ApiError> {
+    let from_changes: u64 = tx.query_row(
+        "SELECT COALESCE(MAX(device_seq), 0) FROM changes WHERE practice_id = ?1 AND device_id = ?2",
+        params![practice_id.as_bytes(), device_id.as_bytes()],
+        |r| r.get(0),
+    )?;
+    let from_history: u64 = tx
+        .query_row(
+            "SELECT last_seq FROM device_seqs WHERE practice_id = ?1 AND device_id = ?2",
+            params![practice_id.as_bytes(), device_id.as_bytes()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    Ok(from_changes.max(from_history))
+}
+
+fn check_global_tx(
+    tx: &Transaction<'_>,
+    max_total_bytes: u64,
+    min_free_bytes: u64,
+    avail_bytes: Option<u64>,
+    incoming: u64,
+) -> Result<(), ApiError> {
+    if incoming == 0 {
+        return Ok(());
+    }
+    if max_total_bytes > 0 {
+        let total: u64 = tx.query_row("SELECT COALESCE(SUM(bytes_used), 0) FROM practices", [], |r| r.get(0))?;
+        if total.saturating_add(incoming) > max_total_bytes {
+            return Err(quota("server storage full"));
+        }
+    }
+    if min_free_bytes > 0 {
+        if let Some(avail) = avail_bytes {
+            if avail < min_free_bytes.saturating_add(incoming) {
+                return Err(quota("server storage full"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn query_disk_avail(path: &Path) -> Option<u64> {
+    use std::process::Command;
+    if let Ok(out) = Command::new("df").args(["-B1", "--output=avail"]).arg(path).output() {
+        if out.status.success() {
+            if let Some(val) = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .rev()
+                .find_map(|line| line.trim().parse::<u64>().ok())
+            {
+                return Some(val);
+            }
+        }
+    }
+    let out = Command::new("df").args(["-Pk"]).arg(path).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().nth(1)?;
+    let kb: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+    Some(kb.saturating_mul(1024))
+}
+
+#[cfg(not(unix))]
+fn query_disk_avail(_path: &Path) -> Option<u64> {
+    None
+}
+
 /// Bytes of a practice's wrapped keys (one per device and epoch) and key-ring record.
 fn key_bytes(conn: &Connection, practice_id: PracticeId) -> Result<u64, ApiError> {
     Ok(conn.query_row(
@@ -1201,4 +1725,26 @@ fn insert_wrapped_key(tx: &Transaction<'_>, practice_id: PracticeId, key: &Wrapp
         params![practice_id.as_bytes(), key.recipient.as_bytes(), key.epoch, json(key)?],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_sweeps_leftover_blob_temp_files() {
+        let dir = std::env::temp_dir().join(format!("easyprax-sync-sweep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let practice_dir = dir.join("blobs").join("01900000000070008000000000000001");
+        fs::create_dir_all(&practice_dir).unwrap();
+        let keep = practice_dir.join("abcdef0123456789");
+        let stale = practice_dir.join("abcdef0123456789.tmp-0011223344556677");
+        fs::write(&keep, b"real").unwrap();
+        fs::write(&stale, b"partial").unwrap();
+
+        let _store = Store::open(Some(&dir), Limits::default()).unwrap();
+        assert!(keep.exists(), "real blob file must remain");
+        assert!(!stale.exists(), "leftover .tmp-* file must be swept on open");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

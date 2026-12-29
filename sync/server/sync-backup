@@ -1,0 +1,22 @@
+#!/bin/bash
+# Off-site encrypted backup of /var/lib/easyprax-sync via restic.
+# Reads RESTIC_REPOSITORY and RESTIC_PASSWORD from /etc/easyprax-sync-backup.env.
+set -euo pipefail
+ENV_FILE=/etc/easyprax-sync-backup.env
+if [ ! -f "$ENV_FILE" ]; then
+    echo "sync-backup: missing $ENV_FILE" >&2
+    exit 1
+fi
+set -a
+# shellcheck source=/dev/null
+. "$ENV_FILE"
+set +a
+
+DATA_DIR="${EASYPRAX_SYNC_DATA:-/var/lib/easyprax-sync}"
+tmp=$(mktemp -d /tmp/easyprax-sync-backup.XXXXXX)
+chmod 700 "$tmp"
+trap 'rm -rf "$tmp"' EXIT
+
+sqlite3 "$DATA_DIR/sync.db" ".backup '$tmp/sync.db'"
+restic backup --tag easyprax-sync "$tmp/sync.db" "$DATA_DIR/blobs"
+restic forget --tag easyprax-sync --keep-daily 14 --keep-weekly 8 --keep-monthly 6 --prune

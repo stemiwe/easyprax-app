@@ -6,7 +6,7 @@
   // Ausfallhonorar) is set by the core with the session and not edited here. The amount follows the core's defaults
   // (fee × units) until the user types one.
   import type { Client, Invoice, InvoiceDefaults, InvoiceKind, PaymentMethod, Session } from "../lib/api";
-  import { formatDate, formatMoney, parseMoney, today } from "../lib/format";
+  import { euro, formatDate, formatMoney, parseMoney, today } from "../lib/format";
   import { go, href } from "../lib/router.svelte";
   import { core, errorText, list, load, save, term, toast } from "../lib/state.svelte";
   import { PAYMENT_METHODS } from "../lib/texts";
@@ -40,6 +40,7 @@
   // Typed as text: up to two decimals with a comma ("1,5", "1,25").
   let units = $state("1");
   let amount = $state("");
+  let vatRate = $state("0");
   let method = $state<PaymentMethod>("U");
   let dueOn = $state("");
   let service = $state("");
@@ -57,8 +58,30 @@
     const u = parseUnits(units);
     return u !== null && !Number.isNaN(u) && u >= 0.01 && u <= 999.99 ? u : null;
   };
+  const formatVat = (tenths: number): string => {
+    const t = Math.max(0, Math.round(tenths || 0));
+    return t % 10 === 0 ? String(t / 10) : (t / 10).toFixed(1).replace(".", ",");
+  };
+  const parseVat = (input: string): number | null => {
+    const s = input.trim().replace(",", ".");
+    if (!s) return 0;
+    if (!/^\d+(\.\d)?$/.test(s)) return null;
+    const tenths = Math.round(Number(s) * 10);
+    return tenths >= 0 && tenths <= 990 ? tenths : null;
+  };
+  const vatTenths = $derived(parseVat(vatRate));
+  const vatPreview = $derived.by(() => {
+    if (!vatTenths || vatTenths <= 0) return null;
+    const m = amount.trim() ? parseMoney(amount) : null;
+    if (!m || m.startsWith("-")) return null;
+    const gross = Math.round(Number(m) * 100);
+    const denom = 1000 + vatTenths;
+    const net = Math.floor((2 * gross * 1000 + denom) / (2 * denom));
+    const vat = gross - net;
+    return { net: (net / 100).toFixed(2), vat: (vat / 100).toFixed(2), gross: (gross / 100).toFixed(2) };
+  });
   const sessionText = (s: Session) =>
-    [s.nr ? `Nr. ${s.nr}` : "", formatDate(s.date), names.get(s.client_id) ?? ""].filter(Boolean).join(" · ");
+    [s.nr ? `Nr. ${s.nr}` : s.kind_key ?? "", formatDate(s.date), names.get(s.client_id) ?? ""].filter(Boolean).join(" · ");
 
   async function loadSessions(): Promise<void> {
     const [all, invoices] = await Promise.all([list("session"), list("invoice")]);
@@ -75,6 +98,7 @@
   function takeTexts(d: InvoiceDefaults): void {
     service = d.service; extraText = d.extra_text;
     printDiagnosis = d.print_diagnosis; printSvnr = d.print_svnr; printAddress = d.print_address;
+    vatRate = formatVat(d.vat_rate ?? 0);
   }
 
   /** Asks the core what this invoice would get. "session": a session was picked (kind, units, texts; client data
@@ -128,6 +152,7 @@
           service = i.service; extraText = i.extra_text ?? "";
           printDiagnosis = !!i.print_diagnosis; printSvnr = i.print_svnr !== false; printAddress = i.print_address !== false;
         }
+        vatRate = formatVat(i.vat_rate ?? 0);
       } else {
         clients = all.filter((c) => !c.closed);
         await loadSessions();
@@ -159,12 +184,15 @@
     if (u === null) e.units = "Bitte eine Zahl von 0,01 bis 999,99 eingeben, z. B. 1 oder 1,5.";
     const value = amount.trim() ? parseMoney(amount) : "";
     if (value === null || value.startsWith("-")) e.amount = "Bitte einen Betrag eingeben, z. B. 90,00.";
+    const vRate = parseVat(vatRate);
+    if (vRate === null) e.vat_rate = "Bitte 0 bis 99 % eingeben (höchstens eine Nachkommastelle).";
     errors = e;
     if (Object.keys(e).length) { error = "Bitte die markierten Felder prüfen."; return; }
     busy = true; error = "";
     try {
       const fields: Partial<Invoice> = {
         client_id: client, date, units: u!, payment_method: method, due_on: method === "U" ? dueOn || null : null, remarks: remarks.trim(),
+        vat_rate: vRate!,
         service: service.trim(), extra_text: extraText.trim(), print_diagnosis: printDiagnosis, print_svnr: printSvnr, print_address: printAddress,
       };
       if (!imported && !revising) {
@@ -201,7 +229,7 @@
 {#if revising}
   <ul class="explain">
     <li>Ausgedruckte oder gespeicherte Exemplare der bisherigen Fassung bitte vernichten.</li>
-    <li>Speichern erstellt ein neues PDF, auch mit den heutigen Daten der Akte (Name, Adresse, SVNR).</li>
+    <li>Speichern erstellt ein neues PDF, auch mit den heutigen Stammdaten (Name, Adresse, SVNR).</li>
     <li>Das bisherige PDF bleibt auf der Rechnung unter „Frühere Fassungen“.</li>
     <li>Nummer, {term("Klient:in")}, Sitzung und Jahr bleiben.</li>
   </ul>{/if}
@@ -237,10 +265,16 @@
       <div class="inline-fields">
         <Field label="Einheiten" id="i-units" error={errors.units}><input id="i-units" class="num" type="text" inputmode="decimal" autocomplete="off" bind:value={units}
           oninput={() => prefill("units")} onblur={() => { const v = unitsValue(); if (v !== null) units = formatUnits(v); }}></Field>
-        <Field label="Betrag (€)" id="i-amount" error={errors.amount} help="Leer lassen = Honorar × Einheiten.">
+        <Field label="Betrag (€)" id="i-amount" error={errors.amount} help="Leer lassen = Standardbetrag (Dienstleistung bzw. Honorar × Einheiten).">
           <input id="i-amount" class="num" type="text" inputmode="decimal" bind:value={amount} autocomplete="off" oninput={() => (touched = amount.trim() !== "")}
             onblur={() => { const m = parseMoney(amount); if (m) amount = formatMoney(m); }}></Field>
+        <Field label="USt-Satz (%)" id="i-vat" error={errors.vat_rate} help="0 = steuerbefreit (z. B. 0, 10 oder 20).">
+          <input id="i-vat" class="num" type="text" inputmode="decimal" bind:value={vatRate} maxlength="5" autocomplete="off"
+            onblur={() => { const v = parseVat(vatRate); if (v !== null) vatRate = formatVat(v); }}></Field>
       </div>
+      {#if vatPreview}
+        <p class="vat-preview muted">Netto <strong>{euro(vatPreview.net)}</strong> · USt ({formatVat(vatTenths!)} %) <strong>{euro(vatPreview.vat)}</strong> · Brutto <strong>{euro(vatPreview.gross)}</strong></p>
+      {/if}
     </fieldset>
     <fieldset><legend>Zahlung</legend>
       <div class="inline-fields">
@@ -286,6 +320,7 @@
   .checks :global(.field) { flex: 0 1 auto; }
   input.num { text-align: right; }
   fieldset > .fhelp { display: block; margin-bottom: 10px; }
+  .vat-preview { margin: 0 0 10px; font-size: .92rem; font-variant-numeric: tabular-nums; }
   .embedded { margin-bottom: 8px; }
   .embedded :global(.inline-fields) { flex-wrap: wrap; }
 </style>

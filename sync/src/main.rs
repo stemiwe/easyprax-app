@@ -1,10 +1,11 @@
 //! The `easyprax-sync` binary: plain HTTP (TLS is terminated by the reverse proxy in front).
 //!
 //! `easyprax-sync` serves. Admin commands on the same data (`EASYPRAX_SYNC_DATA`), safe while
-//! the server runs: `easyprax-sync new-code [--count n]` prints fresh one-time access codes for
-//! creating a practice (only their hashes are stored), `easyprax-sync list-codes` lists them
-//! without their text.
+//! the server runs: `new-code [--count n] [--video]`, `list-codes`, `list-practices`,
+//! `enable-video <practice_id>`, `disable-video <practice_id>`, `label <practice_id> [text...]`,
+//! `suspend <practice_id>`, `resume <practice_id>`.
 
+use easyprax_proto::PracticeId;
 use easyprax_sync::{admin, serve_with_shutdown, Config, State};
 
 fn main() {
@@ -19,10 +20,18 @@ fn run() -> Result<(), String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         [] => serve_forever(),
-        ["new-code"] => new_codes(1),
-        ["new-code", "--count", n] => new_codes(n.parse().ok().filter(|n| (1..=1000).contains(n)).ok_or("--count: 1 to 1000")?),
+        ["new-code", rest @ ..] => parse_new_codes(rest),
         ["list-codes"] => list_codes(),
-        _ => Err("usage: easyprax-sync [new-code [--count n] | list-codes]".into()),
+        ["list-practices"] => list_practices(),
+        ["enable-video", id] => set_video(id, true),
+        ["disable-video", id] => set_video(id, false),
+        ["label", id, rest @ ..] => set_label(id, &rest.join(" ")),
+        ["suspend", id] => suspend_practice(id),
+        ["resume", id] => resume_practice(id),
+        _ => Err(
+            "usage: easyprax-sync [new-code [--count n] [--video] | list-codes | list-practices | enable-video <practice_id> | disable-video <practice_id> | label <practice_id> [text...] | suspend <practice_id> | resume <practice_id>]"
+                .into(),
+        ),
     }
 }
 
@@ -30,8 +39,27 @@ fn data_dir() -> Result<std::path::PathBuf, String> {
     Config::from_env()?.data_dir.ok_or_else(|| "no data directory".into())
 }
 
-fn new_codes(count: usize) -> Result<(), String> {
-    for code in admin::new_codes(&data_dir()?, count)? {
+fn parse_new_codes(args: &[&str]) -> Result<(), String> {
+    let mut count: usize = 1;
+    let mut video = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--video" => {
+                video = true;
+                i += 1;
+            }
+            "--count" => {
+                let Some(n) = args.get(i + 1) else {
+                    return Err("--count requires a number (1 to 1000)".into());
+                };
+                count = n.parse().ok().filter(|n| (1..=1000).contains(n)).ok_or("--count: 1 to 1000")?;
+                i += 2;
+            }
+            other => return Err(format!("unknown option for new-code: {other}")),
+        }
+    }
+    for code in admin::new_codes_with_video(&data_dir()?, count, video)? {
         println!("{code}");
     }
     Ok(())
@@ -54,12 +82,59 @@ fn list_codes() -> Result<(), String> {
     };
     let codes = admin::list_codes(&data_dir()?)?;
     for c in &codes {
+        let vid = if c.video_enabled { "video=on" } else { "video=off" };
         match (c.used_at, c.practice_id) {
-            (Some(at), Some(p)) => println!("{}  created {}  used {}  practice {p}", c.id, date(c.created_at), date(at)),
-            _ => println!("{}  created {}  unused", c.id, date(c.created_at)),
+            (Some(at), Some(p)) => println!("{}  created {}  {vid}  used {}  practice {p}", c.id, date(c.created_at), date(at)),
+            _ => println!("{}  created {}  {vid}  unused", c.id, date(c.created_at)),
         }
     }
     println!("{} codes, {} unused", codes.len(), codes.iter().filter(|c| c.used_at.is_none()).count());
+    Ok(())
+}
+
+fn list_practices() -> Result<(), String> {
+    let practices = admin::list_practices(&data_dir()?)?;
+    for p in practices {
+        let status = match p.suspended_at {
+            Some(ts) => format!("suspended:{ts}"),
+            None => "active".into(),
+        };
+        let video = if p.video_enabled { "video:on" } else { "video:off" };
+        let key = if p.has_meet_key { "key:yes" } else { "key:no" };
+        println!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", p.practice_id, p.created_at, p.devices, p.used_bytes, p.head_seq, status, video, key, p.label);
+    }
+    Ok(())
+}
+
+fn set_video(id: &str, enabled: bool) -> Result<(), String> {
+    let practice_id = parse_practice_id(id)?;
+    admin::set_video_enabled(&data_dir()?, practice_id, enabled)?;
+    println!("{} video for {practice_id}", if enabled { "enabled" } else { "disabled" });
+    Ok(())
+}
+
+fn set_label(id: &str, label: &str) -> Result<(), String> {
+    let practice_id = parse_practice_id(id)?;
+    admin::set_practice_label(&data_dir()?, practice_id, label)?;
+    println!("label for {practice_id}: {}", if label.trim().is_empty() { "(cleared)" } else { label.trim() });
+    Ok(())
+}
+
+fn parse_practice_id(id: &str) -> Result<PracticeId, String> {
+    id.parse().map_err(|_| format!("invalid practice_id: {id}"))
+}
+
+fn suspend_practice(id: &str) -> Result<(), String> {
+    let practice_id = parse_practice_id(id)?;
+    admin::suspend_practice(&data_dir()?, practice_id)?;
+    println!("suspended {practice_id}");
+    Ok(())
+}
+
+fn resume_practice(id: &str) -> Result<(), String> {
+    let practice_id = parse_practice_id(id)?;
+    admin::resume_practice(&data_dir()?, practice_id)?;
+    println!("resumed {practice_id}");
     Ok(())
 }
 

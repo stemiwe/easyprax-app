@@ -67,11 +67,19 @@ pub(crate) fn vienna_to_utc(date: &str, total_minutes: u32) -> Option<String> {
 // ---- RFC 5545 ICS generation --------------------------------------------------------------------
 
 fn ics_escape(text: &str) -> String {
-    text.replace('\\', "\\\\")
-        .replace(';', "\\;")
-        .replace(',', "\\,")
-        .replace("\r\n", "\n")
-        .replace('\n', "\\n")
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for c in normalized.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            ';' => out.push_str("\\;"),
+            ',' => out.push_str("\\,"),
+            '\n' => out.push_str("\\n"),
+            c if c.is_ascii_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// RFC 5545 line folding: at most 75 octets per line, continued with CRLF + single space,
@@ -291,7 +299,7 @@ fn collect_ics(ctx: &Ctx, args: &IcsArgs) -> Result<(String, String, usize)> {
     } else {
         for (id, fields) in ctx.store.list(crate::domain::APPOINTMENT)? {
             let a: Appointment = crate::domain::load(fields)?;
-            if a.status == "cancelled" {
+            if matches!(a.status.as_str(), "cancelled" | "no_show") {
                 continue;
             }
             if let Some(from) = args.from.as_deref().filter(|s| !s.is_empty()) {
@@ -364,7 +372,7 @@ impl Core {
     pub(crate) fn appointment_mail_preview(&self, args: &AppointmentMailArgs) -> Result<Value> {
         self.read(|ctx| {
             let a = load_appointment(ctx, &args.id)?;
-            let cid = a.client_id.as_deref().ok_or_else(|| invalid::<String>("Dieser Termin ist keiner Akte zugeordnet.").unwrap_err())?;
+            let cid = a.client_id.as_deref().ok_or_else(|| invalid::<String>("Dieser Termin ist keiner Person zugeordnet.").unwrap_err())?;
             let client = load_client(ctx, cid)?;
             let practice = load_practice(ctx)?;
             let kind = if args.kind.is_empty() { "invite" } else { args.kind.as_str() };
@@ -386,10 +394,10 @@ impl Core {
             let generation = state.generation;
             let ctx = state.ready()?.ctx(&self.data_dir);
             let a = load_appointment(&ctx, &args.id)?;
-            let cid = a.client_id.clone().ok_or_else(|| err("invalid", "Dieser Termin ist keiner Akte zugeordnet."))?;
+            let cid = a.client_id.clone().ok_or_else(|| err("invalid", "Dieser Termin ist keiner Person zugeordnet."))?;
             let client = load_client(&ctx, &cid)?;
             if !via_program && client.email.is_empty() {
-                return fail("no_email", "In der Akte ist keine E-Mail-Adresse eingetragen.");
+                return fail("no_email", "Bei dieser Person ist keine E-Mail-Adresse eingetragen.");
             }
             let practice = load_practice(&ctx)?;
             let config = if via_program { None } else { Some(smtp_config(&practice)?) };
@@ -571,5 +579,11 @@ mod tests {
         assert!(ics.contains("DTEND:20260610T085000Z"));
         assert!(ics.contains("SUMMARY:Termin"));
         assert!(!ics.contains("STRENG GEHEIME"));
+    }
+
+    #[test]
+    fn ics_escape_handles_cr_and_control_chars() {
+        assert_eq!(ics_escape("A\r\nB\rC\nD"), "A\\nB\\nC\\nD");
+        assert_eq!(ics_escape("a;b,c\\d\x00\x07\x1b\t"), "a\\;b\\,c\\\\d");
     }
 }

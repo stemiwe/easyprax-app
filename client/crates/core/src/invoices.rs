@@ -8,7 +8,10 @@
 
 use std::collections::BTreeMap;
 
-use easyprax_docs::{encrypt_pdf, invoice_pdf, Attachment, InvoiceDoc, InvoiceKind, Mail, MailError, Payment, Recipient, SmtpConfig, SmtpSecurity};
+use easyprax_docs::{
+    encrypt_pdf, invoice_pdf_ext, reminder_title, render_reminder, Attachment, InvoiceDoc, InvoiceExtras, InvoiceKind, Mail, MailError, Payment,
+    PracticeHeader, Recipient, ReminderData, SmtpConfig, SmtpSecurity,
+};
 use easyprax_proto::{envelope, Change, ChangeBatch, Op};
 use rusqlite::params;
 use serde::Deserialize;
@@ -17,18 +20,83 @@ use serde_json::{json, Map, Value};
 use crate::blobs::{self, Local};
 use crate::db::{meta_set, meta_u64};
 use crate::domain::client::{load_client, Client};
-use crate::domain::invoice::{anonymized_error, effective_kind, load_invoice, next_number, Invoice};
+use crate::domain::invoice::{anonymized_error, cancelled_by, effective_kind, load_invoice, next_number, Invoice};
 use crate::domain::practice::{load_practice, Practice};
+use crate::domain::reminder::{self, load_reminder, Reminder};
 use crate::domain::settings::{self, MailLog, MailTemplate};
-use crate::domain::{to_fields, Ctx, INVOICE};
+use crate::domain::{new_id, to_fields, Ctx, INVOICE, REMINDER};
 use crate::error::{err, fail, internal, invalid, CoreError, Result};
 use crate::state::load_keyring;
 use crate::sync::{registered, Settled, SyncFail};
 use crate::texts::{fill, tidy};
-use crate::util::{b64, german_date, now_iso, year_of};
+use crate::util::{add_days, b64, german_date, is_date, now_iso, split_vat, today, year_of, Money};
 use crate::Core;
 
 const FINALIZE_ATTEMPTS: usize = 6;
+
+/// `invoice_cancel`.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct CancelArgs {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) reason: String,
+}
+
+/// `reminder_create`.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ReminderCreateArgs {
+    pub(crate) invoice_id: String,
+    #[serde(default)]
+    pub(crate) fee: Option<Value>,
+    #[serde(default)]
+    pub(crate) due_on: Option<String>,
+    #[serde(default)]
+    pub(crate) body: Option<String>,
+}
+
+/// `reminder_send`.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ReminderSendArgs {
+    pub(crate) id: String,
+    /// `"smtp"` (default) or `"program"` (mail program handover).
+    #[serde(default)]
+    pub(crate) mode: String,
+}
+
+/// `reminder_export`.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ReminderExportArgs {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) path: String,
+}
+
+/// Shared letterhead header for Typst PDF generators (`render_reminder`, `render_statement`, etc.).
+pub(crate) fn practice_header(ctx: &Ctx, practice: &Practice, with_signature: bool) -> Result<PracticeHeader> {
+    Ok(PracticeHeader {
+        show_head: !practice.letterhead_hide_head,
+        margin_top_mm: practice.letterhead_top_mm,
+        margin_bottom_mm: practice.letterhead_bottom_mm,
+        letterhead: practice.letterhead.lines().map(str::to_string).collect(),
+        registration_note: practice.printed_note(),
+        logo: image(ctx, &practice.logo)?,
+        signature: if with_signature { image(ctx, &practice.signature)? } else { None },
+        signature_align: practice.signature_align.clone(),
+        font: practice.invoice_font.clone(),
+    })
+}
+
+/// Full-page letterhead background image `(bytes, ext)` if configured on the practice.
+pub(crate) fn letterhead_image(ctx: &Ctx, practice: &Practice) -> Result<Option<(Vec<u8>, String)>> {
+    let Some(bytes) = image(ctx, &practice.letterhead_file)? else {
+        return Ok(None);
+    };
+    let ext = match practice.letterhead_file.get("mime").and_then(Value::as_str) {
+        Some("image/jpeg") => "jpg",
+        _ => "png",
+    };
+    Ok(Some((bytes, ext.to_string())))
+}
 
 /// `invoice_send` / `invoice_mail_open`.
 #[derive(Debug, Default, Deserialize)]
@@ -168,7 +236,18 @@ fn render(ctx: &Ctx, invoice: &Invoice, number: i64) -> Result<Vec<u8>> {
         _ => invoice.minutes(&practice),
     };
     let printed = if invoice.self_contained() { own_texts(invoice, &client) } else { derived_texts(ctx, invoice, &client, &practice)? };
+    let (net_cents, vat_cents) = split_vat(invoice.amount.0, invoice.vat_rate);
+    let (cancels_number, cancels_date) = match invoice.cancels_id.as_deref() {
+        Some(orig_id) => match load_invoice(ctx, orig_id) {
+            Ok(orig) => (orig.number, Some(german_date(&orig.date))),
+            Err(_) => (None, None),
+        },
+        None => (None, None),
+    };
     let doc = InvoiceDoc {
+        show_head: !practice.letterhead_hide_head,
+        margin_top_mm: practice.letterhead_top_mm,
+        margin_bottom_mm: practice.letterhead_bottom_mm,
         letterhead: practice.letterhead.lines().map(str::to_string).collect(),
         registration_note: practice.printed_note(),
         logo: image(ctx, &practice.logo)?,
@@ -176,14 +255,14 @@ fn render(ctx: &Ctx, invoice: &Invoice, number: i64) -> Result<Vec<u8>> {
         signature_align: practice.signature_align.clone(),
         font: practice.invoice_font.clone(),
         kind_text: printed.kind_text,
-        title: "Rechnung".into(),
+        title: if invoice.is_storno() { "Stornorechnung / Gutschrift".into() } else { "Rechnung".into() },
         number: number.to_string(),
         date: german_date(&invoice.date),
         recipient: Recipient {
             name: client.full_name(),
             street: if printed.address { some(&client.street) } else { None },
             zip_city: if printed.address { some(&format!("{} {}", client.zip_code, client.city)) } else { None },
-            svnr: if printed.svnr { some(&client.svnr_full()) } else { None },
+            svnr: if printed.svnr && !invoice.is_storno() { some(&client.svnr_full()) } else { None },
         },
         kind: match invoice.kind.as_str() {
             "E" => InvoiceKind::FirstTalk,
@@ -194,8 +273,8 @@ fn render(ctx: &Ctx, invoice: &Invoice, number: i64) -> Result<Vec<u8>> {
         minutes,
         amount_cents: invoice.amount.0,
         therapy_method: some(&practice.therapy_method),
-        diagnosis: printed.diagnosis,
-        diagnosis_paragraph: printed.diagnosis_paragraph,
+        diagnosis: if invoice.is_storno() { None } else { printed.diagnosis },
+        diagnosis_paragraph: if invoice.is_storno() { None } else { printed.diagnosis_paragraph },
         service: printed.service,
         vat_note: practice.vat_note.clone(),
         payment: match invoice.payment_method.as_str() {
@@ -209,15 +288,26 @@ fn render(ctx: &Ctx, invoice: &Invoice, number: i64) -> Result<Vec<u8>> {
         account_holder: practice.account_holder.clone(),
         iban: practice.iban.clone(),
         bic: practice.bic.clone(),
-        due_on: if transfer && practice.show_due_date { invoice.due_on.as_deref().map(german_date) } else { None },
+        due_on: if transfer && practice.effective_due_date_mode() == "date" { invoice.due_on.as_deref().map(german_date) } else { None },
         paid_on: if transfer { invoice.paid_on.as_deref().map(german_date) } else { None },
         qr: practice.invoice_qr,
         invoice_text: practice.invoice_text.clone(),
         variables: values(invoice, number, &client, &practice, template.as_ref()),
-        ..InvoiceDoc::default()
     };
-    invoice_pdf(&doc).map_err(|e| match e {
-        easyprax_docs::DocError::Image(_) => err("invalid", "Logo oder Unterschrift lassen sich nicht einfügen: bitte ein PNG- oder JPEG-Bild hochladen (Einstellungen)."),
+    let extras = InvoiceExtras {
+        vat_rate_tenths: invoice.vat_rate,
+        net_cents,
+        vat_cents,
+        uid: some(&practice.uid),
+        is_storno: invoice.is_storno(),
+        cancels_number,
+        cancels_date,
+        cancel_reason: invoice.cancel_reason.clone(),
+        letterhead_image: letterhead_image(ctx, &practice)?,
+        due_date_text: if transfer && practice.effective_due_date_mode() == "text" { some(&practice.due_date_text) } else { None },
+    };
+    invoice_pdf_ext(&doc, &extras).map_err(|e| match e {
+        easyprax_docs::DocError::Image(_) => err("invalid", "Logo, Unterschrift oder Briefpapier lassen sich nicht einfügen: bitte ein PNG- oder JPEG-Bild hochladen (Einstellungen → Praxis)."),
         other => internal(format!("Rechnungs-PDF ({other})")),
     })
 }
@@ -227,6 +317,15 @@ fn render(ctx: &Ctx, invoice: &Invoice, number: i64) -> Result<Vec<u8>> {
 fn mail_texts(ctx: &Ctx, invoice: &Invoice, client: &Client, practice: &Practice) -> Result<(String, String, String)> {
     let number = number_of(ctx, invoice)?;
     let template = template_of(ctx, client)?;
+    if invoice.is_storno() {
+        let anrede = client.anrede(template.as_ref());
+        let subject = format!("Stornorechnung {number} vom {}", german_date(&invoice.date));
+        let body = format!(
+            "{anrede},\n\nanbei erhalten Sie die Stornorechnung Nr. {number} vom {}. Es ist keine Zahlung zu leisten.",
+            german_date(&invoice.date)
+        );
+        return Ok((subject, practice.signed(&body), format!("{number}.pdf")));
+    }
     let vals = values(invoice, number, client, practice, template.as_ref());
     let (subject, body) = match &template {
         Some(t) => (t.subject.as_str(), if invoice.cash() { t.body_cash.as_str() } else { t.body.as_str() }),
@@ -310,13 +409,67 @@ fn finalising_change(ctx: &Ctx, id: &str) -> Result<Option<(Change, String)>> {
     Ok(Some((ctx.store.change(INVOICE, id, Op::Upsert, fields)?, blob_id)))
 }
 
+/// The Storno invoice creation change for `orig_id`: checks preconditions, allocates next number, renders and
+/// stores the Storno PDF blob, and returns `(Change, blob_id)`.
+fn storno_change(ctx: &Ctx, orig_id: &str, storno_id: &str, reason: &str) -> Result<(Change, String)> {
+    let orig = load_named(ctx, orig_id)?;
+    if !orig.locked() {
+        return invalid("Nur abgeschlossene Rechnungen können storniert werden.");
+    }
+    if orig.is_storno() {
+        return invalid("Eine Stornorechnung kann nicht storniert werden.");
+    }
+    if cancelled_by(ctx, orig_id)?.is_some() {
+        return fail("already_cancelled", "Diese Rechnung wurde schon storniert.");
+    }
+    let date = today();
+    let year = year_of(&date).ok_or_else(|| internal("Stornodatum"))?;
+    let number = next_number(ctx, year)?;
+    let now = now_iso();
+    let mut storno = Invoice {
+        client_id: orig.client_id.clone(),
+        number: Some(number),
+        date,
+        kind: orig.kind.clone(),
+        units: orig.units,
+        amount: Money(-orig.amount.0),
+        payment_method: orig.payment_method.clone(),
+        due_on: None,
+        show_diagnosis: "N".into(),
+        remarks: String::new(),
+        session_id: None,
+        paid_on: None,
+        last_paid_on: None,
+        finalized_at: Some(now.clone()),
+        sent_at: None,
+        sent_to: String::new(),
+        created_at: now,
+        pdf: Value::Null,
+        vat_rate: orig.vat_rate,
+        cancels_id: Some(orig_id.to_string()),
+        cancel_reason: reason.to_string(),
+        service: orig.service.clone(),
+        extra_text: Some(String::new()),
+        print_diagnosis: Some(false),
+        print_svnr: Some(false),
+        print_address: orig.print_address,
+        ..Invoice::default()
+    };
+    let pdf = render(ctx, &storno, number)?;
+    let reference = blobs::put(ctx.conn(), ctx.data_dir, &format!("{number}.pdf"), "application/pdf", &pdf)?;
+    let blob_id = reference.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    storno.pdf = reference;
+    let fields = to_fields(&storno)?.into_iter().collect();
+    Ok((ctx.store.change(INVOICE, storno_id, Op::Upsert, fields)?, blob_id))
+}
+
 impl Core {
-    /// Makes sure logo and signature are on this device before a PDF is built under the mutex.
+    /// Makes sure logo, signature and letterhead background are on this device before a PDF is built under the mutex.
     pub(crate) fn ensure_images(&self) -> Result<()> {
         let wanted: Vec<Value> = self.read(|ctx| {
             let practice = load_practice(ctx)?;
             let mut wanted = Vec::new();
-            for reference in [&practice.logo, &practice.signature] {
+            for reference in [&practice.logo, &practice.signature, &practice.letterhead_file] {
                 if let Some(id) = reference.get("id").and_then(Value::as_str) {
                     if let Local::Elsewhere(stored) = blobs::read(ctx.conn(), ctx.data_dir, id)? {
                         wanted.push(stored);
@@ -454,7 +607,7 @@ impl Core {
                 // server has accepted it the invoice is a draft.
                 let device_seq = meta_u64(ctx.conn(), "device_seq")? + 1;
                 let ring = load_keyring(ctx.conn())?;
-                let batch = ChangeBatch { changes: vec![change], seen: crate::sync::all_seen(ctx)? };
+                let batch = ChangeBatch { changes: vec![change], seen: crate::sync::all_seen(ctx)?, snapshot: false };
                 let envelope = envelope::seal(&batch, net.practice_id, ctx.keys, device_seq, ring.current())?;
                 ctx.conn().execute(
                     "INSERT INTO sealed (device_seq, envelope, changes, base_seq, payload, blob) VALUES (?1, ?2, 1, ?3, ?4, ?5)",
@@ -482,6 +635,337 @@ impl Core {
         fail("busy", "Die Rechnung konnte nicht abgeschlossen werden, weil andere Geräte gleichzeitig Rechnungen abschließen. Bitte noch einmal versuchen.")
     }
 
+    /// Creates a finalized Storno invoice (Gutschrift) cancelling a finalized non-Storno invoice.
+    /// Allocates the next consecutive invoice number using the same exclusive push mechanism when synced.
+    pub(crate) fn invoice_cancel(&self, args: &CancelArgs) -> Result<Value> {
+        let reason = args.reason.trim().to_string();
+        if reason.chars().count() > 500 {
+            return invalid("Stornogrund: höchstens 500 Zeichen.");
+        }
+        self.read(|ctx| {
+            let orig = load_named(ctx, &args.id)?;
+            if !orig.locked() {
+                return invalid("Nur abgeschlossene Rechnungen können storniert werden.");
+            }
+            if orig.is_storno() {
+                return invalid("Eine Stornorechnung kann nicht storniert werden.");
+            }
+            if cancelled_by(ctx, &args.id)?.is_some() {
+                return fail("already_cancelled", "Diese Rechnung wurde schon storniert.");
+            }
+            Ok(())
+        })?;
+        let storno_id = new_id();
+        {
+            let _op = self.op_lock.lock().unwrap_or_else(|p| p.into_inner());
+            self.ensure_images()?;
+            if !self.read(registered)? {
+                self.write(|ctx| {
+                    let (change, _) = storno_change(ctx, &args.id, &storno_id, &reason)?;
+                    ctx.store.commit_local(&change)
+                })?;
+            } else {
+                let need_server = || err("offline_multi_device", "Zum Stornieren ist eine Verbindung zum Sync-Server nötig.");
+                let mut accepted = false;
+                for _ in 0..FINALIZE_ATTEMPTS {
+                    let net = match self.net() {
+                        Ok(net) => net,
+                        Err(SyncFail::Off) => return Err(need_server()),
+                        Err(other) => return Err(other.into_error()),
+                    };
+                    let head = match self.run_sync_with(&net) {
+                        Ok(head) => head,
+                        Err(SyncFail::Offline) => return Err(need_server()),
+                        Err(other) => return Err(other.into_error()),
+                    };
+                    self.write_at(net.generation, |ctx| {
+                        let (change, blob_id) = storno_change(ctx, &args.id, &storno_id, &reason)?;
+                        let device_seq = meta_u64(ctx.conn(), "device_seq")? + 1;
+                        let ring = load_keyring(ctx.conn())?;
+                        let batch = ChangeBatch { changes: vec![change], seen: crate::sync::all_seen(ctx)?, snapshot: false };
+                        let envelope = envelope::seal(&batch, net.practice_id, ctx.keys, device_seq, ring.current())?;
+                        ctx.conn().execute(
+                            "INSERT INTO sealed (device_seq, envelope, changes, base_seq, payload, blob) VALUES (?1, ?2, 1, ?3, ?4, ?5)",
+                            params![device_seq as i64, serde_json::to_string(&envelope)?, head as i64, serde_json::to_string(&batch.changes)?, blob_id],
+                        )?;
+                        meta_set(ctx.conn(), "device_seq", &device_seq.to_string())?;
+                        Ok(())
+                    })?;
+                    match self.settle_exclusive(&net) {
+                        Ok(Settled::Accepted) => {
+                            accepted = true;
+                            break;
+                        }
+                        Ok(Settled::Refused) => continue,
+                        Ok(Settled::Nothing) => return Err(internal("Storno")),
+                        Err(SyncFail::Offline) => {
+                            return fail("offline", "Die Verbindung zum Sync-Server ist beim Stornieren abgebrochen. Bitte nach der nächsten Synchronisierung prüfen.");
+                        }
+                        Err(other) => return Err(other.into_error()),
+                    }
+                }
+                if !accepted {
+                    return fail("busy", "Die Rechnung konnte nicht storniert werden, weil andere Geräte gleichzeitig Rechnungen abschließen. Bitte noch einmal versuchen.");
+                }
+            }
+        }
+        self.invoice_get(&storno_id)
+    }
+
+    // ---- Mahnungen (payment reminders) ----------------------------------------------------------------------
+
+    /// Creates a new payment reminder (level 1..=3) for an open, finalized, non-Storno, non-cancelled invoice.
+    pub(crate) fn reminder_create(&self, args: &ReminderCreateArgs) -> Result<Value> {
+        self.ensure_images()?;
+        let id = self.write(|ctx| {
+            let invoice = load_named(ctx, &args.invoice_id)?;
+            if !invoice.locked() {
+                return invalid("Für einen Entwurf kann keine Mahnung erstellt werden.");
+            }
+            if invoice.is_storno() {
+                return invalid("Für eine Stornorechnung kann keine Mahnung erstellt werden.");
+            }
+            if cancelled_by(ctx, &args.invoice_id)?.is_some() {
+                return invalid("Für eine stornierte Rechnung kann keine Mahnung erstellt werden.");
+            }
+            if !invoice.is_open() {
+                return invalid("Die Rechnung ist bereits bezahlt.");
+            }
+            let existing = reminder::for_invoice(ctx, &args.invoice_id)?;
+            let level = existing.iter().map(|(_, r)| r.level).max().unwrap_or(0) + 1;
+            if level > 3 {
+                return invalid("Es wurden bereits alle 3 Mahnstufen erstellt.");
+            }
+            let practice = load_practice(ctx)?;
+            let client = load_client(ctx, &invoice.client_id)?;
+            let template = template_of(ctx, &client)?;
+            let number = invoice.number.ok_or_else(|| internal("Rechnungsnummer"))?;
+            let date = today();
+            let due_on = match args.due_on.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(d) => {
+                    if !is_date(d) {
+                        return invalid("Fällig am: bitte ein gültiges Datum eingeben.");
+                    }
+                    d.to_string()
+                }
+                None => add_days(&date, i64::from(practice.reminder_term_days)).unwrap_or_else(|| date.clone()),
+            };
+            let fee = match &args.fee {
+                Some(v) if !v.is_null() => Money::from_value(v).ok_or_else(|| err("invalid", "Mahnspesen: bitte einen Betrag ab 0 eingeben."))?,
+                _ => practice.reminder_fee,
+            };
+            let body = match args.body.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(b) => {
+                    if b.chars().count() > 10_000 {
+                        return invalid("Text: höchstens 10000 Zeichen.");
+                    }
+                    b.to_string()
+                }
+                None => reminder::default_body(level).to_string(),
+            };
+            let data = ReminderData {
+                header: practice_header(ctx, &practice, true)?,
+                client_name: client.full_name(),
+                client_street: some(&client.street),
+                client_zip_city: some(&format!("{} {}", client.zip_code, client.city)),
+                client_salutation: format!("{},", client.anrede(template.as_ref())),
+                invoice_number: number.to_string(),
+                invoice_date: german_date(&invoice.date),
+                original_due_date: german_date(&invoice.effective_due(&practice)),
+                invoice_amount_cents: invoice.amount.0,
+                level,
+                date: german_date(&date),
+                due_on: german_date(&due_on),
+                fee_cents: fee.0,
+                total_cents: invoice.amount.0 + fee.0,
+                body: body.clone(),
+                variables: values(&invoice, number, &client, &practice, template.as_ref()),
+                account_holder: practice.account_holder.clone(),
+                iban: practice.iban.clone(),
+                bic: practice.bic.clone(),
+                letterhead_image: letterhead_image(ctx, &practice)?,
+            };
+            let pdf = render_reminder(&data).map_err(|e| match e {
+                easyprax_docs::DocError::Image(_) => err("invalid", "Logo, Unterschrift oder Briefpapier lassen sich nicht einfügen."),
+                other => internal(format!("Mahnungs-PDF ({other})")),
+            })?;
+            let filename = format!("Mahnung-{number}-M{level}.pdf");
+            let pdf_ref = blobs::put(ctx.conn(), ctx.data_dir, &filename, "application/pdf", &pdf)?;
+            let rem_id = new_id();
+            let rem = Reminder {
+                client_id: invoice.client_id.clone(),
+                invoice_id: args.invoice_id.clone(),
+                level,
+                date,
+                due_on,
+                fee,
+                body,
+                sent_at: None,
+                pdf: pdf_ref,
+                created_at: now_iso(),
+            };
+            let fields = to_fields(&rem)?.into_iter().collect();
+            ctx.store.write(REMINDER, &rem_id, fields)?;
+            Ok(rem_id)
+        })?;
+        self.read(|ctx| Ok(Value::Object(reminder::get(ctx, &id)?)))
+    }
+
+    fn reminder_pdf_bytes(&self, id: &str) -> Result<(Vec<u8>, String)> {
+        let (blob_id, filename) = self.read(|ctx| {
+            let rem = load_reminder(ctx, id)?;
+            let inv = load_invoice(ctx, &rem.invoice_id).ok();
+            let num = inv.and_then(|i| i.number).map(|n| n.to_string()).unwrap_or_else(|| "Rechnung".into());
+            let blob = rem.pdf.get("id").and_then(Value::as_str).ok_or_else(|| internal("Mahnungs-PDF fehlt"))?.to_string();
+            Ok((blob, format!("Mahnung-{num}-M{}.pdf", rem.level)))
+        })?;
+        Ok((self.blob_bytes(&blob_id)?.0, filename))
+    }
+
+    pub(crate) fn reminder_pdf(&self, id: &str) -> Result<Value> {
+        let (pdf, filename) = self.reminder_pdf_bytes(id)?;
+        Ok(json!({ "pdf": b64(&pdf), "filename": filename }))
+    }
+
+    pub(crate) fn reminder_export(&self, args: &ReminderExportArgs) -> Result<Value> {
+        let target = export_target(&self.data_dir, &args.path)?;
+        let (pdf, _) = self.reminder_pdf_bytes(&args.id)?;
+        write_export(&target, &pdf).map_err(|e| err("invalid", format!("Die Datei lässt sich dort nicht speichern ({e}).")))?;
+        Ok(json!({}))
+    }
+
+    pub(crate) fn reminder_send(&self, args: &ReminderSendArgs) -> Result<Value> {
+        if args.mode.trim() == "program" {
+            return self.reminder_mail_open(&args.id);
+        }
+        let (pdf, filename) = self.reminder_pdf_bytes(&args.id)?;
+        let (config, mail, client_id, invoice_id, copy, generation) = {
+            let mut state = self.state();
+            state.last_touch = std::time::Instant::now();
+            let generation = state.generation;
+            let ctx = state.ready()?.ctx(&self.data_dir);
+            let rem = load_reminder(&ctx, &args.id)?;
+            let invoice = load_named(&ctx, &rem.invoice_id)?;
+            let client = load_client(&ctx, &rem.client_id)?;
+            if client.email.is_empty() {
+                return fail("no_email", "Bei dieser Person ist keine E-Mail-Adresse eingetragen.");
+            }
+            if client.invoice_password.is_empty() {
+                return invalid("Bei dieser Person fehlt das Passwort für Rechnungen.");
+            }
+            let practice = load_practice(&ctx)?;
+            let template = template_of(&ctx, &client)?;
+            let number = invoice.number.map(|n| n.to_string()).unwrap_or_default();
+            let title = reminder_title(rem.level);
+            let subject = format!("{title} – Rechnung Nr. {number}");
+            let body = practice.signed(&format!(
+                "{},\n\nim Anhang erhalten Sie eine {title} zu Rechnung Nr. {number} vom {} (neue Zahlungsfrist: {}).",
+                client.anrede(template.as_ref()),
+                german_date(&invoice.date),
+                german_date(&rem.due_on),
+            ));
+            let encrypted = encrypt_pdf(&pdf, &client.invoice_password)
+                .map_err(|_| err("invalid", "Das Passwort für Rechnungen enthält Zeichen, mit denen sich ein PDF nicht schützen lässt."))?;
+            let copy = practice.mail_copy && !practice.sender_email.is_empty();
+            let mail = Mail {
+                from_name: practice.sender_name.clone(),
+                from_email: practice.sender_email.clone(),
+                to: client.email.clone(),
+                bcc: copy.then(|| practice.sender_email.clone()),
+                subject,
+                body,
+                attachment: Some(Attachment { filename, mime: "application/pdf".into(), data: encrypted }),
+            };
+            (smtp_config(&practice)?, mail, rem.client_id.clone(), rem.invoice_id.clone(), copy, generation)
+        };
+        let sent = self.options.mailer.send(&config, &mail);
+        let entry = MailLog {
+            client_id: Some(client_id),
+            invoice_id: Some(invoice_id),
+            recipient: mail.to.clone(),
+            kind: "reminder".into(),
+            subject: mail.subject.clone(),
+            ok: sent.is_ok(),
+            error: sent.as_ref().err().map(log_text).unwrap_or_default(),
+            copy,
+            ..MailLog::default()
+        };
+        self.write_at(generation, |ctx| {
+            settings::add_mail_log(ctx, entry)?;
+            if sent.is_ok() {
+                ctx.store.write(REMINDER, &args.id, [("sent_at".to_string(), json!(now_iso()))].into())?;
+            }
+            Ok(())
+        })?;
+        match sent {
+            Ok(()) => self.read(|ctx| Ok(Value::Object(reminder::get(ctx, &args.id)?))),
+            Err(e) => Err(mail_failure("Die Mahnung wurde nicht verschickt:", &e)),
+        }
+    }
+
+    /// Hands a payment reminder's encrypted PDF to the user's own mail program ("Als Mail öffnen").
+    pub(crate) fn reminder_mail_open(&self, id: &str) -> Result<Value> {
+        self.host.mail_program().map_err(|message| err("unsupported", message))?;
+        let (pdf, filename) = self.reminder_pdf_bytes(id)?;
+        let (draft, client_id, invoice_id, generation) = {
+            let mut state = self.state();
+            state.last_touch = std::time::Instant::now();
+            let generation = state.generation;
+            let ctx = state.ready()?.ctx(&self.data_dir);
+            let rem = load_reminder(&ctx, id)?;
+            let invoice = load_named(&ctx, &rem.invoice_id)?;
+            let client = load_client(&ctx, &rem.client_id)?;
+            if client.invoice_password.is_empty() {
+                return invalid("Bei dieser Person fehlt das Passwort für Rechnungen.");
+            }
+            let practice = load_practice(&ctx)?;
+            let template = template_of(&ctx, &client)?;
+            let number = invoice.number.map(|n| n.to_string()).unwrap_or_default();
+            let title = reminder_title(rem.level);
+            let subject = format!("{title} – Rechnung Nr. {number}");
+            let body = practice.signed(&format!(
+                "{},\n\nim Anhang erhalten Sie eine {title} zu Rechnung Nr. {number} vom {} (neue Zahlungsfrist: {}).",
+                client.anrede(template.as_ref()),
+                german_date(&invoice.date),
+                german_date(&rem.due_on),
+            ));
+            let encrypted = encrypt_pdf(&pdf, &client.invoice_password)
+                .map_err(|_| err("invalid", "Das Passwort für Rechnungen enthält Zeichen, mit denen sich ein PDF nicht schützen lässt."))?;
+            let draft = crate::MailDraft {
+                from: practice.sender_email.clone(),
+                to: client.email.clone(),
+                subject,
+                body,
+                attachment_name: filename,
+                attachment: encrypted,
+            };
+            (draft, rem.client_id.clone(), rem.invoice_id.clone(), generation)
+        };
+        let opened = self.host.open_mail(&draft);
+        let entry = MailLog {
+            client_id: Some(client_id),
+            invoice_id: Some(invoice_id),
+            recipient: draft.to.clone(),
+            kind: "reminder".into(),
+            subject: draft.subject.clone(),
+            ok: opened.is_ok(),
+            error: opened.as_ref().err().map(|e| format!("Mailprogramm: {e}")).unwrap_or_default(),
+            via: "program".into(),
+            ..MailLog::default()
+        };
+        self.write_at(generation, |ctx| {
+            settings::add_mail_log(ctx, entry)?;
+            if opened.is_ok() {
+                ctx.store.write(REMINDER, id, [("sent_at".to_string(), json!(now_iso()))].into())?;
+            }
+            Ok(())
+        })?;
+        match opened {
+            Ok(()) => self.read(|ctx| Ok(Value::Object(reminder::get(ctx, id)?))),
+            Err(e) => fail("mail_program", format!("Das Mailprogramm ließ sich nicht öffnen ({e}).")),
+        }
+    }
+
     /// Finalises if still a draft, then mails the encrypted PDF; also "Erneut senden" and, with `again`, a
     /// second mail of an invoice already sent (every send is logged; `sent_at`/`sent_to` name the latest).
     pub(crate) fn invoice_send(&self, args: &SendArgs) -> Result<Value> {
@@ -496,11 +980,11 @@ impl Core {
             }
             let client = load_client(ctx, &invoice.client_id)?;
             if client.email.is_empty() {
-                return fail("no_email", "In der Akte ist keine E-Mail-Adresse eingetragen.");
+                return fail("no_email", "Bei dieser Person ist keine E-Mail-Adresse eingetragen.");
             }
             smtp_config(&load_practice(ctx)?)?;
             if client.invoice_password.is_empty() {
-                return invalid("In der Akte fehlt das Passwort für Rechnungen.");
+                return invalid("Bei dieser Person fehlt das Passwort für Rechnungen.");
             }
             Ok(!invoice.locked())
         })?;
@@ -528,7 +1012,7 @@ impl Core {
                 (subject, body) = (s.clone(), b.clone());
             }
             let encrypted = encrypt_pdf(&pdf, &client.invoice_password)
-                .map_err(|_| err("invalid", "Das Passwort für Rechnungen in der Akte enthält Zeichen, mit denen sich ein PDF nicht schützen lässt."))?;
+                .map_err(|_| err("invalid", "Das Passwort für Rechnungen enthält Zeichen, mit denen sich ein PDF nicht schützen lässt."))?;
             let copy = practice.mail_copy && !practice.sender_email.is_empty();
             let mail = Mail {
                 from_name: practice.sender_name.clone(),
@@ -583,7 +1067,7 @@ impl Core {
                 return fail("already_sent", "Diese Rechnung wurde schon verschickt.");
             }
             if load_client(ctx, &invoice.client_id)?.invoice_password.is_empty() {
-                return invalid("In der Akte fehlt das Passwort für Rechnungen.");
+                return invalid("Bei dieser Person fehlt das Passwort für Rechnungen.");
             }
             Ok(())
         })?;
@@ -603,7 +1087,7 @@ impl Core {
             let practice = load_practice(&ctx)?;
             let (subject, body, filename) = mail_texts(&ctx, &invoice, &client, &practice)?;
             let encrypted = encrypt_pdf(&pdf, &client.invoice_password)
-                .map_err(|_| err("invalid", "Das Passwort für Rechnungen in der Akte enthält Zeichen, mit denen sich ein PDF nicht schützen lässt."))?;
+                .map_err(|_| err("invalid", "Das Passwort für Rechnungen enthält Zeichen, mit denen sich ein PDF nicht schützen lässt."))?;
             let draft = crate::MailDraft { from: practice.sender_email.clone(), to: client.email.clone(), subject, body, attachment_name: filename, attachment: encrypted };
             (draft, invoice.client_id.clone(), generation)
         };
@@ -645,7 +1129,7 @@ impl Core {
         if encrypted {
             let password = self.read(|ctx| Ok(load_client(ctx, &invoice.client_id)?.invoice_password))?;
             if password.is_empty() {
-                return invalid("In der Akte fehlt das Passwort für Rechnungen.");
+                return invalid("Bei dieser Person fehlt das Passwort für Rechnungen.");
             }
             pdf = encrypt_pdf(&pdf, &password).map_err(|e| internal(format!("PDF-Verschlüsselung ({e})")))?;
         }

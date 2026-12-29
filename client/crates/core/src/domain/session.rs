@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::settings::{self, SessionField};
-use super::{load, new_id, out, patched, to_fields, Ctx, CLIENT, INVOICE, SESSION};
+use super::{load, new_id, out, patched, to_fields, Ctx, CLIENT, CLIENT_GROUP, INVOICE, SESSION};
 use crate::error::{invalid, not_found, Result};
 use crate::store::Fields;
 use crate::util::{is_date, now_iso, today, Units};
@@ -32,6 +32,8 @@ pub(crate) struct Session {
     pub(crate) files: Vec<Value>,
     /// Linked calendar appointment (optional, set when created from Kalender → "Sitzung dokumentieren").
     pub(crate) appointment_id: Option<String>,
+    /// Linked family / couple / group (optional).
+    pub(crate) group_id: Option<String>,
     pub(crate) created_at: String,
     pub(crate) updated_at: String,
 }
@@ -85,6 +87,8 @@ impl Flags {
 struct SessionView {
     fields: Vec<(String, SessionField)>,
     kinds: Flags,
+    /// kind id → one-letter key (`SessionKind.key`)
+    kind_keys: BTreeMap<String, String>,
     /// session id → id of the invoice made from it
     invoices: BTreeMap<String, String>,
     /// (client id, date) → an invoice without a session link (imported ones), matched to the session of that day
@@ -94,6 +98,8 @@ struct SessionView {
     numbers: BTreeMap<String, u32>,
     /// session id → running number over all sessions of the practice
     overall: BTreeMap<String, u32>,
+    /// client_group id → group name
+    groups: BTreeMap<String, String>,
 }
 
 /// Units of a session: as chosen, else whole units from the minutes (round half up, at least one).
@@ -109,21 +115,31 @@ pub(crate) fn units_from_minutes(minutes: Option<u32>, minutes_per_unit: u32) ->
 
 impl SessionView {
     fn load(ctx: &Ctx) -> Result<Self> {
+        let all_kinds = settings::kinds(ctx)?;
+        let kind_keys = all_kinds.iter().map(|(id, k)| (id.clone(), k.key.clone())).collect();
+        let kinds = Flags(all_kinds.into_iter().map(|(id, k)| (id, (k.counts, k.counts_session))).collect());
         Ok(Self {
             fields: settings::fields(ctx)?,
-            kinds: Flags::load(ctx)?,
+            kinds,
+            kind_keys,
             invoices: invoice_of_sessions(ctx)?,
             by_day: invoices_without_session(ctx)?,
             minutes_per_unit: super::practice::load_practice(ctx)?.minutes_per_unit,
             numbers: numbers(ctx)?,
             overall: overall_numbers(ctx)?,
+            groups: super::roadmap::group_names(ctx)?,
         })
     }
 
     fn out(&self, id: &str, session: &Session, entries: &Entries) -> Result<Map<String, Value>> {
         let mut map = out(id, session)?;
         map.insert("files".into(), super::files_out(&session.files));
-        map.insert("kind_id".into(), json!(session.kind_id.as_ref().filter(|k| self.kinds.has(k))));
+        let valid_kind = session.kind_id.as_ref().filter(|k| self.kinds.has(k));
+        map.insert("kind_id".into(), json!(valid_kind));
+        map.insert("kind_key".into(), json!(valid_kind.and_then(|k| self.kind_keys.get(k))));
+        let group_id = session.group_id.as_ref().filter(|g| self.groups.contains_key(*g));
+        map.insert("group_id".into(), json!(group_id));
+        map.insert("group_name".into(), json!(group_id.and_then(|g| self.groups.get(g))));
         // The values in force: the session's own, else its kind's (older sessions).
         let (counts, sitting) = self.kinds.of(session.kind_id.as_deref(), session.counts, session.counts_session);
         map.insert("counts".into(), json!(counts));
@@ -184,19 +200,31 @@ fn invoices_without_session(ctx: &Ctx) -> Result<BTreeMap<(String, String), Stri
     Ok(out)
 }
 
-/// session id → its running number ("Nr.") within its client: 1 for the first session, ordered by date, then
-/// creation time, then id. Computed, never stored, so it needs no coordination between devices (Stefan 2026-12-08).
+/// session id → its running number ("Nr.") within its client: 1 for the first counting sitting, ordered by date,
+/// then creation time, then id. Sessions with `counts_session == false` are omitted (no number).
+/// Computed, never stored, so it needs no coordination between devices (Stefan 2026-12-08).
 pub(crate) fn numbers(ctx: &Ctx) -> Result<BTreeMap<String, u32>> {
+    let flags = Flags::load(ctx)?;
     let mut stmt = ctx.conn().prepare(
-        "SELECT id, json_extract(fields, '$.client_id'), json_extract(fields, '$.date'), json_extract(fields, '$.created_at')
+        "SELECT id, json_extract(fields, '$.client_id'), json_extract(fields, '$.date'), json_extract(fields, '$.created_at'),
+                json_extract(fields, '$.kind_id'), json_extract(fields, '$.counts_session')
          FROM records WHERE type = ?1 AND deleted_hlc IS NULL",
     )?;
     let mut rows: Vec<(String, String, String, String)> = Vec::new();
     for row in stmt.query_map([SESSION], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<i64>>(5)?.map(|v| v != 0),
+        ))
     })? {
-        let (id, client, date, created) = row?;
-        rows.push((client.unwrap_or_default(), date.unwrap_or_default(), created.unwrap_or_default(), id));
+        let (id, client, date, created, kind_id, own_sitting) = row?;
+        if flags.of(kind_id.as_deref(), None, own_sitting).1 {
+            rows.push((client.unwrap_or_default(), date.unwrap_or_default(), created.unwrap_or_default(), id));
+        }
     }
     rows.sort();
     let mut out = BTreeMap::new();
@@ -213,17 +241,29 @@ pub(crate) fn numbers(ctx: &Ctx) -> Result<BTreeMap<String, u32>> {
     Ok(out)
 }
 
-/// session id → running number over ALL sessions ("Lfd. Nr." of the list): oldest = 1, ordered by date, then
-/// creation time, then id. Computed, never stored (Stefan 2026-12-08).
+/// session id → running number over ALL counting sittings ("Lfd. Nr." of the list): oldest = 1, ordered by date,
+/// then creation time, then id. Sessions with `counts_session == false` are omitted. Computed, never stored (Stefan 2026-12-08).
 pub(crate) fn overall_numbers(ctx: &Ctx) -> Result<BTreeMap<String, u32>> {
+    let flags = Flags::load(ctx)?;
     let mut stmt = ctx.conn().prepare(
-        "SELECT json_extract(fields, '$.date'), json_extract(fields, '$.created_at'), id
+        "SELECT json_extract(fields, '$.date'), json_extract(fields, '$.created_at'), id,
+                json_extract(fields, '$.kind_id'), json_extract(fields, '$.counts_session')
          FROM records WHERE type = ?1 AND deleted_hlc IS NULL",
     )?;
     let mut rows: Vec<(String, String, String)> = Vec::new();
-    for row in stmt.query_map([SESSION], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?)))? {
-        let (date, created, id) = row?;
-        rows.push((date.unwrap_or_default(), created.unwrap_or_default(), id));
+    for row in stmt.query_map([SESSION], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<i64>>(4)?.map(|v| v != 0),
+        ))
+    })? {
+        let (date, created, id, kind_id, own_sitting) = row?;
+        if flags.of(kind_id.as_deref(), None, own_sitting).1 {
+            rows.push((date.unwrap_or_default(), created.unwrap_or_default(), id));
+        }
     }
     rows.sort();
     Ok(rows.into_iter().enumerate().map(|(n, (_, _, id))| (id, n as u32 + 1)).collect())
@@ -265,7 +305,7 @@ pub(crate) fn save(ctx: &Ctx, id: Option<&str>, patch: &Map<String, Value>) -> R
         s.files = super::files_in(ctx, &base.files, wanted)?;
     }
     if stored.is_some() && s.client_id != base.client_id {
-        return invalid("Die Sitzung gehört zu einer Akte und lässt sich nicht verschieben.");
+        return invalid("Die Sitzung gehört zu einer anderen Person und lässt sich nicht verschieben.");
     }
     if ctx.store.get(CLIENT, &s.client_id)?.is_none() {
         return invalid("Bitte eine Klientin / einen Klienten wählen.");
@@ -289,6 +329,12 @@ pub(crate) fn save(ctx: &Ctx, id: Option<&str>, patch: &Map<String, Value>) -> R
     if let Some(kind) = &s.kind_id {
         if ctx.store.get(super::SESSION_KIND, kind)?.is_none() {
             s.kind_id = None;
+        }
+    }
+    s.group_id = s.group_id.take().map(|g| g.trim().to_string()).filter(|g| !g.is_empty());
+    if let Some(gid) = &s.group_id {
+        if ctx.store.get(CLIENT_GROUP, gid)?.is_none() {
+            s.group_id = None;
         }
     }
     // The heading is a snapshot of the field's label at saving time; texts of deleted fields are kept.

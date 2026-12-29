@@ -8,7 +8,7 @@ import shutil, sqlite3, subprocess, sys, uuid
 from pathlib import Path
 
 DATA = Path("/var/lib/easyprax-sync")
-TABLES = ["registry", "wrapped_keys", "tokens", "challenges", "pairings", "changes", "blobs", "practice_schema", "meet_keys"]
+TABLES = ["registry", "wrapped_keys", "tokens", "challenges", "pairings", "changes", "device_seqs", "blobs", "practice_schema", "meet_keys"]
 
 pid = uuid.UUID(sys.argv[1]).bytes if len(sys.argv) == 2 else sys.exit(__doc__)
 subprocess.run(["systemctl", "stop", "easyprax-sync"], check=True)
@@ -18,7 +18,8 @@ try:
         if not db.execute("SELECT 1 FROM practices WHERE id = ?", (pid,)).fetchone():
             sys.exit("no such practice")
         for t in TABLES:
-            db.execute(f"DELETE FROM {t} WHERE practice_id = ?", (pid,))
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (t,)).fetchone():
+                db.execute(f"DELETE FROM {t} WHERE practice_id = ?", (pid,))
         db.execute("DELETE FROM practices WHERE id = ?", (pid,))
     db.execute("VACUUM")
     db.close()

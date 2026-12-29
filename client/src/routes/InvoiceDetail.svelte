@@ -1,14 +1,15 @@
 <script lang="ts">
-  import type { Client, Commands, Invoice, MailPreview, Session } from "../lib/api";
+  import type { Client, Commands, Invoice, MailPreview, Reminder, Session } from "../lib/api";
   import { ask } from "../lib/confirm.svelte";
   import { demo } from "../lib/env";
-  import { euro, formatDate, formatDateTime, today } from "../lib/format";
+  import { addDays, euro, formatDate, formatDateTime, formatMoney, parseMoney, today } from "../lib/format";
   import { downloadPdf, printPdf } from "../lib/pdf";
   import { go, href } from "../lib/router.svelte";
-  import { core, errorCode, errorText, load, term, toast } from "../lib/state.svelte";
+  import { app, core, errorCode, errorText, list, load, remove, term, toast } from "../lib/state.svelte";
   import { INVOICE_KINDS, PAYMENT_METHODS } from "../lib/texts";
   import { deleteDraft } from "../lib/draft-delete";
   import Dialog from "../lib/components/Dialog.svelte";
+  import Icon from "../lib/components/Icon.svelte";
   import InvoiceForm from "./InvoiceForm.svelte";
   import AnonymousInvoice from "../lib/components/AnonymousInvoice.svelte";
   import InvoiceVersions from "../lib/components/InvoiceVersions.svelte";
@@ -22,6 +23,8 @@
   let busy = $state("");
   let error = $state("");
   let invoice = $state<Invoice | null>(null);
+  let relatedInvoice = $state<Invoice | null>(null);
+  let reminders = $state<Reminder[]>([]);
   let client = $state<Client | null>(null);
   let session = $state<Session | null>(null);
   let pdf = $state("");
@@ -35,14 +38,63 @@
   let saveOpen = $state(false);
   let encrypted = $state(true);
 
-  async function reload(): Promise<void> {
-    const i = await load("invoice", id);
-    if (i.anonymized) { invoice = i; client = null; pdf = ""; return; } // no person, no PDF any more
-    const [c, s, p] = await Promise.all([load("client", i.client_id), i.session_id ? load("session", i.session_id) : null, core("invoice_pdf", { id })]);
+  // Storno dialog
+  let cancelOpen = $state(false);
+  let cancelReason = $state("");
+
+  // Reminder create dialog & PDF preview dialog
+  let remOpen = $state(false);
+  let remFee = $state("0,00");
+  let remDueOn = $state("");
+  let remBody = $state("");
+  let remError = $state("");
+  let remPdfOpen = $state(false);
+  let remPdfId = $state("");
+  let remPdfTitle = $state("Mahnung");
+  let remPdfData = $state("");
+  let remPdfFilename = $state("Mahnung.pdf");
+
+  const REMINDER_TITLES: Record<number, string> = {
+    1: "Zahlungserinnerung",
+    2: "1. Mahnung",
+    3: "2. Mahnung",
+  };
+  const REMINDER_DEFAULT_BODIES: Record<number, string> = {
+    1: "bei der Durchsicht meiner Buchhaltung ist mir aufgefallen, dass die unten angeführte Rechnung noch offen ist. Sollte sich Ihre Überweisung mit diesem Schreiben gekreuzt haben, betrachten Sie diese Erinnerung bitte als gegenstandslos.",
+    2: "leider konnte ich bislang keinen Zahlungseingang für die unten angeführte Rechnung feststellen. Ich ersuche Sie höflich, den offenen Betrag bis zum angegebenen Fälligkeitsdatum auf das untenstehende Konto zu überweisen.",
+    3: "trotz meiner bisherigen Erinnerungen ist die unten angeführte Rechnung weiterhin unbeglichen. Ich ersuche Sie dringend, den offenen Betrag bis zum angegebenen Fälligkeitsdatum auf das untenstehende Konto zu überweisen.",
+  };
+
+  const formatVat = (tenths: number): string => {
+    const t = Math.max(0, Math.round(tenths || 0));
+    return t % 10 === 0 ? String(t / 10) : (t / 10).toFixed(1).replace(".", ",");
+  };
+
+  async function reload(targetId: string = id): Promise<void> {
+    const i = await load("invoice", targetId);
+    if (targetId !== id) return;
+    if (i.anonymized) { invoice = i; relatedInvoice = null; reminders = []; client = null; pdf = ""; return; } // no person, no PDF any more
+    const relatedId = i.cancels_id || i.cancelled_by || null;
+    const [c, s, p, rel, remList] = await Promise.all([
+      load("client", i.client_id),
+      i.session_id ? load("session", i.session_id) : null,
+      core("invoice_pdf", { id: targetId }),
+      relatedId ? load("invoice", relatedId).catch(() => null) : null,
+      i.locked ? list("reminder", { client_id: i.client_id }).catch(() => [] as Reminder[]) : Promise.resolve([] as Reminder[]),
+    ]);
+    if (targetId !== id) return;
     invoice = i; client = c; session = s; pdf = p.pdf; filename = p.filename;
+    relatedInvoice = rel;
+    reminders = remList.filter((r) => r.invoice_id === targetId).sort((a, b) => a.level - b.level);
     paidOn = i.last_paid_on ?? today();
   }
-  reload().catch((e) => (error = errorText(e))).finally(() => (loading = false));
+
+  $effect(() => {
+    const currentId = id;
+    loading = true;
+    error = "";
+    reload(currentId).catch((e) => (error = errorText(e))).finally(() => { if (currentId === id) loading = false; });
+  });
 
   /** Runs one action; whatever happens, the invoice is read again (a failed send may still have finalised it). */
   async function act(name: string, fn: () => Promise<unknown>, done = ""): Promise<void> {
@@ -123,6 +175,120 @@
     ])) go(`/rechnungen/${id}/bearbeiten`);
   }
 
+  function openCancel(): void {
+    cancelReason = "";
+    cancelOpen = true;
+  }
+
+  async function confirmCancel(ev: SubmitEvent): Promise<void> {
+    ev.preventDefault();
+    if (busy) return;
+    cancelOpen = false;
+    busy = "cancel"; error = "";
+    try {
+      const storno = await core("invoice_cancel", { id, reason: cancelReason.trim() || undefined });
+      toast(`Stornorechnung ${storno.number} erstellt.`);
+      go(`/rechnungen/${storno.id}`);
+    } catch (e) {
+      error = errorText(e);
+      await reload().catch(() => {});
+    } finally {
+      busy = "";
+    }
+  }
+
+  const nextReminderLevel = $derived(reminders.reduce((m, r) => Math.max(m, r.level), 0) + 1);
+
+  function openReminderCreate(): void {
+    const level = Math.min(3, nextReminderLevel);
+    remFee = formatMoney(app.practice?.reminder_fee ?? "0.00");
+    remDueOn = addDays(today(), app.practice?.reminder_term_days ?? 14);
+    remBody = REMINDER_DEFAULT_BODIES[level] ?? REMINDER_DEFAULT_BODIES[3];
+    remError = "";
+    remOpen = true;
+  }
+
+  async function createReminder(ev: SubmitEvent): Promise<void> {
+    ev.preventDefault();
+    if (busy) return;
+    const fee = parseMoney(remFee || "0");
+    if (fee === null || fee.startsWith("-")) { remError = "Mahngebühr: bitte einen Betrag ab 0,00 € eingeben."; return; }
+    if (!remDueOn) { remError = "Bitte ein Fälligkeitsdatum eingeben."; return; }
+    remError = "";
+    remOpen = false;
+    await act("rem-create", () => core("reminder_create", {
+      invoice_id: id,
+      fee,
+      due_on: remDueOn,
+      body: remBody.trim() || null,
+    }), "Mahnung erstellt.");
+  }
+
+  async function openReminderPdf(r: Reminder): Promise<void> {
+    if (busy) return;
+    busy = `rem-pdf-${r.id}`; error = "";
+    try {
+      const res = await core("reminder_pdf", { id: r.id });
+      remPdfId = r.id;
+      remPdfTitle = r.title || REMINDER_TITLES[r.level] || `Mahnung Stufe ${r.level}`;
+      remPdfData = res.pdf;
+      remPdfFilename = res.filename;
+      remPdfOpen = true;
+    } catch (e) {
+      error = errorText(e);
+    } finally {
+      busy = "";
+    }
+  }
+
+  async function exportReminderPdf(): Promise<void> {
+    if (!remPdfId || busy) return;
+    busy = "rem-export"; error = "";
+    try {
+      if (demo) {
+        await core("reminder_export", { id: remPdfId, filename: remPdfFilename });
+        downloadPdf(remPdfData, remPdfFilename);
+        toast("Demo: Das Mahnungs-PDF wird als Download angeboten.");
+      } else {
+        const args: Commands["reminder_export"]["args"] & { path?: string } = { id: remPdfId, filename: remPdfFilename };
+        if (import.meta.env.VITE_CORE_BRIDGE) args.path = `${import.meta.env.VITE_CORE_BRIDGE_EXPORT_DIR ?? "."}/${remPdfFilename}`;
+        await core("reminder_export", args);
+        toast("Mahnungs-PDF gespeichert.");
+      }
+    } catch (e) {
+      if (errorCode(e) !== "cancelled") error = errorText(e);
+    } finally {
+      busy = "";
+    }
+  }
+
+  async function printReminderPdf(): Promise<void> {
+    if (busy || !remPdfData) return;
+    busy = "rem-print";
+    try { await printPdf(remPdfData); } catch { error = "Das Drucken hat nicht geklappt."; } finally { busy = ""; }
+  }
+
+  async function sendReminder(r: Reminder): Promise<void> {
+    if (busy) return;
+    if (r.sent_at && !(await ask(`Diese Mahnung wurde am ${formatDateTime(r.sent_at)} schon verschickt. Noch einmal direkt senden?`, "Erneut senden"))) return;
+    await act(`rem-send-${r.id}`, () => core("reminder_send", { id: r.id, mode: "smtp" }), "Mahnung verschickt.");
+  }
+
+  async function openReminderMail(r: Reminder): Promise<void> {
+    if (busy) return;
+    if (r.sent_at && !(await ask(`Diese Mahnung wurde am ${formatDateTime(r.sent_at)} schon verschickt. Noch einmal im Mailprogramm öffnen?`, "Erneut öffnen"))) return;
+    await act(`rem-mail-${r.id}`, async () => {
+      await core("reminder_mail_open", { id: r.id });
+      if (demo) toast("Demo: Im Browser gibt es kein Mailprogramm; die Mahnung gilt als verschickt.");
+      else toast("Die Mahnung ist im Mailprogramm geöffnet, mit dem verschlüsselten PDF im Anhang.", "ok", 9000);
+    });
+  }
+
+  async function deleteReminder(r: Reminder): Promise<void> {
+    if (busy || !(await ask(`${r.title || `Mahnung Stufe ${r.level}`} wirklich löschen?`, "Löschen", true))) return;
+    await act(`rem-del-${r.id}`, () => remove("reminder", r.id), "Mahnung gelöscht.");
+  }
+
   async function saveAs(): Promise<void> {
     saveOpen = false;
     if (busy) return;
@@ -160,22 +326,31 @@
 {:else if invoice?.anonymized}<AnonymousInvoice {invoice} />
 {:else if invoice && client}
   {@const i = invoice}
-  <div class="row"><h1>Rechnung {#if i.locked}{i.number}{:else}<span class="provisional">{i.provisional_number}</span> <span class="tag">Entwurf</span>{/if}</h1>
+  {@const isStorno = !!i.cancels_id || i.status === "storno"}
+  {@const isCancelled = !!i.cancelled_by || i.status === "storniert"}
+  <div class="row"><h1>{isStorno ? "Stornorechnung" : "Rechnung"} {#if i.locked}{i.number}{:else}<span class="provisional">{i.provisional_number}</span> <span class="tag">Entwurf</span>{/if}</h1>
     <span class="acts">
       {#if session}<a class="btn secondary" href={href(`/sitzungen/${session.id}`)}>Zur Sitzung</a>{/if}
       <button type="button" class="btn secondary" class:busy={busy === "print"} disabled={!!busy || !pdf} onclick={print}>Drucken</button>
       {#if i.locked}<button type="button" class="btn secondary" class:busy={busy === "export"} disabled={!!busy} onclick={() => (saveOpen = true)}>PDF speichern unter …</button>{/if}
-      {#if i.locked && !i.imported && !i.sent_at}<button type="button" class="btn secondary" disabled={!!busy} onclick={edit}>Bearbeiten</button>{/if}
-      {#if i.imported}<a class="btn secondary" href={href(`/rechnungen/${id}/bearbeiten`)}>Bearbeiten</a>{/if}
+      {#if i.locked && !i.imported && !i.sent_at && !isStorno && !isCancelled}<button type="button" class="btn secondary" disabled={!!busy} onclick={edit}>Bearbeiten</button>{/if}
+      {#if i.imported && !isStorno && !isCancelled}<a class="btn secondary" href={href(`/rechnungen/${id}/bearbeiten`)}>Bearbeiten</a>{/if}
+      {#if i.locked && !isStorno && !isCancelled}<button type="button" class="btn secondary" class:busy={busy === "cancel"} disabled={!!busy} onclick={openCancel}>Stornieren / Gutschrift</button>{/if}
     </span></div>
   <div class:draftcols={!i.locked}>
-  {#if !i.locked}<aside class="draftform"><InvoiceForm {id} embedded onsaved={reload} /></aside>{/if}
+  {#if !i.locked}<aside class="draftform"><InvoiceForm {id} embedded onsaved={() => reload()} /></aside>{/if}
   <div class="main">
   <div class="grid">
     {#if i.locked}<div class="card">
       <dl>
         <dt>{term("Klient:in")}</dt><dd><a href={href(`/klienten/${client.id}`)}>{client.full_name}</a></dd>
         <dt>Datum</dt><dd>{formatDate(i.date)}</dd>
+        {#if i.cancels_id}
+          <dt>Storno zu</dt><dd><a href={href(`/rechnungen/${i.cancels_id}`)}>Rechnung {relatedInvoice?.number ?? i.cancels_id}</a>{#if i.cancel_reason} <span class="muted">({i.cancel_reason})</span>{/if}</dd>
+        {/if}
+        {#if i.cancelled_by}
+          <dt>Storniert durch</dt><dd><a href={href(`/rechnungen/${i.cancelled_by}`)}>Stornorechnung {relatedInvoice?.number ?? i.cancelled_by}</a></dd>
+        {/if}
         {#if i.service != null}
           <!-- since 0.2.2: the invoice's own text, never the session kind's -->
           <dt>Dienstleistung</dt><dd><span class="lines">{i.service || INVOICE_KINDS[i.kind]}</span>{#if i.kind === "T"}, {formatUnits(i.units)} Einheit(en){/if}
@@ -186,16 +361,30 @@
           <dt>Dienstleistung</dt><dd>{i.session_kind_label || INVOICE_KINDS[i.kind]}{#if i.kind === "T"}, {formatUnits(i.units)} Einheit(en){/if}
             {#if i.session_kind_label && i.session_kind_label !== INVOICE_KINDS[i.kind]}<span class="muted">(abgerechnet als {INVOICE_KINDS[i.kind]})</span>{/if}</dd>
         {/if}
-        <dt>Betrag</dt><dd>{euro(i.amount)}</dd>
+        {#if (i.vat_rate ?? 0) > 0}
+          <dt>Netto</dt><dd>{euro(i.net)}</dd>
+          <dt>USt ({formatVat(i.vat_rate)} %)</dt><dd>{euro(i.vat)}</dd>
+          <dt>Brutto</dt><dd><strong>{euro(i.amount)}</strong></dd>
+        {:else}
+          <dt>Betrag</dt><dd>{euro(i.amount)}</dd>
+        {/if}
         <dt>Zahlungsart</dt><dd>{PAYMENT_METHODS[i.payment_method]}</dd>
-        {#if !i.cash}<dt>Fällig</dt><dd>{formatDate(i.due_on) || "–"}{#if i.is_overdue} <span class="tag warn">überfällig</span>{/if}</dd>{/if}
-        {#if session}<dt>Sitzung</dt><dd><a href={href(`/sitzungen/${session.id}`)}>{session.nr ? `Nr. ${session.nr}, ` : ""}{formatDate(session.date)}</a></dd>{/if}
+        {#if !i.cash && !isStorno}<dt>Fällig</dt><dd>{formatDate(i.due_on) || "–"}{#if i.is_overdue} <span class="tag warn">überfällig</span>{/if}</dd>{/if}
+        {#if session}<dt>Sitzung</dt><dd><a href={href(`/sitzungen/${session.id}`)}>{session.nr ? `Nr. ${session.nr}, ` : session.kind_key ? `${session.kind_key}, ` : ""}{formatDate(session.date)}</a></dd>{/if}
         {#if i.service == null}<dt>Diagnose angeben</dt><dd>{i.show_diagnosis === "J" ? "angeben" : i.show_diagnosis === "N" ? "nicht angeben" : "wie eingestellt"}</dd>{/if}
         <dt>Bemerkungen</dt><dd>{i.remarks || "–"}</dd>
-        <dt>Status</dt><dd><StatusBadge invoice={i} /></dd>
-        {#if i.locked}
-          <dt>Bezahlt</dt><dd>{#if i.cash}{i.payment_method === "K" ? "mit Karte" : "bar"}{:else if i.paid_on}{formatDate(i.paid_on)}{:else}offen{/if}
-            {#if !i.cash}
+        <dt>Status</dt><dd>
+          {#if i.status === "storno"}
+            <span class="tag warn">Storno</span>{#if i.not_sent} <span class="tag warn">nicht verschickt</span>{/if}
+          {:else if i.status === "storniert"}
+            <span class="tag">Storniert</span>{#if i.not_sent} <span class="tag warn">nicht verschickt</span>{/if}
+          {:else}
+            <StatusBadge invoice={i} />
+          {/if}
+        </dd>
+        {#if i.locked && !isStorno}
+          <dt>Bezahlt</dt><dd>{#if i.cash}{i.payment_method === "K" ? "mit Karte" : "bar"}{:else if i.paid_on}{formatDate(i.paid_on)}{:else}{isCancelled ? "–" : "offen"}{/if}
+            {#if !i.cash && !isCancelled}
               <form class="paid-form" onsubmit={(e) => { e.preventDefault(); void act("paid", () => core("invoice_set_paid", { id, paid_on: i.paid_on ? null : paidOn }), i.paid_on ? "Zurück auf offen gesetzt." : "Als bezahlt markiert."); }}>
                 {#if i.paid_on}<button class="btn small secondary" disabled={!!busy}>Zurück auf offen</button>
                 {:else}<input type="date" bind:value={paidOn} max={today()} required aria-label="Bezahlt am">
@@ -216,7 +405,7 @@
           <h2>Abgeschlossen</h2>
           <p>am {formatDateTime(i.finalized_at)}{#if i.not_sent}; die <strong>E-Mail wurde nicht verschickt</strong>{:else}, ohne E-Mail (zum Drucken){/if}.<br>
             {#if i.edited_at}Zuletzt bearbeitet am {formatDateTime(i.edited_at)}.<br>{/if}
-            {#if !i.imported}<span class="muted">Bis zum Verschicken lässt sich die Rechnung noch bearbeiten; jede Fassung behält ihr PDF.</span>{/if}</p>
+            {#if !i.imported && !isStorno && !isCancelled}<span class="muted">Bis zum Verschicken lässt sich die Rechnung noch bearbeiten; jede Fassung behält ihr PDF.</span>{/if}</p>
           {#if i.not_sent || !i.imported}
             <div class="acts"><button type="button" class="btn" class:busy={busy === "send" || busy === "preview"} disabled={!!busy || !client.email} onclick={openSend}>{i.not_sent ? "Erneut senden" : "Direkt senden"}</button>
               <button type="button" class="btn secondary" class:busy={busy === "mail"} disabled={!!busy} onclick={openMail}>Als Mail öffnen</button></div>
@@ -235,7 +424,7 @@
           <button type="button" class="btn secondary" class:busy={busy === "finalize"} disabled={!!busy} onclick={finalize}>Ohne E-Mail abschließen</button>
           <button type="button" class="btn secondary" disabled={!!busy} onclick={del}>Löschen</button>
         </div>
-        {#if !client.email}<p class="muted">In der Akte ist keine E-Mail-Adresse eingetragen: „Direkt senden“ geht nicht; im Mailprogramm lässt sich die Adresse selbst eintragen.</p>{/if}
+        {#if !client.email}<p class="muted">Bei dieser Person ist keine E-Mail-Adresse eingetragen: „Direkt senden“ geht nicht; im Mailprogramm lässt sich die Adresse selbst eintragen.</p>{/if}
         <ul class="explain">
           <li>„Direkt senden“ zeigt Betreff und Text vorher an; beides lässt sich für diese Mail ändern.</li>
           <li>„Als Mail öffnen“ schließt die Rechnung ab und öffnet das Mailprogramm mit Empfänger, Betreff, Text und dem verschlüsselten PDF im Anhang.</li>
@@ -246,6 +435,58 @@
       {/if}
     </div>
   </div>
+
+  {#if i.locked && !isStorno && !isCancelled && (i.is_open || reminders.length > 0)}
+    <div class="card scroll">
+      <div class="row">
+        <h2>Mahnungen</h2>
+        {#if i.is_open && reminders.length < 3}
+          <button type="button" class="btn small" class:busy={busy === "rem-create"} disabled={!!busy} onclick={openReminderCreate}>Mahnung erstellen</button>
+        {/if}
+      </div>
+      {#if reminders.length}
+        <table class="reflow">
+          <thead><tr>
+            <th>Stufe</th>
+            <th class="num">Datum</th>
+            <th class="num">Fällig am</th>
+            <th class="num">Mahngebühr</th>
+            <th class="num">Gesamt</th>
+            <th>Status</th>
+            <th class="rowacts">Aktionen</th>
+          </tr></thead>
+          <tbody>
+            {#each reminders as r (r.id)}
+              <tr>
+                <td data-label="Stufe">{r.title || REMINDER_TITLES[r.level] || `Stufe ${r.level}`}</td>
+                <td class="num" data-label="Datum">{formatDate(r.date)}</td>
+                <td class="num" data-label="Fällig am">{formatDate(r.due_on)}</td>
+                <td class="num" data-label="Mahngebühr">{euro(r.fee)}</td>
+                <td class="num" data-label="Gesamt">{euro(r.total)}</td>
+                <td data-label="Status">
+                  {#if r.sent_at}<span class="tag ok">verschickt {formatDateTime(r.sent_at)}</span>
+                  {:else}<span class="tag">nicht verschickt</span>{/if}
+                </td>
+                <td class="rowacts" data-label="Aktionen">
+                  <span class="acts rem-acts">
+                    <button type="button" class="btn small secondary" class:busy={busy === `rem-pdf-${r.id}`} disabled={!!busy} onclick={() => openReminderPdf(r)}>PDF</button>
+                    <button type="button" class="btn small secondary" class:busy={busy === `rem-send-${r.id}`} disabled={!!busy || !client.email} onclick={() => sendReminder(r)}>Direkt senden</button>
+                    <button type="button" class="btn small secondary" class:busy={busy === `rem-mail-${r.id}`} disabled={!!busy} onclick={() => openReminderMail(r)}>Als Mail öffnen</button>
+                    {#if !r.sent_at}
+                      <button type="button" class="act" disabled={!!busy} title="Mahnung löschen" aria-label="{r.title || `Mahnung Stufe ${r.level}`} löschen" onclick={() => deleteReminder(r)}><Icon name="trash" /></button>
+                    {/if}
+                  </span>
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      {:else}
+        <p class="muted">Noch keine Mahnung erstellt. Es sind bis zu 3 Stufen möglich (Zahlungserinnerung, 1. Mahnung, 2. Mahnung).</p>
+      {/if}
+    </div>
+  {/if}
+
   <h2>{i.locked ? "PDF" : "Vorschau"}</h2>
   {#if pdf}<PdfViewer data={pdf} />{/if}
   </div>
@@ -281,6 +522,60 @@
       <button type="button" class="btn secondary" onclick={() => (saveOpen = false)}>Abbrechen</button>
     </div>
   </Dialog>
+
+  <Dialog bind:open={cancelOpen} title="Rechnung stornieren / Gutschrift erstellen">
+    <form onsubmit={confirmCancel}>
+      <ul class="explain">
+        <li>Erstellt eine abgeschlossene Stornorechnung mit negativer Summe und der nächsten fortlaufenden Nummer.</li>
+        <li>Die ursprüngliche Rechnung {i.number} bleibt als „Storniert“ unverändert erhalten (§ 131 BAO).</li>
+        <li>Dieser Vorgang lässt sich nicht rückgängig machen.</li>
+      </ul>
+      <div class="field">
+        <label for="cancel-reason">Stornogrund (optional)</label>
+        <input id="cancel-reason" type="text" bind:value={cancelReason} maxlength="500" autocomplete="off" placeholder="z. B. Korrektur Betrag oder Datum">
+      </div>
+      <div class="actions">
+        <button class="btn danger" class:busy={busy === "cancel"} disabled={!!busy}>Stornieren / Gutschrift erstellen</button>
+        <button type="button" class="btn secondary" onclick={() => (cancelOpen = false)}>Abbrechen</button>
+      </div>
+    </form>
+  </Dialog>
+
+  <Dialog bind:open={remOpen} title="{REMINDER_TITLES[Math.min(3, nextReminderLevel)] ?? 'Mahnung'} erstellen">
+    <form onsubmit={createReminder}>
+      {#if remError}<p class="msg error" role="alert">{remError}</p>{/if}
+      <p class="muted">Stufe {Math.min(3, nextReminderLevel)} von 3 für Rechnung {i.number} ({euro(i.amount)}).</p>
+      <div class="inline-fields">
+        <div class="field">
+          <label for="rem-due">Neue Zahlungsfrist</label>
+          <input id="rem-due" type="date" bind:value={remDueOn} required>
+        </div>
+        <div class="field">
+          <label for="rem-fee">Mahngebühr (€)</label>
+          <input id="rem-fee" class="num" type="text" inputmode="decimal" bind:value={remFee} autocomplete="off"
+            onblur={() => { const m = parseMoney(remFee || "0"); if (m) remFee = formatMoney(m); }}>
+        </div>
+      </div>
+      <div class="field">
+        <label for="rem-body">Text der Mahnung</label>
+        <textarea id="rem-body" rows="6" bind:value={remBody} maxlength="10000"></textarea>
+        <small class="fhelp">Die Anrede wird automatisch vorangestellt; Rechnungsdaten und Bankverbindung erscheinen darunter.</small>
+      </div>
+      <div class="actions">
+        <button class="btn" class:busy={busy === "rem-create"} disabled={!!busy || !remDueOn}>Mahnung erstellen</button>
+        <button type="button" class="btn secondary" onclick={() => (remOpen = false)}>Abbrechen</button>
+      </div>
+    </form>
+  </Dialog>
+
+  <Dialog bind:open={remPdfOpen} title={remPdfTitle} big>
+    <div class="acts rem-pdf-bar">
+      <button type="button" class="btn secondary" class:busy={busy === "rem-print"} disabled={!!busy || !remPdfData} onclick={printReminderPdf}>Drucken</button>
+      <button type="button" class="btn secondary" class:busy={busy === "rem-export"} disabled={!!busy} onclick={exportReminderPdf}>PDF speichern unter …</button>
+      <button type="button" class="btn" onclick={() => (remPdfOpen = false)}>Schließen</button>
+    </div>
+    {#if remPdfData}<PdfViewer data={remPdfData} />{/if}
+  </Dialog>
 {/if}
 
 <style>
@@ -289,4 +584,6 @@
   .draftcols { display: grid; grid-template-columns: minmax(340px, 440px) minmax(0, 1fr); gap: 16px; align-items: start; }
   .draftcols > * { min-width: 0; }
   @media (max-width: 1000px) { .draftcols { grid-template-columns: minmax(0, 1fr); } }
+  .rem-acts { justify-content: flex-end; }
+  .rem-pdf-bar { margin-bottom: 12px; }
 </style>

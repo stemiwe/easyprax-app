@@ -66,13 +66,25 @@ export function tapCounter(n = 5, gapMs = 1500): (now?: number) => boolean {
   };
 }
 
-/** Release notes as paragraphs and bullet lists: lines starting with "- " or "* " form a list. */
-export type NoteBlock = { kind: "p"; text: string } | { kind: "ul"; items: string[] };
+/** Release notes as section headings, paragraphs, and bullet lists.
+ *  Headings: Markdown `## Heading` / `### Heading` or structured section titles (`Neue Features`, `Verbesserungen`, `Bugfixes`). */
+export type NoteBlock = { kind: "h"; text: string } | { kind: "p"; text: string } | { kind: "ul"; items: string[] };
+const SECTION_RE = /^(?:Neue Features|Verbesserungen|Bugfixes):?$/i;
+
 export function noteBlocks(notes: string): NoteBlock[] {
   const out: NoteBlock[] = [];
   for (const raw of notes.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
+    const heading = /^#{1,4}\s+(.*)$/.exec(line);
+    if (heading) {
+      out.push({ kind: "h", text: heading[1].trim() });
+      continue;
+    }
+    if (SECTION_RE.test(line)) {
+      out.push({ kind: "h", text: line.replace(/:$/, "") });
+      continue;
+    }
     const item = /^[-*]\s+(.*)$/.exec(line);
     const last = out[out.length - 1];
     if (item) {

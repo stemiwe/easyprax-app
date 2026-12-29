@@ -130,7 +130,7 @@
       // One bullet per fact (Stefan 2026-12-08).
       const created = preview.ok - preview.updated;
       const points = [
-        `${preview.updated} bestehende ${term(kind === "clients" ? "Akte(n)" : kind === "invoices" ? "Rechnung(en)" : "Sitzung(en)")} werden überschrieben.`,
+        `${preview.updated} bestehende ${term(kind === "clients" ? "Klient:in(nen)" : kind === "invoices" ? "Rechnung(en)" : "Sitzung(en)")} werden überschrieben.`,
         created ? `${created} werden neu angelegt.` : "",
         "Gefüllte Zellen ersetzen, was jetzt gespeichert ist; das lässt sich nicht rückgängig machen.",
         "Leere Zellen ändern nichts.",
@@ -258,7 +258,7 @@
     <ul class="explain muted">
       <li>Jede Word-Datei (.docx) im gewählten Ordner wird zum Text einer Sitzung.</li>
       <li>Der Dateiname sagt, zu wem und wann: Er folgt dem Muster unten.</li>
-      <li><code>$kürzel</code> = Kürzel der {term("Klient:in")} (steht in der Akte).</li>
+      <li><code>$kürzel</code> = Kürzel der/des {term("Klient:in")}.</li>
       <li><code>$datum[dd.mm.yyyy]</code> = Datum der Sitzung; in der Klammer das Format: <code>dd</code> Tag, <code>mm</code> Monat, <code>yyyy</code> Jahr (auch <code>tt</code>, <code>jjjj</code>, <code>yy</code>, <code>d</code>, <code>m</code>).</li>
       <li><code>*</code> = beliebiger Text; alles andere muss genau so im Dateinamen stehen.</li>
       <li>Gibt es an dem Tag schon eine Sitzung mit leerem Feld, kommt der Text dort hinein; sonst entsteht eine neue Sitzung.</li>
@@ -294,7 +294,7 @@
     {/if}
     {#if kind === "sessions"}
       <ul class="explain muted">
-        <li>Jede Sitzung wird der Akte über die gewählte Spalte zugeordnet ({MATCH[matchBy]}).</li>
+        <li>Jede Sitzung wird der/dem {term("Klient:in")} über die gewählte Spalte zugeordnet ({MATCH[matchBy]}).</li>
         <li>Zuerst die {term("Klient:innen")} importieren.</li>
         <li>Notizen kommen in die <a href={href("/einstellungen/sitzungen")}>Sitzungsfelder</a>, je Feld eine Spalte.</li>
       </ul>
@@ -326,7 +326,7 @@
         <label><input type="checkbox" bind:checked={overwrite} onchange={() => { if (view === "updates") view = "all"; void loadColumns(); if (text.trim()) void check(preview?.mapping); }}> Bestehende Daten überschreiben</label>
         <ul class="explain muted">
           <li>Zum Ergänzen von Spalten nach einem früheren Import: Pflicht ist dann nur die Spalte, die den Eintrag erkennt.</li>
-          <li>{kind === "clients" ? "Gleiches Kürzel = dieselbe Akte (ohne Spalte „Kürzel“: gleicher Vor- und Nachname)." : kind === "invoices" ? "Gleiche Rechnungsnummer = dieselbe Rechnung; nur früher importierte Rechnungen werden überschrieben, in easyPrax abgeschlossene nie." : `Gleiche:r ${term("Klient:in")} und gleiche „Nr.“ (laufende Nummer der Sitzung, 1 = erste) = dieselbe Sitzung; ohne Nr.: gleicher Tag.`}</li>
+          <li>{kind === "clients" ? "Gleiches Kürzel = dieselbe Person (ohne Spalte „Kürzel“: gleicher Vor- und Nachname)." : kind === "invoices" ? "Gleiche Rechnungsnummer = dieselbe Rechnung; nur früher importierte Rechnungen werden überschrieben, in easyPrax abgeschlossene nie." : `Gleiche:r ${term("Klient:in")} und gleiche „Nr.“ (laufende Nummer der Sitzung, 1 = erste) = dieselbe Sitzung; ohne Nr.: gleicher Tag.`}</li>
           <li>Gefüllte Zellen ersetzen, was gespeichert ist; leere Zellen ändern nichts.</li>
           <li>Findet eine Zeile nichts, wird sie neu angelegt, wenn die üblichen Pflichtspalten gefüllt sind; sonst wird sie übersprungen.</li>
           <li>Ohne Häkchen werden Zeilen, die es schon gibt, übersprungen.</li>

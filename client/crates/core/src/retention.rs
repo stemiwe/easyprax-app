@@ -12,7 +12,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::domain::client::{load_client, ClientView};
-use crate::domain::{Ctx, INVOICE, MAIL_LOG, SESSION, SUPERVISION};
+use crate::domain::roadmap::remove_client_from_groups;
+use crate::domain::{
+    Ctx, APPOINTMENT, APPROVED_QUOTA, CLIENT_EVENT, INSURANCE_APPLICATION, INVOICE, MAIL_LOG, REMINDER, REPORT, SESSION, STATUS_FINDING,
+    SUPERVISION, TEST_RESULT, TRIP,
+};
 use crate::error::{err, fail, invalid, Result};
 use crate::sync::{registered, SyncFail};
 use crate::Core;
@@ -52,6 +56,25 @@ fn destroy(ctx: &Ctx, client_id: &str) -> Result<Value> {
     }
     for id in &sessions {
         ctx.store.delete(SESSION, id)?;
+    }
+    for (id, _) in ctx.store.list_of_client(APPOINTMENT, client_id)? {
+        ctx.store.delete(APPOINTMENT, &id)?;
+    }
+    for (id, _) in ctx.store.list_of_client(REMINDER, client_id)? {
+        ctx.store.delete(REMINDER, &id)?;
+    }
+    for (id, _) in ctx.store.list_of_client(REPORT, client_id)? {
+        ctx.store.destroy_report(&id)?;
+    }
+    for rtype in [STATUS_FINDING, TEST_RESULT, INSURANCE_APPLICATION, APPROVED_QUOTA, CLIENT_EVENT] {
+        for (id, _) in ctx.store.list_of_client(rtype, client_id)? {
+            ctx.store.delete(rtype, &id)?;
+        }
+    }
+    remove_client_from_groups(ctx, client_id)?;
+    for (id, _) in ctx.store.list_of_client(TRIP, client_id)? {
+        // Keep the accounting trip in Fahrtenbuch, only unlink the destroyed client.
+        ctx.store.write(TRIP, &id, [("client_id".to_string(), Value::Null)].into())?;
     }
     let mut mails = 0;
     for (id, fields) in ctx.store.list(MAIL_LOG)? {

@@ -115,10 +115,14 @@ pub fn seal_backup(
     wrap_rk: Vec<u8>,
     payload: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    if wrap_rk.len() != recovery::WRAP_RK_LEN {
+    if wrap_rk.len() != recovery::WRAP_RK_LEN || wrap_rk.len() < 5 || wrap_rk[0] != 1 {
         return Err(Error::Malformed("wrap_rk"));
     }
     let pk = ring.current();
+    let wrap_epoch = u32::from_be_bytes([wrap_rk[1], wrap_rk[2], wrap_rk[3], wrap_rk[4]]);
+    if wrap_epoch != pk.epoch() {
+        return Err(Error::Malformed("wrap_rk"));
+    }
     let key_ring = ring.seal(practice_id);
     let compressed = Zeroizing::new(
         zstd::bulk::compress(payload, ZSTD_LEVEL).map_err(|_| Error::Malformed("compression"))?,
@@ -148,7 +152,8 @@ pub fn open_backup(rk: &RecoveryKey, bytes: &[u8]) -> Result<OpenedBackup, Error
     let key = backup_key(&pk, file.practice_id);
     let aad = backup_aad(file.practice_id, pk.epoch(), &file.created_at, &file.wrap_rk, &file.key_ring);
     let compressed = crypto::aead_open(&key, &file.nonce, &aad, &file.ciphertext)?;
-    let decoder = zstd::stream::read::Decoder::new(compressed.as_slice()).map_err(|_| Error::Malformed("compression"))?;
+    let mut decoder = zstd::stream::read::Decoder::new(compressed.as_slice()).map_err(|_| Error::Malformed("compression"))?;
+    decoder.window_log_max(23).map_err(|_| Error::Malformed("compression"))?;
     let mut payload = Zeroizing::new(Vec::new());
     decoder
         .take(MAX_BACKUP_PAYLOAD_BYTES as u64 + 1)
@@ -202,5 +207,18 @@ mod tests {
         let mut v2 = sealed;
         v2[7] = 2;
         assert_eq!(open_backup(&rk, &v2).err(), Some(Error::UnsupportedVersion(2)));
+
+        // wrap_rk epoch mismatch or bad version is rejected by seal_backup.
+        let stale_wrap = recovery::wrap_rk(&rk, practice, &pk1);
+        assert_eq!(
+            seal_backup(practice, "2026-12-25T10:00:00Z".into(), &ring, stale_wrap, payload).err(),
+            Some(Error::Malformed("wrap_rk"))
+        );
+        let mut bad_ver = wrap;
+        bad_ver[0] = 2;
+        assert_eq!(
+            seal_backup(practice, "2026-12-25T10:00:00Z".into(), &ring, bad_ver, payload).err(),
+            Some(Error::Malformed("wrap_rk"))
+        );
     }
 }

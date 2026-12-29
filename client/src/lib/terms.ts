@@ -3,7 +3,7 @@
 // Changing the text: raise TERMS_VERSION (date of the new text), then every device asks again. Not checked by a lawyer yet.
 
 /** Date of the current text; a device that accepted an older one is asked again. */
-export const TERMS_VERSION = "2026-12-20";
+export const TERMS_VERSION = "2026-12-29";
 
 export interface TermsSection { title: string; points: string[] }
 
@@ -15,18 +15,19 @@ export const TERMS: TermsSection[] = [
     "Mit „Zustimmen“ erklären Sie, diese Bedingungen gelesen zu haben und einzuhalten.",
   ] },
   { title: "2. Testphase und Kosten", points: [
-    "easyPrax ist in einer öffentlichen Testphase (Beta). Funktionen können sich ändern, wegfallen oder Fehler enthalten.",
-    "Das Programm ist kostenlos. Sync und Video sind bis 28.02.2027 kostenlos.",
+    "easyPrax ist in einer öffentlichen Testphase (Beta). Funktionen können sich jederzeit ändern, wegfallen oder Fehler enthalten.",
+    "Das Programm wird unentgeltlich und ohne Anspruch auf bestimmte Funktionen, Fehlerfreiheit oder Weiterentwicklung bereitgestellt. Sync und Video sind bis 28.02.2027 kostenlos.",
     "Kostenpflichtige Pakete gelten nur nach eigener Vereinbarung; ohne diese wird nichts verrechnet.",
   ] },
   { title: "3. Keine Gewähr", points: [
-    "easyPrax wird so bereitgestellt, wie es ist, ohne Zusicherung bestimmter Eigenschaften und ohne Gewähr für Fehlerfreiheit.",
-    "Es gibt keine zugesagte Verfügbarkeit von Sync und Video; die Dienste können unterbrochen sein.",
-    "easyPrax ersetzt keine rechtliche, steuerliche oder fachliche Beratung.",
+    "easyPrax wird unentgeltlich so bereitgestellt, wie es ist, ohne Zusicherung bestimmter Eigenschaften und ohne Gewähr für Richtigkeit, Vollständigkeit oder Fehlerfreiheit.",
+    "Es gibt keine zugesagte Verfügbarkeit von Sync und Video; die Dienste können jederzeit unterbrochen oder beendet werden.",
+    "easyPrax ersetzt keine rechtliche, steuerliche, buchhalterische oder fachliche Beratung.",
   ] },
   { title: "4. Ihre Verantwortung", points: [
-    "Prüfen Sie Rechnungen, Beträge, Diagnosen und Dokumentation vor der Verwendung selbst.",
-    "Für die Einhaltung Ihrer Pflichten sind Sie selbst verantwortlich, z. B. Dokumentations- und Aufbewahrungspflichten, Verschwiegenheit, Steuer- und Rechnungsvorschriften sowie eine allfällige Registrierkassenpflicht (easyPrax ist keine Registrierkasse).",
+    "Prüfen Sie sämtliche Ausgaben und Dokumente vor jeder Verwendung, Weitergabe oder Einreichung selbst: insbesondere Rechnungen, Beträge, Umsatzsteuer-, Kilometergeld-, Taggeld- und Finanzberechnungen, Exporte (CSV/Excel/PDF), Mahnungen, Berichte, Anträge, Vorlagen, Diagnosen und Dokumentation.",
+    "Lassen Sie steuer- und buchhaltungsrelevante Auswertungen und Exporte vor der Einreichung durch Ihre Steuerberatung prüfen.",
+    "Für die Einhaltung Ihrer gesetzlichen und berufsrechtlichen Pflichten sind Sie selbst verantwortlich, z. B. Dokumentations- und Aufbewahrungspflichten, Verschwiegenheit, Steuer- und Rechnungsvorschriften sowie eine allfällige Registrierkassenpflicht (easyPrax ist keine Registrierkasse).",
     "Sie sind Verantwortliche im Sinne der DSGVO für die Daten Ihrer Klient:innen.",
     "Für Sync und Video mit Daten von Klient:innen schließen Sie vorher mit dem Anbieter einen Auftragsverarbeitungsvertrag ab (auf Anfrage an support@easyprax.at).",
     "Schützen Sie Ihre Geräte: Bildschirmsperre, Festplattenverschlüsselung, aktuelle Updates, ein starkes Passwort nur für easyPrax.",
@@ -50,7 +51,7 @@ export const TERMS: TermsSection[] = [
   { title: "8. Updates und Ende des Dienstes", points: [
     "easyPrax aktualisiert sich selbst. Veraltete Versionen können vom Sync ausgeschlossen werden.",
     "Sie können die Nutzung jederzeit beenden.",
-    "Der Anbieter kann Sync oder Video mit einer Frist von drei Monaten einstellen, bei wichtigem Grund auch früher.",
+    "Während der kostenlosen Testphase kann der Anbieter Sync oder Video jederzeit ohne Vorankündigung anpassen, einschränken oder einstellen; bei kostenpflichtigen Paketen gilt die jeweils vereinbarte Frist.",
     "Die Daten auf Ihren Geräten bleiben auch ohne Sync nutzbar.",
   ] },
   { title: "9. Open Source und Marke", points: [

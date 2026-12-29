@@ -1,8 +1,8 @@
 <script lang="ts">
-  import type { Appointment, Client, Invoice, MailTemplate, Session, SessionField, SessionKind } from "../lib/api";
+  import type { Appointment, Client, ClientField, Commands, Invoice, MailTemplate, Session, SessionField, SessionKind } from "../lib/api";
   import { euro, formatDate, today } from "../lib/format";
   import { href } from "../lib/router.svelte";
-  import { app, core, errorText, list, load, term, toast } from "../lib/state.svelte";
+  import { app, core, errorCode, errorText, list, load, term, toast } from "../lib/state.svelte";
   import { GENDERS } from "../lib/texts";
   import { sortRows, type SortState } from "../lib/sort";
   import { kindLabel } from "../lib/kinds";
@@ -15,11 +15,24 @@
   import Files from "../lib/components/Files.svelte";
   import InvoiceTable from "../lib/components/InvoiceTable.svelte";
   import ClientInfoCard from "../lib/components/ClientInfoCard.svelte";
+  import ClientReports from "../lib/components/ClientReports.svelte";
+  import ClientApplications from "../lib/components/ClientApplications.svelte";
+  import ClientChronology from "../lib/components/ClientChronology.svelte";
   import DestroyClient from "../lib/components/DestroyClient.svelte";
+  import StatementDialog from "../lib/components/StatementDialog.svelte";
   import VideoCard from "../lib/components/VideoCard.svelte";
+
+  type DetailTab = "uebersicht" | "berichte" | "antraege" | "chronologie";
+  const DETAIL_TABS: [DetailTab, string][] = [
+    ["uebersicht", "Übersicht"],
+    ["berichte", "Berichte"],
+    ["antraege", "Anträge & Kontingente"],
+    ["chronologie", "Chronologie"],
+  ];
 
   let { id }: { id: string } = $props();
 
+  let activeTab = $state<DetailTab>("uebersicht");
   let loading = $state(true);
   let error = $state("");
   let client = $state<Client | null>(null);
@@ -29,8 +42,10 @@
   let kinds = $state<SessionKind[]>([]);
   let templates = $state<MailTemplate[]>([]);
   let fields = $state<SessionField[]>([]);
+  let clientFields = $state<ClientField[]>([]);
   let sort = $state<SortState | null>(null);
   let showPassword = $state(false);
+  let statementOpen = $state(false);
   let exportOpen = $state(false);
   let exportPass = $state("");
   let exportBusy = $state(false);
@@ -38,8 +53,8 @@
 
   async function loadAll(): Promise<void> {
     try {
-      [client, sessions, invoices, appointments, kinds, templates, fields] = await Promise.all([
-        load("client", id), list("session", { client_id: id }), list("invoice", { client_id: id }), list("appointment", { client_id: id }), list("session_kind"), list("mail_template"), list("session_field"),
+      [client, sessions, invoices, appointments, kinds, templates, fields, clientFields] = await Promise.all([
+        load("client", id), list("session", { client_id: id }), list("invoice", { client_id: id }), list("appointment", { client_id: id }), list("session_kind"), list("mail_template"), list("session_field"), list("client_field"),
       ]);
     } catch (e) {
       error = errorText(e);
@@ -48,20 +63,32 @@
     }
   }
   void loadAll();
-  const upcoming = $derived(appointments.filter((a) => a.status !== "cancelled" && a.date >= today()));
+  const upcoming = $derived(appointments.filter((a) => a.status !== "cancelled" && a.status !== "no_show" && a.date >= today()));
+  const filledCustomFields = $derived(
+    clientFields
+      .map((f) => ({ field: f, value: (client?.custom_fields?.[f.id] ?? "").trim() }))
+      .filter((x) => x.value),
+  );
+  const quotaApproved = $derived(client?.quota_approved ?? 0);
+  const quotaWarn = $derived((client?.quota_over ?? 0) > 0 || (client?.quota_left ?? 99) <= 2);
 
   async function runExport(ev: SubmitEvent): Promise<void> {
     ev.preventDefault();
     if (exportBusy || !exportPass || !client) return;
     exportBusy = true; exportError = "";
-    const pass = exportPass; exportPass = "";
+    let cancelled = false;
     try {
-      const res = await core("export_data", { client_id: client.id, passphrase: pass, filename: `Akte-${client.kuerzel || client.last_name}-${today()}.zip` });
+      const filename = `Daten-${client.kuerzel || client.last_name}-${today()}.zip`;
+      const args: Commands["export_data"]["args"] & { path?: string } = { client_id: client.id, passphrase: exportPass, filename };
+      if (import.meta.env.VITE_CORE_BRIDGE) args.path = `${import.meta.env.VITE_CORE_BRIDGE_EXPORT_DIR ?? "."}/${filename}`;
+      const res = await core("export_data", args);
       exportOpen = false;
-      toast(`Akte exportiert (${res.files} Dateien im ZIP).`);
+      toast(`Daten exportiert (${res.files} Dateien im ZIP).`);
     } catch (e) {
-      if ((e as { code?: string }).code !== "cancelled") exportError = errorText(e);
+      if (errorCode(e) === "cancelled") cancelled = true;
+      else exportError = errorText(e);
     } finally {
+      if (!cancelled) exportPass = "";
       exportBusy = false;
     }
   }
@@ -116,71 +143,104 @@
 {:else if client}
   <div class="row"><h1>{client.full_name}{#if client.closed} <span class="tag">abgeschlossen</span>{/if}</h1>
     <span class="acts"><a class="btn" href={href(`/sitzungen/neu?klient=${id}`)}>Neue Sitzung</a> <a class="btn" href={href(`/rechnungen/neu?klient=${id}`)}>Neue Rechnung</a>
+      <button type="button" class="btn secondary" onclick={() => (statementOpen = true)} disabled={!sessions.length}
+        title="Leistungsnachweis als PDF (ohne Beträge, optional für Krankenkasse)">Leistungsnachweis</button>
       <button type="button" class="btn secondary" onclick={openNotes} disabled={!sessions.length}
         title="Alle Sitzungsnotizen als PDF (alle Felder oder nur die öffentlichen)">Sitzungsprotokolle</button>
       <button type="button" class="btn secondary" onclick={() => { exportError = ""; exportPass = ""; exportOpen = true; }}
-        title="Vollständige Akte als ZIP exportieren (DSGVO Art. 15 / 20)">Akte exportieren</button>
+        title="Alle Daten als ZIP exportieren (DSGVO Art. 15 / 20)">Daten exportieren</button>
       <a class="btn secondary" href={href(`/klienten/${id}/bearbeiten`)}>Bearbeiten</a></span></div>
-  <DestroyClient {client} {sessions} {invoices} />
-  {#if client.comment}<div class="card comment"><b>Kommentar:</b> <span class="pre">{client.comment}</span></div>{/if}
-  <div class="grid">
-    <div class="card">
-      <dl>
-        <dt>Anrede</dt><dd>{client.salutation_text ?? client.salutation}{#if !client.salutation}{" "}<span class="muted">(automatisch{client.gender ? `, ${GENDERS[client.gender]}` : ""})</span>{/if}</dd>
-        <dt>E-Mail</dt><dd>{client.email || "–"}</dd>
-        <dt>Telefon</dt><dd>{client.phone || "–"}</dd>
-        <dt>Adresse</dt><dd>{[client.street, `${client.zip_code} ${client.city}`.trim()].filter(Boolean).join(", ") || "–"}</dd>
-        <dt>Geburtsdatum</dt><dd>{formatDate(client.birth_date) || "–"}</dd>
-        <dt>Beruf</dt><dd>{client.occupation || "–"}</dd>
-      </dl>
-    </div>
-    <div class="card">
-      <dl>
-        <dt>SVNR</dt><dd>{client.svnr_full || client.svnr || "–"}</dd>
-        <dt>Krankenkasse</dt><dd>{client.insurer || "–"}</dd>
-        <dt>Diagnose</dt><dd>{client.diagnosis || "–"} <span class="muted">(auf Rechnungen: {client.invoice_diagnosis ? (client.invoice_diagnosis === "J" ? "angeben" : "nicht angeben") : `Standard, ${practiceDiagnosis}`})</span></dd>
-        <dt>Honorar</dt><dd>{euro(client.unit_fee)}{#if client.fee === null}{" "}<span class="muted">(Standard)</span>{/if}{#if client.pays_cash} · bar{/if}</dd>
-        <dt>Kürzel</dt><dd>{client.kuerzel}{#if client.kuerzel_duplicate}{" "}<span class="tag warn">auch bei einer anderen Akte</span>{/if}</dd>
-        <dt>Beginn</dt><dd>{client.start ? formatDate(client.start) : "–"}{#if client.closed && sessions.length} – {formatDate(sessions.reduce((m, s) => (s.date > m ? s.date : m), ""))}{/if}{#if !client.start}{" "}<span class="muted">(ab der ersten Behandlungssitzung)</span>{/if}</dd>
-        <dt>Ärztliche Bestätigung</dt><dd>{#if client.medical_files?.length}<span class="yes">✓</span> hochgeladen{:else if client.medical_seen}<span class="yes">✓</span> gesehen{:else}<span class="nope">✗</span> fehlt{/if}</dd>
-        <dt>Behandlungen</dt><dd>{client.session_count ?? 0} <span class="muted">gesamt</span></dd>
-        <dt>E-Mail-Vorlage</dt><dd>{template?.name ?? "–"}{#if !client.mail_template_id}{" "}<span class="muted">(Standard)</span>{/if}</dd>
-        <dt>Rechnungs-Passwort</dt><dd>{#if showPassword}<code class="pw">{client.invoice_password}</code> <button type="button" class="btn small secondary" onclick={() => (showPassword = false)}>Verbergen</button>
-          {:else}<button type="button" class="btn small secondary" onclick={() => (showPassword = true)}>Anzeigen</button>{/if}<br>
-          <span class="muted">{term("Der Klientin / dem Klienten persönlich mitteilen.")}</span></dd>
-      </dl>
-    </div>
+  {#if quotaApproved > 0}
+    <p class="quota-line">
+      <span class="tag" class:warn={quotaWarn} class:ok={!quotaWarn}>
+        Kontingent: {client.session_count ?? 0} / {client.quota_covered ?? quotaApproved} Sitzungen
+        {#if (client.quota_over ?? 0) > 0}
+          ({client.quota_over} darüber)
+        {:else if client.quota_left != null}
+          ({client.quota_left} übrig)
+        {/if}
+      </span>
+    </p>
+  {/if}
+  <DestroyClient {client} {sessions} {invoices} {appointments} />
+
+  <div class="tabs" role="tablist" aria-label="Bereiche">
+    {#each DETAIL_TABS as [key, label] (key)}
+      <button type="button" role="tab" aria-selected={activeTab === key} class:active={activeTab === key} onclick={() => (activeTab = key)}>{label}</button>
+    {/each}
   </div>
 
-  <div class="row"><h2>Sitzungen</h2><span><a class="btn small" href={href(`/sitzungen/neu?klient=${id}`)}>+ Sitzung</a></span></div>
-  <SessionTable rows={sessionRows} clients={[client]} {kinds} {invoices} {fields} bind:sort onchange={loadAll} empty="Noch keine Sitzungen." />
-
-  <div class="row"><h2>Rechnungen</h2><span><a class="btn small" href={href(`/rechnungen/neu?klient=${id}`)}>Rechnung ohne Sitzung anlegen</a></span></div>
-  <!-- The same table, columns and row actions as the Rechnungen list (Stefan 2026-12-08). -->
-  <InvoiceTable {invoices} empty="Noch keine Rechnungen." onchange={loadAll} />
-
-  <h2>Videotermin</h2>
-  <VideoCard {client} onchange={loadAll} />
-
-  {#if upcoming.length}
-    <div class="row"><h2>Nächste Termine</h2><span><a class="btn small secondary" href={href("/kalender")}>Zum Kalender</a></span></div>
-    <div class="card">
-      <ul class="plain">
-        {#each upcoming.slice(0, 6) as a (a.id)}
-          <li><strong>{formatDate(a.date)}</strong> · {a.start_time}–{a.end_time} · {a.place}</li>
-        {/each}
-      </ul>
+  {#if activeTab === "uebersicht"}
+    {#if client.comment}<div class="card comment"><b>Kommentar:</b> <span class="pre">{client.comment}</span></div>{/if}
+    <div class="grid">
+      <div class="card">
+        <dl>
+          <dt>Anrede</dt><dd>{client.salutation_text ?? client.salutation}{#if !client.salutation}{" "}<span class="muted">(automatisch{client.gender ? `, ${GENDERS[client.gender]}` : ""})</span>{/if}</dd>
+          <dt>E-Mail</dt><dd>{client.email || "–"}</dd>
+          <dt>Telefon</dt><dd>{client.phone || "–"}</dd>
+          <dt>Adresse</dt><dd>{[client.street, `${client.zip_code} ${client.city}`.trim()].filter(Boolean).join(", ") || "–"}</dd>
+          <dt>Geburtsdatum</dt><dd>{formatDate(client.birth_date) || "–"}</dd>
+          <dt>Beruf</dt><dd>{client.occupation || "–"}</dd>
+          {#each filledCustomFields as cf (cf.field.id)}
+            <dt>{cf.field.label}</dt><dd class:pre={cf.field.multiline}>{cf.value}</dd>
+          {/each}
+        </dl>
+      </div>
+      <div class="card">
+        <dl>
+          <dt>SVNR</dt><dd>{client.svnr_full || client.svnr || "–"}</dd>
+          <dt>Krankenkasse</dt><dd>{client.insurer || "–"}</dd>
+          <dt>Diagnose</dt><dd>{client.diagnosis || "–"} <span class="muted">(auf Rechnungen: {client.invoice_diagnosis ? (client.invoice_diagnosis === "J" ? "angeben" : "nicht angeben") : `Standard, ${practiceDiagnosis}`})</span></dd>
+          <dt>Honorar</dt><dd>{euro(client.unit_fee)}{#if client.fee === null}{" "}<span class="muted">(Standard)</span>{/if}{#if client.pays_cash} · bar{/if}</dd>
+          <dt>Kürzel</dt><dd>{client.kuerzel}{#if client.kuerzel_duplicate}{" "}<span class="tag warn">auch bei einer anderen Person</span>{/if}</dd>
+          <dt>Beginn</dt><dd>{client.start ? formatDate(client.start) : "–"}{#if client.closed && sessions.length} – {formatDate(sessions.reduce((m, s) => (s.date > m ? s.date : m), ""))}{/if}{#if !client.start}{" "}<span class="muted">(ab der ersten Behandlungssitzung)</span>{/if}</dd>
+          <dt>Ärztliche Bestätigung</dt><dd>{#if client.medical_files?.length}<span class="yes">✓</span> hochgeladen{:else if client.medical_seen}<span class="yes">✓</span> gesehen{:else}<span class="nope">✗</span> fehlt{/if}</dd>
+          <dt>Behandlungen</dt><dd>{client.session_count ?? 0} <span class="muted">gesamt</span></dd>
+          <dt>E-Mail-Vorlage</dt><dd>{template?.name ?? "–"}{#if !client.mail_template_id}{" "}<span class="muted">(Standard)</span>{/if}</dd>
+          <dt>Rechnungs-Passwort</dt><dd>{#if showPassword}<code class="pw">{client.invoice_password}</code> <button type="button" class="btn small secondary" onclick={() => (showPassword = false)}>Verbergen</button>
+            {:else}<button type="button" class="btn small secondary" onclick={() => (showPassword = true)}>Anzeigen</button>{/if}<br>
+            <span class="muted">{term("Der Klientin / dem Klienten persönlich mitteilen.")}</span></dd>
+        </dl>
+      </div>
     </div>
+
+    <div class="row"><h2>Sitzungen</h2><span><a class="btn small" href={href(`/sitzungen/neu?klient=${id}`)}>+ Sitzung</a></span></div>
+    <SessionTable rows={sessionRows} clients={[client]} {kinds} {invoices} {fields} bind:sort onchange={loadAll} empty="Noch keine Sitzungen." />
+
+    <div class="row"><h2>Rechnungen</h2><span><a class="btn small" href={href(`/rechnungen/neu?klient=${id}`)}>Rechnung ohne Sitzung anlegen</a></span></div>
+    <!-- The same table, columns and row actions as the Rechnungen list (Stefan 2026-12-08). -->
+    <InvoiceTable {invoices} empty="Noch keine Rechnungen." onchange={loadAll} />
+
+    <h2>Videotermin</h2>
+    <VideoCard {client} onchange={loadAll} />
+
+    {#if app.practice?.calendar_active && upcoming.length}
+      <div class="row"><h2>Nächste Termine</h2><span><a class="btn small secondary" href={href("/kalender")}>Zum Kalender</a></span></div>
+      <div class="card">
+        <ul class="plain">
+          {#each upcoming.slice(0, 6) as a (a.id)}
+            <li><strong>{formatDate(a.date)}</strong> · {a.start_time}–{a.end_time}{#if a.title} · {a.title}{/if} · {a.place}</li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
+
+    <h2>Dateien</h2>
+    <Files type="client" {id} bind:files={client.files} />
+
+    <h2>Ärztliche Bestätigung</h2>
+    <Files type="client" {id} field="medical_files" bind:files={client.medical_files} addLabel="+ Ärztliche Bestätigung hochladen" />
+
+    <h2>{term("Informationen für Klient:in")}</h2>
+    <ClientInfoCard {client} />
+  {:else if activeTab === "berichte"}
+    <ClientReports clientId={id} clientDiagnosis={client.diagnosis} />
+  {:else if activeTab === "antraege"}
+    <ClientApplications clientId={id} {client} onChanged={loadAll} />
+  {:else}
+    <ClientChronology clientId={id} />
   {/if}
-
-  <h2>Dateien</h2>
-  <Files type="client" {id} bind:files={client.files} />
-
-  <h2>Ärztliche Bestätigung</h2>
-  <Files type="client" {id} field="medical_files" bind:files={client.medical_files} addLabel="+ Ärztliche Bestätigung hochladen" />
-
-  <h2>{term("Informationen für Klient:in")}</h2>
-  <ClientInfoCard {client} />
+  <StatementDialog bind:open={statementOpen} clientId={id} clientDiagnosis={client.diagnosis} />
 {/if}
 
 <Dialog bind:open={notesOpen} big title="Sitzungsprotokolle">
@@ -194,9 +254,9 @@
     <button type="button" class="btn secondary" onclick={() => (notesOpen = false)}>Schließen</button></div>
 </Dialog>
 
-<Dialog bind:open={exportOpen} title="Akte exportieren (ZIP)">
+<Dialog bind:open={exportOpen} title="Daten exportieren (ZIP)">
   {#if exportError}<p class="msg error" role="alert">{exportError}</p>{/if}
-  <p>Enthält akte.docx, alle Sitzungsnotizen, Rechnungs-PDFs, Dateien, Termine und maschinenlesbare Tabellen (CSV/JSON). Der Export ist unverschlüsselt.</p>
+  <p>Enthält Stammdaten (Word), alle Sitzungsnotizen, Rechnungs-PDFs, Dateien, Termine und maschinenlesbare Tabellen (CSV/JSON). Der Export ist unverschlüsselt.</p>
   <form onsubmit={runExport}>
     <Field label="Passwort dieses Geräts zur Bestätigung" id="cexp-pass">
       <PasswordInput id="cexp-pass" bind:value={exportPass} disabled={exportBusy} />
@@ -211,4 +271,5 @@
 <style>
   .yes { color: var(--ok); font-weight: 700; }
   .nope { color: var(--err); font-weight: 700; }
+  .quota-line { margin: 0 0 10px; }
 </style>

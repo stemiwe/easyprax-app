@@ -46,6 +46,7 @@ Needs python3-websockets (>= 13) and python3-cryptography.
 import asyncio
 import base64
 import binascii
+from collections import OrderedDict
 import hashlib
 import hmac
 import json
@@ -53,6 +54,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -63,6 +65,7 @@ import linktoken
 
 TURN_TTL = 6 * 3600
 MEET_KEY_CACHE_TTL = 60  # seconds to cache per-practice public keys from the sync server
+MAX_PRACTICE_KEY_CACHE = 4096
 MAX_MSG = 64 * 1024
 MAX_THEME_MSG = 1024 * 1024  # only the therapist's theme message may be this big (it carries the picture)
 MAX_IMAGE = 700 * 1024
@@ -87,7 +90,8 @@ bans = {}  # room id -> {seat key: expiry (monotonic)}
 admitted = {}  # room id -> (client seat key, expiry (monotonic)): let in by the therapist
 connections = 0
 _public_key = None
-_practice_keys = {}  # practice_id -> (Ed25519PublicKey | None, expires_monotonic)
+_practice_keys = OrderedDict()  # practice_id -> (Ed25519PublicKey | None, expires_monotonic)
+_practice_keys_lock = threading.Lock()
 
 logging.getLogger("websockets").setLevel(logging.ERROR)  # no per-connection lines in the journal
 
@@ -104,9 +108,11 @@ def fetch_practice_key(practice_id, force_refresh=False):
     """Fetch and cache a practice's Ed25519 public key from the local sync server (`SYNC_URL`)."""
     now = time.monotonic()
     if not force_refresh:
-        cached = _practice_keys.get(practice_id)
-        if cached and cached[1] > now:
-            return cached[0]
+        with _practice_keys_lock:
+            cached = _practice_keys.get(practice_id)
+            if cached and cached[1] > now:
+                _practice_keys.move_to_end(practice_id)
+                return cached[0]
     base = os.environ.get("SYNC_URL", "http://127.0.0.1:8787").strip().rstrip("/")
     if not base:
         return None
@@ -119,7 +125,11 @@ def fetch_practice_key(practice_id, force_refresh=False):
                 key = linktoken.load_raw_public_key(body.get("public_key", ""))
     except (urllib.error.URLError, ValueError, OSError):
         key = None
-    _practice_keys[practice_id] = (key, now + MEET_KEY_CACHE_TTL)
+    with _practice_keys_lock:
+        _practice_keys[practice_id] = (key, time.monotonic() + MEET_KEY_CACHE_TTL)
+        _practice_keys.move_to_end(practice_id)
+        while len(_practice_keys) > MAX_PRACTICE_KEY_CACHE:
+            _practice_keys.popitem(last=False)
     return key
 
 
@@ -309,7 +319,7 @@ async def session(ws):
         hello = json.loads(await asyncio.wait_for(ws.recv(), HELLO_TIMEOUT))
     except (asyncio.TimeoutError, ValueError, websockets.ConnectionClosed):
         return
-    joined = verify_any(hello.get("token")) if isinstance(hello, dict) else None
+    joined = await asyncio.to_thread(verify_any, hello.get("token")) if isinstance(hello, dict) else None
     if not joined:
         await send(ws, type="error", reason="invalid")
         return

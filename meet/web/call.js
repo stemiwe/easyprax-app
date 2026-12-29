@@ -2,8 +2,9 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const token = decodeURIComponent(location.hash.slice(1));
-const validLink = /^[\w-]+\.[tc]\.\d+\.[\w-]+$/.test(token);
-const myRole = validLink ? token.split(".")[1] : null;  // the server checks it; here it only picks the buttons
+const validLink = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.)?[\w-]+\.[tc]\.\d+\.[\w-]+$/.test(token);
+const parts = token.split(".");
+const myRole = validLink ? (parts.length === 5 ? parts[2] : parts[1]) : null;  // the server checks it; here it only picks the buttons
 const statusEl = $("status");
 const canShare = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);  // not on phones
 let ws = null, pc = null, stream = null, role = null, iceServers = [], pending = [], left = false, retry = 0;
@@ -22,7 +23,7 @@ const store = {
 // Seat key: random, kept per link in this browser, so a reload or reconnect gets the seat back while
 // anyone else with the same link is refused as long as the seat is taken.
 const seatKey = (() => {
-  const name = "easyprax-meet-seat:" + token.split(".").slice(0, 2).join(".");
+  const name = "easyprax-meet-seat:" + parts.slice(0, parts.length === 5 ? 3 : 2).join(".");
   let key = store.get(name);
   if (!key) { key = randomKey(); store.set(name, key); }
   return key;

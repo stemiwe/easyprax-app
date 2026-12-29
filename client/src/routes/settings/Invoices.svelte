@@ -7,12 +7,20 @@
   import Variables from "../../lib/components/Variables.svelte";
 
   const p = app.practice!;
+  const initialDueMode: "date" | "text" | "none" =
+    p.due_date_mode === "date" || p.due_date_mode === "text" || p.due_date_mode === "none"
+      ? p.due_date_mode
+      : p.show_due_date !== false ? "date" : "none";
   let f = $state({
     text_transfer: p.text_transfer, text_cash: p.text_cash, invoice_text: p.invoice_text, invoice_font: p.invoice_font,
     account_holder: p.account_holder, iban: p.iban, bic: p.bic,
-    payment_term_days: p.payment_term_days as number | null, show_diagnosis: p.show_diagnosis, invoice_qr: !!p.invoice_qr, show_due_date: p.show_due_date !== false, uid: p.uid, vat_note: p.vat_note,
+    payment_term_days: p.payment_term_days as number | null, show_diagnosis: p.show_diagnosis, invoice_qr: !!p.invoice_qr,
+    due_date_mode: initialDueMode, due_date_text: p.due_date_text ?? "",
+    uid: p.uid, vat_note: p.vat_note,
+    reminder_term_days: (p.reminder_term_days ?? 14) as number | null,
   });
   let fee = $state(formatMoney(p.default_fee));
+  let reminderFee = $state(formatMoney(p.reminder_fee ?? "0.00"));
   let pattern = $state(p.invoice_password_pattern);
   let busy = $state(false);
   let error = $state("");
@@ -24,7 +32,7 @@
     ev.preventDefault();
     if (busy) return;
     const e: Record<string, string> = {};
-    for (const k of ["text_transfer", "text_cash", "invoice_text", "vat_note"] as const) {
+    for (const k of ["text_transfer", "text_cash", "invoice_text", "vat_note", "due_date_text"] as const) {
       const u = unknownVariables(f[k], NAMES, false);
       if (u.length) e[k] = bad(u);
     }
@@ -34,11 +42,15 @@
     if (pw.length) e.invoice_password_pattern = bad(pw);
     const days = f.payment_term_days;
     if (days === null || !Number.isInteger(days) || days < 0 || days > 365) e.payment_term_days = "Bitte eine ganze Zahl von 0 bis 365 eingeben.";
+    const remDays = f.reminder_term_days;
+    if (remDays === null || !Number.isInteger(remDays) || remDays < 1 || remDays > 90) e.reminder_term_days = "Bitte eine ganze Zahl von 1 bis 90 eingeben.";
+    const remFee = parseMoney(reminderFee || "0");
+    if (remFee === null || remFee.startsWith("-")) e.reminder_fee = "Bitte einen Betrag ab 0,00 eingeben.";
     errors = e;
     if (Object.keys(e).length) { error = "Bitte die markierten Felder prüfen."; return; }
     busy = true; error = "";
     try {
-      await save("practice", { ...f, default_fee: amount!, invoice_password_pattern: pattern.trim(), payment_term_days: days!, uid: f.uid.trim(), account_holder: f.account_holder.trim(), iban: f.iban.trim(), bic: f.bic.trim() });
+      await save("practice", { ...f, show_due_date: f.due_date_mode === "date", due_date_text: f.due_date_text.trim(), default_fee: amount!, invoice_password_pattern: pattern.trim(), payment_term_days: days!, reminder_term_days: remDays!, reminder_fee: remFee!, uid: f.uid.trim(), account_holder: f.account_holder.trim(), iban: f.iban.trim(), bic: f.bic.trim() });
       await loadPractice();
       toast("Rechnungseinstellungen gespeichert.");
     } catch (err) {
@@ -80,8 +92,18 @@
   <fieldset><legend>Zahlungsziel</legend>
   <Field label="Zahlungsziel (Tage)" id="r-term" error={errors.payment_term_days} help="Neue Rechnungen per Überweisung sind so viele Tage nach dem Rechnungsdatum fällig. 0 = kein Fälligkeitsdatum.">
     <input id="r-term" type="number" min="0" max="365" step="1" inputmode="numeric" bind:value={f.payment_term_days}></Field>
-  <Field label="Zahlungsziel auf der Rechnung anzeigen" check help="Aus: „Zahlbar bis“ steht nicht auf der Rechnung; das Datum dient nur dazu, „überfällig“ zu erkennen.">
-    <input type="checkbox" bind:checked={f.show_due_date}></Field>
+  <Field label="Anzeige des Zahlungsziels auf der Rechnung" id="r-due-mode" help="Das Fälligkeitsdatum bleibt im Hintergrund erhalten, um überfällige Rechnungen zu erkennen.">
+    <select id="r-due-mode" bind:value={f.due_date_mode}>
+      <option value="date">Zahlungsziel auf der Rechnung anzeigen („Zahlbar bis: …“)</option>
+      <option value="text">Eigenen Text auf der Rechnung anzeigen</option>
+      <option value="none">Nichts auf der Rechnung anzeigen</option>
+    </select>
+  </Field>
+  {#if f.due_date_mode === "text"}
+    <Field label="Eigener Text zum Zahlungsziel" id="r-due-text" error={errors.due_date_text} help={RICH}>
+      <input id="r-due-text" type="text" bind:value={f.due_date_text} maxlength="300" autocomplete="off" placeholder="z. B. Zahlbar prompt nach Erhalt ohne Abzug">
+    </Field>
+  {/if}
   </fieldset>
   <fieldset><legend>Auf der Rechnung angeben</legend>
   <Field label="QR-Code für die Überweisung" check help={f.iban.trim() && f.account_holder.trim() ? "Rechnungen per Überweisung bekommen einen QR-Code (EPC/„GiroCode“) mit IBAN, Betrag und Rechnungsnummer: Banking-Apps füllen die Überweisung damit aus. Gilt für neue Rechnungen und Entwürfe." : "Dafür oben unter „Bankverbindung“ Kontoinhaber:in und IBAN eintragen."}>
@@ -97,6 +119,14 @@
   <fieldset><legend>Umsatzsteuer</legend>
   <Field label="UID-Nummer" id="r-uid" help="Steht auf Rechnungen mit Umsatzsteuer."><input id="r-uid" type="text" bind:value={f.uid} maxlength="20" autocomplete="off"></Field>
   <Field label="USt-Hinweis" id="r-vat" error={errors.vat_note} help={RICH}><input id="r-vat" type="text" bind:value={f.vat_note} maxlength="300" autocomplete="off"></Field>
+  </fieldset>
+  <fieldset><legend>Mahnwesen</legend>
+  <div class="inline-fields">
+    <Field label="Mahnfrist (Tage)" id="r-rem-days" error={errors.reminder_term_days} help="Neue Zahlungsfrist ab Mahndatum (1 bis 90 Tage, Standard 14).">
+      <input id="r-rem-days" class="num" type="number" min="1" max="90" step="1" inputmode="numeric" bind:value={f.reminder_term_days}></Field>
+    <Field label="Mahngebühr (€)" id="r-rem-fee" error={errors.reminder_fee} help="Standard-Mahnspesen (pro Mahnung änderbar; 0,00 = keine Gebühr).">
+      <input id="r-rem-fee" class="num" type="text" inputmode="decimal" bind:value={reminderFee} autocomplete="off" onblur={() => { const m = parseMoney(reminderFee || "0"); if (m) reminderFee = formatMoney(m); }}></Field>
+  </div>
   </fieldset>
   <div class="actions"><button class="btn" class:busy disabled={busy}>Speichern</button></div>
 </form>

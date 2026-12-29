@@ -3,7 +3,7 @@
   import type { Client, VideoLinks } from "../api";
   import { formatDate } from "../format";
   import { inTauri } from "../env";
-  import { core, errorText, toast } from "../state.svelte";
+  import { core, errorText, term, toast } from "../state.svelte";
   import Dialog from "./Dialog.svelte";
   import Hint from "./Hint.svelte";
 
@@ -14,8 +14,9 @@
   let links = $state<VideoLinks | null>(null);
   let replaceOpen = $state(false);
   let removeOpen = $state(false);
+  let copyFallback = $state<{ label: string; url: string } | null>(null);
 
-  $effect(() => { links = client.video_links ?? null; });
+  $effect(() => { links = client.video_links ?? null; copyFallback = null; });
 
   async function createLink(): Promise<void> {
     if (busy) return;
@@ -24,7 +25,14 @@
       const res = await core("video_client_create", { client_id: client.id });
       links = { therapist: res.therapist, client: res.client, expires: res.expires };
       replaceOpen = false;
-      toast(res.key_registered ? "Videolink erstellt." : "Videolink erstellt (Schlüssel wird bei der nächsten Synchronisierung übertragen).");
+      toast(
+        res.key_registered
+          ? "Videolink erstellt."
+          : res.server_denied
+            ? "Videotermine sind für diese Praxis am Server nicht freigeschaltet."
+            : "Videolink erstellt (Schlüssel wird bei der nächsten Synchronisierung übertragen).",
+        res.server_denied ? "error" : "ok",
+      );
       onchange();
     } catch (e) {
       error = errorText(e);
@@ -52,9 +60,11 @@
   async function copy(text: string, label: string): Promise<void> {
     try {
       await navigator.clipboard.writeText(text);
+      copyFallback = null;
       toast(`${label} kopiert.`);
     } catch {
-      toast("Kopieren hat nicht geklappt.", "error");
+      copyFallback = { label, url: text };
+      toast("Automatisches Kopieren nicht möglich – Link wird unten angezeigt.", "error");
     }
   }
 
@@ -93,16 +103,23 @@
       <button type="button" class="btn secondary" onclick={() => copy(links!.therapist, "Therapeut:innen-Link")}>Eigenen Link kopieren</button>
     </div>
     <div class="actions gap">
-      <button type="button" class="btn secondary" onclick={() => copy(links!.client, "Klient:innen-Link")}>Klient:innen-Link kopieren</button>
+      <button type="button" class="btn secondary" onclick={() => copy(links!.client, term("Klient:innen-Link"))}>{term("Klient:innen-Link")} kopieren</button>
       <button type="button" class="btn secondary" class:busy={busy === "smtp"} disabled={!!busy || !client.email} onclick={() => sendMail("smtp")}>Per E-Mail senden</button>
       <button type="button" class="btn secondary" class:busy={busy === "program"} disabled={!!busy} onclick={() => sendMail("program")}>Als Mail öffnen</button>
     </div>
+    {#if copyFallback}
+      <div class="msg warning copy-fallback" role="status">
+        <div><strong>{copyFallback.label}</strong> (bitte manuell kopieren):</div>
+        <code class="secret">{copyFallback.url}</code>
+        <div><button type="button" class="btn small secondary" onclick={() => (copyFallback = null)}>Schließen</button></div>
+      </div>
+    {/if}
     <div class="actions gap">
       <button type="button" class="link" disabled={!!busy} onclick={() => (replaceOpen = true)}>Neuen Link erstellen</button>
       <button type="button" class="link danger" disabled={!!busy} onclick={() => (removeOpen = true)}>Link entfernen</button>
     </div>
   {:else}
-    <p class="muted">Für diese Akte gibt es noch keinen Videolink.</p>
+    <p class="muted">Für diese Person gibt es noch keinen Videolink.</p>
     <div class="actions">
       <button type="button" class="btn" class:busy={busy === "create"} disabled={!!busy} onclick={createLink}>Videolink erstellen</button>
     </div>
@@ -110,7 +127,7 @@
 </div>
 
 <Dialog bind:open={replaceOpen} title="Neuen Videolink erstellen?">
-  <p>Der bisherige Videolink dieser Akte wird damit ungültig. Die Person braucht dann den neuen Link.</p>
+  <p>Der bisherige Videolink dieser Person wird damit ungültig. Die Person braucht dann den neuen Link.</p>
   <div class="actions gap">
     <button type="button" class="btn" class:busy={busy === "create"} disabled={!!busy} onclick={createLink}>Neuen Link erstellen</button>
     <button type="button" class="btn secondary" onclick={() => (replaceOpen = false)}>Abbrechen</button>
@@ -118,9 +135,14 @@
 </Dialog>
 
 <Dialog bind:open={removeOpen} title="Videolink entfernen?">
-  <p>Der Videolink wird aus der Akte entfernt. Bestehende Einladungen führen dann in einen leeren Raum.</p>
+  <p>Der Videolink wird entfernt. Bestehende Einladungen führen dann in einen leeren Raum.</p>
   <div class="actions gap">
     <button type="button" class="btn danger" class:busy={busy === "remove"} disabled={!!busy} onclick={removeLink}>Entfernen</button>
     <button type="button" class="btn secondary" onclick={() => (removeOpen = false)}>Abbrechen</button>
   </div>
 </Dialog>
+
+<style>
+  .copy-fallback { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .copy-fallback code { word-break: break-all; }
+</style>

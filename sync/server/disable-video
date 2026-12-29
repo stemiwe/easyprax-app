@@ -1,0 +1,5 @@
+#!/bin/sh
+# On meet as root: disable video meetings (blocks new PUT /v1/meet-key; existing meeting links stay valid).
+set -eu
+set -a; . /etc/easyprax-sync.env; set +a
+exec runuser -u easyprax-sync -- /opt/easyprax-sync/easyprax-sync disable-video "$@"

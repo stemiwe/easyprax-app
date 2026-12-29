@@ -12,8 +12,8 @@
   --nav-h: 64px;
 }
 * { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; scroll-padding-top: calc(var(--nav-h) + 12px); }
-body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; -webkit-font-smoothing: antialiased; }
+html { -webkit-text-size-adjust: 100%; scroll-padding-top: calc(var(--nav-h) + 12px); overflow-x: clip; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; -webkit-font-smoothing: antialiased; overflow-x: clip; }
 button, input, select, textarea { font: inherit; color: inherit; }
 /* Main header: always visible (sticky), white on the brand green, a yellow-green strip below as decoration.
    Layers: header 40, date/ICD pop-ups below it, toasts 50 above it, <dialog> in the top layer above all. */
@@ -27,7 +27,7 @@ nav.main button.link:hover, nav.main .syncdot:hover { text-decoration: underline
 nav.main .spacer { flex: 1; }
 nav.main .brand, .navpanel > .navitem { align-self: center; padding-bottom: 10px; }
 /* "Zurück" like a browser's back button (Stefan 2026-12-14); greyed out on the first page */
-nav.main .backbtn { align-self: center; margin-bottom: 10px; display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 12px; border: 2px solid var(--on-accent); border-radius: 6px; background: transparent; color: var(--on-accent); font: inherit; font-weight: 600; cursor: pointer; }
+nav.main .backbtn { align-self: center; margin-bottom: 10px; display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 12px; border: 2px solid var(--on-accent); border-radius: 6px; background: transparent; color: var(--on-accent); font: inherit; font-weight: 400; cursor: pointer; }
 nav.main .backbtn:hover:not(:disabled) { background: var(--accent-dark); }
 nav.main .backbtn:disabled { opacity: .4; cursor: default; }
 /* wide enough that a laptop screen shows no empty side borders (Stefan 2026-12-07) */
@@ -70,6 +70,7 @@ td.wrap { white-space: normal; }
 .btn:disabled { opacity: .4; cursor: default; }
 .btn:disabled:hover { background: var(--accent); border-color: var(--accent); }
 button.link { background: none; border: 0; padding: 0; color: var(--accent); font: inherit; cursor: pointer; text-decoration: underline; }
+button.link.danger { color: var(--err); }
 button.link.quiet { color: var(--muted); font-size: .8rem; text-decoration: none; margin-left: 6px; }
 button.link.quiet:hover { text-decoration: underline; }
 .form { max-width: 640px; }
@@ -90,21 +91,24 @@ html[data-help=off] .fhelp, html[data-help=off] .hint, html[data-help=off] ul.ex
 .filters { display: flex; gap: 8px; margin-bottom: 12px; max-width: 560px; }
 .msg { padding: 10px 14px; border-radius: 6px; margin-bottom: 12px; background: var(--ok-bg); color: var(--ok); border: 1px solid color-mix(in srgb, currentColor 35%, transparent); border-left: 5px solid currentColor; }
 .msg.error { background: var(--err-bg); color: var(--err); }
+/* Page-level errors float at the bottom via Toasts.svelte so they are visible even when scrolled down; keep inline errors inside dialogs. */
+main .msg.error:not(dialog .msg.error) { display: none; }
 .msg.warning { background: var(--warn-bg); color: var(--warn); }
 .msg.warning a { color: inherit; }
 dl { display: grid; grid-template-columns: 150px 1fr; gap: 4px 12px; margin: 0; }
 dt { color: var(--muted); }
 dd { margin: 0; overflow-wrap: anywhere; }
 pre.mail { white-space: pre-wrap; background: var(--bg); padding: 10px; border-radius: 6px; font: inherit; overflow-wrap: anywhere; }
+.pre { white-space: pre-wrap; }
 ul.plain { list-style: none; padding: 0; margin: 0; }
 ul.plain li { padding: 2px 0; overflow-wrap: anywhere; }
 .tag { margin-inline: 2px; font-size: .8rem; background: var(--head); border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; vertical-align: middle; font-weight: 400; color: var(--text); white-space: nowrap; }
 .tag.warn { background: var(--err-bg); border-color: color-mix(in srgb, var(--err) 45%, transparent); color: var(--err); }
 .tag.ok { background: var(--ok-bg); border-color: color-mix(in srgb, var(--ok) 45%, transparent); color: var(--ok); }
 .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
-.tabs a { padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); text-decoration: none; color: var(--text); background: var(--card); }
-.tabs a:hover { border-color: var(--accent); color: var(--accent); }
-.tabs a.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.tabs a, .tabs button { padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); text-decoration: none; color: var(--text); background: var(--card); cursor: pointer; font: inherit; }
+.tabs a:hover, .tabs button:hover { border-color: var(--accent); color: var(--accent); }
+.tabs a.active, .tabs button.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; }
 /* Einstellungen in two levels (Stefan 2026-12-14): the groups as folder tabs, their tabs on a strip below */
 .tabs.groups { gap: 4px; margin-bottom: 0; border-bottom: 3px solid var(--accent); }
 .tabs.groups a { border-radius: 8px 8px 0 0; border-bottom: 0; font-weight: 700; padding: 8px 20px; }
@@ -150,12 +154,12 @@ th button.sort[data-dir=desc]::after { content: " ▼"; opacity: 1; }
 
 /* Main navigation: white tabs on green; the chosen one is a light index card that sits on the yellow-green strip. */
 .maintabs { display: flex; flex-wrap: wrap; gap: 4px; margin-left: 12px; margin-bottom: -4px; }
-.maintabs a { padding: 8px 18px; border-radius: 8px 8px 0 0; border-bottom: 4px solid transparent; font-weight: 600; color: var(--on-accent); }
-/* every tab reserves the width of its bold (active) text, so choosing one never shifts the others (Stefan 2026-12-07) */
+.maintabs a { padding: 8px 18px; border-radius: 8px 8px 0 0; border-bottom: 4px solid transparent; font-weight: 400; color: var(--on-accent); }
+/* every tab reserves the width of its active text, so choosing one never shifts the others (Stefan 2026-12-07) */
 .maintabs a { display: inline-flex; flex-direction: column; align-items: center; }
-.maintabs a::after { content: attr(data-label); font-weight: 700; height: 0; overflow: hidden; visibility: hidden; pointer-events: none; user-select: none; speak: never; }
+.maintabs a::after { content: attr(data-label); font-weight: 400; height: 0; overflow: hidden; visibility: hidden; pointer-events: none; user-select: none; speak: never; }
 /* the active tab runs into the page below it: no hover effect, no shadow or line in between (Stefan 2026-12-07) */
-.maintabs a.active { position: relative; z-index: 1; background: var(--bg); color: var(--accent); font-weight: 700; border-bottom-color: var(--bg); text-decoration: none; }
+.maintabs a.active { position: relative; z-index: 1; background: var(--bg); color: var(--accent); font-weight: 400; border-bottom-color: var(--bg); text-decoration: none; }
 .navbtn { display: none; }
 .navpanel { display: contents; }
 .syncdot { display: inline-flex; align-items: center; gap: 6px; font-size: .85rem; color: var(--nav-muted) !important; }
@@ -212,16 +216,18 @@ dialog { border: 0; border-radius: 12px; padding: 20px; max-width: min(560px, ca
 dialog::backdrop { background: rgba(40, 30, 10, .45); }
 dialog h2 { margin-bottom: 12px; }
 dialog.big { max-width: min(900px, calc(100vw - 24px)); }
-.toasts { position: fixed; z-index: 50; left: 50%; bottom: 16px; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; width: min(520px, calc(100vw - 24px)); }
-.toasts > div { display: flex; gap: 10px; align-items: flex-start; justify-content: space-between; padding: 10px 14px; border-radius: 8px; background: var(--ok-bg); color: var(--ok); border: 1px solid currentColor; border-left-width: 5px; box-shadow: 0 4px 18px rgba(0,0,0,.2); }
+.toasts { position: fixed; z-index: 50; left: 50%; bottom: 16px; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; width: min(640px, calc(100vw - 24px)); }
+body:has(form.form > .actions:last-child, form.form > .actions.sticky) .toasts { bottom: 72px; }
+.toasts > div { display: flex; gap: 10px; align-items: flex-start; justify-content: space-between; padding: 11px 14px; border-radius: 8px; background: var(--ok-bg); color: var(--ok); border: 1px solid currentColor; border-left-width: 5px; box-shadow: 0 4px 18px rgba(0,0,0,.22); margin-bottom: 0; }
 .toasts > div.error { background: var(--err-bg); color: var(--err); }
-.toasts button { background: none; border: 0; cursor: pointer; color: inherit; font-size: 1.1rem; line-height: 1; padding: 2px 4px; }
+.toasts > div a { color: inherit; font-weight: 700; text-decoration: underline; }
+.toasts button { background: none; border: 0; cursor: pointer; color: inherit; font-size: 1.1rem; line-height: 1; padding: 2px 4px; flex: 0 0 auto; }
 .busy::after { content: ""; display: inline-block; width: .9em; height: .9em; margin-left: 8px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; vertical-align: -2px; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .busy::after { animation-duration: 3s; } }
 
 /* PDF viewer */
-.pdf { background: color-mix(in srgb, var(--text) 12%, var(--bg)); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 10px; align-items: center; max-height: 80vh; overflow-y: auto; }
+.pdf { background: color-mix(in srgb, var(--text) 12%, var(--bg)); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 10px; align-items: center; }
 .pdf canvas { display: block; width: 100%; max-width: 794px; height: auto; background: #fff; box-shadow: 0 2px 10px rgba(0,0,0,.2); }
 .print-pages { display: none; }
 /* previews keep the picture's own aspect ratio (a flex column would stretch it otherwise) */
@@ -254,7 +260,7 @@ nav.main .demo { color: var(--on-accent); border-color: var(--nav-muted); }
   .field input:not([type=checkbox]):not([type=radio]), .field select, .field textarea, .filters input, .filters select,
   table.fieldset input:not([type=checkbox]), .paid-form input[type=date] { font-size: 16px; min-height: 44px; }
   input[type=checkbox], input[type=radio] { width: 20px; height: 20px; flex: 0 0 auto; }
-  .tabs a { padding: 9px 14px; }
+  .tabs a, .tabs button { padding: 9px 14px; }
   button.link { min-height: 32px; }
   .icd-list li { padding: 10px 8px; }
   .icd-chip button { min-width: 32px; min-height: 32px; }
@@ -268,7 +274,7 @@ nav.main .demo { color: var(--on-accent); border-color: var(--nav-muted); }
   nav.main .brand { padding: 0; min-height: 44px; }
   nav.main .backbtn { margin-bottom: 0; min-height: 44px; }
   :root { --nav-h: 60px; }
-  .navbtn { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; min-height: 44px; padding: 0 14px; border: 2px solid var(--on-accent); border-radius: 6px; font-weight: 600; cursor: pointer; background: transparent; color: var(--on-accent); }
+  .navbtn { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; min-height: 44px; padding: 0 14px; border: 2px solid var(--on-accent); border-radius: 6px; font-weight: 400; cursor: pointer; background: transparent; color: var(--on-accent); }
   .navbtn:hover { background: var(--accent-dark); }
   .navbtn[aria-expanded=true] { background: var(--on-accent); color: var(--accent); }
   nav.main:has(.navpanel.open) { max-height: 100vh; overflow-y: auto; }
@@ -434,33 +440,69 @@ table.sessions td .tag { margin-left: 4px; }
   .maintabs, .navpanel > .navitem, nav.main .brand { white-space: nowrap; flex-shrink: 0; }
   .navpanel > .navitem { display: inline-flex; align-items: center; gap: 6px; }
 }
-@media (min-width: 901px) and (max-width: 1500px) {
+@media (min-width: 901px) and (max-width: 1600px) {
   .syncdot .synctext { display: none; }
 }
-@media (min-width: 901px) and (max-width: 1400px) {
+@media (min-width: 901px) and (max-width: 1500px) {
   .maintabs a { padding: 8px 10px; }
   .maintabs { margin-left: 4px; }
 }
-@media (min-width: 901px) and (max-width: 1100px) {
+@media (min-width: 901px) and (max-width: 1250px) {
   .maintabs a { padding: 8px 7px; }
   .maintabs .tablabel .icon { display: none; }
   .maintabs a::after { padding-left: 0; }
 }
-/* With Supervisionen / Ausbildungen switched on (7 or 8 items) the tabs tighten earlier. */
+@media (min-width: 901px) and (max-width: 1050px) {
+  nav.main { gap: 4px 8px; }
+  .backtext, .locktext { display: none; }
+}
+/* With 8 base tabs and optional Supervisionen / Ausbildungen (up to 10 items), tighten progressively so desktop stays one line. */
+@media (min-width: 901px) and (max-width: 1850px) {
+  nav.main:has(.maintabs a:nth-child(8)) .maintabs a { padding: 8px 10px; }
+  nav.main:has(.maintabs a:nth-child(8)) .synctext { display: none; }
+}
+@media (min-width: 901px) and (max-width: 1600px) {
+  nav.main:has(.maintabs a:nth-child(8)) .maintabs .tablabel .icon { display: none; }
+  nav.main:has(.maintabs a:nth-child(8)) .maintabs a::after { padding-left: 0; }
+}
+@media (min-width: 901px) and (max-width: 1350px) {
+  nav.main:has(.maintabs a:nth-child(8)) { gap: 4px 8px; font-size: .88rem; }
+  nav.main:has(.maintabs a:nth-child(8)) .maintabs { gap: 0; margin-left: 0; }
+  nav.main:has(.maintabs a:nth-child(8)) .maintabs a { padding: 8px 6px; }
+  nav.main:has(.maintabs a:nth-child(8)) .backtext { display: none; }
+  nav.main:has(.maintabs a:nth-child(8)) .locktext { display: none; }
+}
 @media (min-width: 901px) and (max-width: 1750px) {
-  nav.main:has(.maintabs a:nth-child(7)) .maintabs a { padding: 8px 10px; }
-  nav.main:has(.maintabs a:nth-child(7)) .synctext { display: none; }
+  nav.main:has(.maintabs a:nth-child(9)) .maintabs .tablabel .icon { display: none; }
+  nav.main:has(.maintabs a:nth-child(9)) .maintabs a::after { padding-left: 0; }
 }
-@media (min-width: 901px) and (max-width: 1500px) {
-  nav.main:has(.maintabs a:nth-child(7)) .maintabs .tablabel .icon { display: none; }
-  nav.main:has(.maintabs a:nth-child(7)) .maintabs a::after { padding-left: 0; }
+@media (min-width: 901px) and (max-width: 1450px) {
+  nav.main:has(.maintabs a:nth-child(9)) { gap: 4px 6px; font-size: .85rem; }
+  nav.main:has(.maintabs a:nth-child(9)) .maintabs { gap: 0; margin-left: 0; }
+  nav.main:has(.maintabs a:nth-child(9)) .maintabs a { padding: 8px 5px; }
+  nav.main:has(.maintabs a:nth-child(9)) .backtext { display: none; }
+  nav.main:has(.maintabs a:nth-child(9)) .locktext { display: none; }
 }
-@media (min-width: 901px) and (max-width: 1250px) {
-  nav.main:has(.maintabs a:nth-child(7)) { gap: 4px 8px; font-size: .88rem; }
-  nav.main:has(.maintabs a:nth-child(7)) .maintabs { gap: 0; margin-left: 0; }
-  nav.main:has(.maintabs a:nth-child(7)) .maintabs a { padding: 8px 6px; }
-  nav.main:has(.maintabs a:nth-child(7)) .backtext { display: none; }
-  nav.main:has(.maintabs a:nth-child(7)) .locktext { display: none; }
+@media (min-width: 901px) and (max-width: 1080px) {
+  nav.main:has(.maintabs a:nth-child(9)) { font-size: .82rem; }
+  nav.main:has(.maintabs a:nth-child(9)) .maintabs a { padding: 8px 4px; }
+}
+@media (min-width: 901px) and (max-width: 1950px) {
+  nav.main:has(.maintabs a:nth-child(10)) .maintabs .tablabel .icon { display: none; }
+  nav.main:has(.maintabs a:nth-child(10)) .maintabs a::after { padding-left: 0; }
+  nav.main:has(.maintabs a:nth-child(10)) .synctext { display: none; }
+}
+@media (min-width: 901px) and (max-width: 1550px) {
+  nav.main:has(.maintabs a:nth-child(10)) { gap: 4px 6px; font-size: .84rem; }
+  nav.main:has(.maintabs a:nth-child(10)) .maintabs { gap: 0; margin-left: 0; }
+  nav.main:has(.maintabs a:nth-child(10)) .maintabs a { padding: 8px 4px; }
+  nav.main:has(.maintabs a:nth-child(10)) .backtext { display: none; }
+  nav.main:has(.maintabs a:nth-child(10)) .locktext { display: none; }
+}
+@media (min-width: 901px) and (max-width: 1120px) {
+  nav.main:has(.maintabs a:nth-child(10)) { gap: 4px 4px; font-size: .78rem; }
+  nav.main:has(.maintabs a:nth-child(10)) .backbtn { padding: 0 7px; }
+  nav.main:has(.maintabs a:nth-child(10)) .maintabs a { padding: 8px 3px; }
 }
 /* Pop-ups: the buttons sit in the middle (Stefan 2026-12-07). */
 dialog .actions { justify-content: center; }
@@ -561,12 +603,12 @@ main:has(.card > table):not(:has(.form)) > .hint, main:has(.card > table):not(:h
   main:has(> .tabs.groups) > .hint, main:has(> .tabs.groups) > ul.explain { max-width: 900px; }
 }
 
-/* Form buttons stay at the bottom of the window while the form is longer than the screen (Stefan 2026-12-08). */
-form.form > .actions:last-child, form.form > .actions.sticky { position: sticky; bottom: 0; z-index: 20; margin: 12px -16px -16px; padding: 10px 16px; background: var(--card); border-top: 1px solid var(--line); border-radius: 0 0 12px 12px; box-shadow: 0 -4px 8px -6px color-mix(in srgb, var(--text) 25%, transparent); }
-/* The bar's white background spans the whole window width (the buttons keep their place in the form). */
-/* Full-bleed without widening the page: spread shadows (no layout, no scroll overflow), cut to a band with clip-path. */
-form.form > .actions:last-child, form.form > .actions.sticky { border-top: 0; border-radius: 0; box-shadow: 0 0 0 100vmax var(--card), 0 -1px 0 100vmax var(--line); clip-path: inset(-1px -100vmax 0 -100vmax); }
-form.form.embedded > .actions:last-child { border-top: 1px solid var(--line); box-shadow: none; clip-path: none; }
+/* Form buttons stay at the bottom of the window while the form is longer than the screen (Stefan 2026-12-08 / 2026-12-29). */
+/* Full-screen-width bar with a clear border-top, while the buttons stay aligned vertically with the form content. */
+form.form > .actions:last-child, form.form > .actions.sticky { position: sticky; bottom: 0; z-index: 20; margin: 12px -16px -16px; padding: 10px 16px; background: transparent; border-top: 0; border-radius: 0; }
+form.form > .actions:last-child::before, form.form > .actions.sticky::before { content: ""; position: absolute; top: 0; bottom: 0; left: -100vw; right: -100vw; background: var(--card); border-top: 1px solid var(--line); box-shadow: 0 -4px 10px -6px color-mix(in srgb, var(--text) 25%, transparent); z-index: -1; pointer-events: none; }
+form.form.embedded > .actions:last-child { background: var(--card); border-top: 1px solid var(--line); }
+form.form.embedded > .actions:last-child::before { display: none; }
 @media (max-width: 700px) { form.form > .actions:last-child { margin: 12px -12px -12px; padding: 10px 12px; } }
-@media print { form.form > .actions:last-child { position: static; box-shadow: none; } }
+@media print { form.form > .actions:last-child { position: static; } form.form > .actions:last-child::before { display: none; } }
 .fhelp ul, ul.fhelp { margin: 2px 0 0; padding-left: 1.2em; }

@@ -19,6 +19,7 @@ export function clientCard(clients: Client[], sessions: Session[], year: string)
 export interface InvoiceCard {
   /** Final invoices dated in the calendar year. */
   thisYear: number;
+  thisYearItems: Invoice[];
   open: Invoice[];
   overdue: Invoice[];
   /** Pie: this year's final invoices plus every invoice still open, each counted once. */
@@ -34,7 +35,7 @@ export function invoiceCard(invoices: Invoice[], year: string): InvoiceCard {
   const pool = new Map([...mine, ...open].map((i) => [i.id, i]));
   const all = [...pool.values()];
   return {
-    thisYear: mine.length, open, overdue,
+    thisYear: mine.length, thisYearItems: mine, open, overdue,
     paid: all.filter((i) => !i.is_open).length,
     openNotOverdue: all.filter((i) => i.is_open && !i.is_overdue).length,
     overdueCount: all.filter((i) => i.is_overdue).length,

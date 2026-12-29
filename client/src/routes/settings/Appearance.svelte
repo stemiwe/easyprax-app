@@ -12,7 +12,7 @@
 </script>
 
 <Hint><ul>
-  <li>Farbe, Darkmode und Hilfetexte gelten nur für dieses Gerät und werden nicht synchronisiert.</li>
+  <li>Farbe, Darkmode, Hilfetexte und Rechtschreibprüfung gelten nur für dieses Gerät und werden nicht synchronisiert.</li>
   <li>Die Zeilen pro Seite gelten für die ganze Praxis und alle Geräte.</li>
 </ul></Hint>
 <div class="card form">
@@ -33,6 +33,8 @@
     <div class="field check"><label><input type="checkbox" checked={look.dark} onchange={(e) => change({ dark: e.currentTarget.checked })}> Darkmode</label></div>
     <div class="field check"><label><input type="checkbox" checked={look.help} onchange={(e) => change({ help: e.currentTarget.checked })}> Hilfetexte anzeigen</label>
       <small class="fhelp">Die Kästen mit dem „?“ und die kleinen Hinweise unter den Feldern.</small></div>
+    <div class="field check"><label><input type="checkbox" checked={look.spellcheck} onchange={(e) => change({ spellcheck: e.currentTarget.checked })}> Rechtschreibprüfung (Deutsch)</label>
+      <small class="fhelp">Markiert Tippfehler in Textfeldern direkt auf diesem Gerät (Standard: ein).</small></div>
   </fieldset>
 </div>
 <PageSize />

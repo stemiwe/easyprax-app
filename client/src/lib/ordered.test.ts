@@ -13,4 +13,9 @@ describe("rowSignature", () => {
   it("changes with the position", () => {
     expect(rowSignature(row, 2)).not.toBe(rowSignature(row, 1));
   });
+  it("changes when fieldType, optionsText, or fee changes", () => {
+    expect(rowSignature({ ...row, fieldType: "select" }, 1)).not.toBe(rowSignature(row, 1));
+    expect(rowSignature({ ...row, fieldType: "select", optionsText: "A\nB" }, 1)).not.toBe(rowSignature({ ...row, fieldType: "select", optionsText: "A" }, 1));
+    expect(rowSignature({ ...row, fee: "85,00" }, 1)).not.toBe(rowSignature(row, 1));
+  });
 });

@@ -37,28 +37,65 @@ pub use error::ApiError;
 pub use http::app;
 pub use rate::RateLimit;
 
-pub use store::AccessCode;
+pub use store::{AccessCode, PracticeInfo};
 use store::Store;
 
-/// Access-code administration on the database of a stopped or running server, for the
-/// `easyprax-sync new-code` / `list-codes` commands. Opens only `sync.db` in `data_dir` (no
-/// schema changes beyond the access-code table, so it is safe next to a running server).
+/// Access-code and practice administration on the database of a stopped or running server, for the
+/// `easyprax-sync new-code` / `list-codes` / `list-practices` / `suspend` / `resume` commands.
+/// Opens only `sync.db` in `data_dir` (safe next to a running server).
 pub mod admin {
     use std::path::Path;
 
-    use crate::store;
-    pub use crate::store::AccessCode;
+    use easyprax_proto::PracticeId;
 
-    /// `count` fresh codes in plain text; their hashes are stored as unused.
+    use crate::store;
+    pub use crate::store::{AccessCode, PracticeInfo};
+
+    /// `count` fresh codes in plain text (sync-only); their hashes are stored as unused.
     pub fn new_codes(data_dir: &Path, count: usize) -> Result<Vec<String>, String> {
-        let conn = store::open_admin(data_dir)?;
-        store::new_access_codes(&conn, count, crate::unix_now())
+        new_codes_with_video(data_dir, count, false)
     }
 
-    /// Every code: hash prefix, created, used (when, for which practice).
+    /// `count` fresh codes in plain text with optional video-meetings entitlement.
+    pub fn new_codes_with_video(data_dir: &Path, count: usize, video_enabled: bool) -> Result<Vec<String>, String> {
+        let conn = store::open_admin(data_dir)?;
+        store::new_access_codes(&conn, count, crate::unix_now(), video_enabled)
+    }
+
+    /// Every code: hash prefix, created, used (when, for which practice), video flag.
     pub fn list_codes(data_dir: &Path) -> Result<Vec<AccessCode>, String> {
         let conn = store::open_admin(data_dir)?;
         store::list_access_codes(&conn)
+    }
+
+    /// Every practice: id, created_at, active devices, used bytes, head seq, status, video flag, label.
+    pub fn list_practices(data_dir: &Path) -> Result<Vec<PracticeInfo>, String> {
+        let conn = store::open_admin(data_dir)?;
+        store::list_practices(&conn)
+    }
+
+    /// Enables or disables video meetings (`PUT /v1/meet-key`) for a practice without touching existing meet keys.
+    pub fn set_video_enabled(data_dir: &Path, practice_id: PracticeId, enabled: bool) -> Result<(), String> {
+        let conn = store::open_admin(data_dir)?;
+        store::set_video_enabled(&conn, practice_id, enabled)
+    }
+
+    /// Sets (or clears if empty) the operator label for a practice.
+    pub fn set_practice_label(data_dir: &Path, practice_id: PracticeId, label: &str) -> Result<(), String> {
+        let conn = store::open_admin(data_dir)?;
+        store::set_practice_label(&conn, practice_id, label)
+    }
+
+    /// Suspends a practice (blocks writes, keeps read/export open) and clears active pairing tickets.
+    pub fn suspend_practice(data_dir: &Path, practice_id: PracticeId) -> Result<(), String> {
+        let conn = store::open_admin(data_dir)?;
+        store::suspend_practice(&conn, practice_id, crate::unix_now())
+    }
+
+    /// Resumes a suspended practice.
+    pub fn resume_practice(data_dir: &Path, practice_id: PracticeId) -> Result<(), String> {
+        let conn = store::open_admin(data_dir)?;
+        store::resume_practice(&conn, practice_id)
     }
 }
 
@@ -71,12 +108,19 @@ fn unix_now() -> u64 {
 pub struct Limits {
     /// Bytes of envelopes and blobs one practice may store (`too_large` beyond it).
     pub quota_bytes: u64,
+    /// Bytes stored across all practices (`quota` / HTTP 507 beyond it; `0` = unlimited).
+    pub max_total_bytes: u64,
+    /// Minimum free disk bytes required on `data_dir` before accepting writes (`0` = disabled).
+    pub min_free_bytes: u64,
     /// Registry entries, wrapped keys and the key ring count against the quota too, but may
     /// exceed it by this much, so that a practice whose data filled the quota can still add
     /// and revoke devices and rotate keys.
     pub registry_reserve_bytes: u64,
-    /// Largest JSON body of every request except a push.
+    /// Largest JSON body of every authenticated request except a push.
     pub max_json_body_bytes: usize,
+    /// Largest JSON body of unauthenticated endpoints (`/v1/auth/*`, `/v1/practices`,
+    /// `/v1/pairing/*`).
+    pub max_unauth_json_body_bytes: usize,
     /// Largest JSON body of `POST /changes`. Each envelope is also limited by the protocol
     /// (2 MiB binary); a client with more than fits splits the push.
     pub max_push_body_bytes: usize,
@@ -97,8 +141,11 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             quota_bytes: 5 * 1024 * 1024 * 1024,
+            max_total_bytes: 20 * 1024 * 1024 * 1024,
+            min_free_bytes: 2 * 1024 * 1024 * 1024,
             registry_reserve_bytes: 16 * 1024 * 1024,
             max_json_body_bytes: 1024 * 1024,
+            max_unauth_json_body_bytes: 64 * 1024,
             max_push_body_bytes: 32 * 1024 * 1024,
             max_pull_bytes: 16 * 1024 * 1024,
             max_open_pairings: 8,
@@ -146,6 +193,7 @@ impl Config {
     /// Nothing on disk and no rate limits: for tests.
     pub fn in_memory() -> Self {
         let limits = Limits {
+            min_free_bytes: 0,
             ip_rate: RateLimit::unlimited(),
             practice_rate: RateLimit::unlimited(),
             access_code_fail_rate: RateLimit::unlimited(),
@@ -157,6 +205,8 @@ impl Config {
     /// Settings from the environment:
     /// `EASYPRAX_SYNC_LISTEN` (default `127.0.0.1:8787`), `EASYPRAX_SYNC_DATA` (default
     /// `./sync-data`), `EASYPRAX_SYNC_QUOTA_BYTES` (default 5 GiB per practice),
+    /// `EASYPRAX_SYNC_MAX_TOTAL_BYTES` (default 20 GiB across all practices; `0` = unlimited),
+    /// `EASYPRAX_SYNC_MIN_FREE_BYTES` (default 2 GiB free-space floor; `0` = disabled),
     /// `EASYPRAX_SYNC_TRUST_PROXY` (`1`: rate-limit by the `X-Real-IP` header),
     /// `EASYPRAX_SYNC_ACCESS_CODES` (`1`: creating a practice needs a one-time access code,
     /// see [`Config::access_codes`]; unset: open).
@@ -171,6 +221,12 @@ impl Config {
         }
         if let Some(quota) = var("EASYPRAX_SYNC_QUOTA_BYTES") {
             config.limits.quota_bytes = quota.parse().map_err(|_| format!("EASYPRAX_SYNC_QUOTA_BYTES: not a number: {quota}"))?;
+        }
+        if let Some(max_total) = var("EASYPRAX_SYNC_MAX_TOTAL_BYTES") {
+            config.limits.max_total_bytes = max_total.parse().map_err(|_| format!("EASYPRAX_SYNC_MAX_TOTAL_BYTES: not a number: {max_total}"))?;
+        }
+        if let Some(min_free) = var("EASYPRAX_SYNC_MIN_FREE_BYTES") {
+            config.limits.min_free_bytes = min_free.parse().map_err(|_| format!("EASYPRAX_SYNC_MIN_FREE_BYTES: not a number: {min_free}"))?;
         }
         let flag = |name: &str| var(name).is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
         config.trust_proxy = flag("EASYPRAX_SYNC_TRUST_PROXY");
@@ -228,18 +284,54 @@ impl State {
         let _ = self.0.store.lock().unwrap_or_else(|e| e.into_inner()).purge(now);
     }
 
-    /// Makes `count` fresh one-time access codes and returns them in plain text (only their
+    /// Makes `count` fresh one-time access codes (sync-only) and returns them in plain text (only their
     /// hashes are stored).
     pub fn new_access_codes(&self, count: usize) -> Result<Vec<String>, String> {
+        self.new_access_codes_with_video(count, false)
+    }
+
+    /// Makes `count` fresh one-time access codes with optional video-meetings entitlement.
+    pub fn new_access_codes_with_video(&self, count: usize, video_enabled: bool) -> Result<Vec<String>, String> {
         let now = self.now();
         let store = self.0.store.lock().unwrap_or_else(|e| e.into_inner());
-        store::new_access_codes(store.conn(), count, now)
+        store::new_access_codes(store.conn(), count, now, video_enabled)
+    }
+
+    /// Enables or disables video meetings (`PUT /v1/meet-key`) for a practice without invalidating existing links.
+    pub fn set_video_enabled(&self, practice_id: easyprax_proto::PracticeId, enabled: bool) -> Result<(), String> {
+        let store = self.0.store.lock().unwrap_or_else(|e| e.into_inner());
+        store::set_video_enabled(store.conn(), practice_id, enabled)
+    }
+
+    /// Sets (or clears) the operator label for a practice.
+    pub fn set_practice_label(&self, practice_id: easyprax_proto::PracticeId, label: &str) -> Result<(), String> {
+        let store = self.0.store.lock().unwrap_or_else(|e| e.into_inner());
+        store::set_practice_label(store.conn(), practice_id, label)
     }
 
     /// Every access code without its text: see [`AccessCode`].
     pub fn access_codes(&self) -> Result<Vec<AccessCode>, String> {
         let store = self.0.store.lock().unwrap_or_else(|e| e.into_inner());
         store::list_access_codes(store.conn())
+    }
+
+    /// Every practice stored on this server.
+    pub fn list_practices(&self) -> Result<Vec<PracticeInfo>, String> {
+        let store = self.0.store.lock().unwrap_or_else(|e| e.into_inner());
+        store::list_practices(store.conn())
+    }
+
+    /// Suspends a practice (blocks writes, keeps read/export open) and deletes active pairings.
+    pub fn suspend_practice(&self, practice_id: easyprax_proto::PracticeId) -> Result<(), String> {
+        let now = self.now();
+        let store = self.0.store.lock().unwrap_or_else(|e| e.into_inner());
+        store::suspend_practice(store.conn(), practice_id, now)
+    }
+
+    /// Resumes a suspended practice.
+    pub fn resume_practice(&self, practice_id: easyprax_proto::PracticeId) -> Result<(), String> {
+        let store = self.0.store.lock().unwrap_or_else(|e| e.into_inner());
+        store::resume_practice(store.conn(), practice_id)
     }
 
     /// Rows in the short-lived tables `(tokens, nonces, pairing mailboxes)`, for tests.

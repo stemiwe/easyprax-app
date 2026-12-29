@@ -102,16 +102,22 @@ def verify_v2(token, practice_key_fn, now=None):
     except ValueError:
         return None
     payload = f"{PREFIX_V2}{practice_id}.{room}.{role}.{exp}".encode()
-    for force in (False, True):
-        key = practice_key_fn(practice_id, force)
-        if key is None:
-            if force:
-                return None
-            continue
-        try:
-            key.verify(sig_bytes, payload)
-            return practice_id, room, role
-        except (InvalidSignature, ValueError):
-            if force:
-                return None
-    return None
+    key = practice_key_fn(practice_id, False)
+    if key is None:
+        return None
+    try:
+        key.verify(sig_bytes, payload)
+        return practice_id, room, role
+    except InvalidSignature:
+        pass
+    except ValueError:
+        return None
+    # Signature mismatch with cached key: retry once bypassing cache in case of key rotation.
+    refreshed = practice_key_fn(practice_id, True)
+    if refreshed is None:
+        return None
+    try:
+        refreshed.verify(sig_bytes, payload)
+        return practice_id, room, role
+    except (InvalidSignature, ValueError):
+        return None

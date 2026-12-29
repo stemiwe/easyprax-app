@@ -53,14 +53,14 @@
     <p class="pre">{client.client_info}</p>
     <div class="actions gap">
       <button type="button" class="btn small" class:busy={busy === "send"} disabled={!!busy || !client.email}
-        title={client.email ? "Als passwortgeschützte ZIP-Datei (AES) per E-Mail senden, wie eine Rechnung" : "In der Akte ist keine E-Mail-Adresse eingetragen."} onclick={send}>Per E-Mail senden</button>
+        title={client.email ? "Als passwortgeschützte ZIP-Datei (AES) per E-Mail senden, wie eine Rechnung" : "Es ist keine E-Mail-Adresse eingetragen."} onclick={send}>Per E-Mail senden</button>
       <button type="button" class="btn small secondary" class:busy={busy === "open"} disabled={!!busy} onclick={mailOpen}
         title="Das Mailprogramm öffnen, die verschlüsselte ZIP-Datei im Anhang">Als Mail öffnen</button>
       <button type="button" class="btn small secondary" class:busy={busy === "pdf"} disabled={!!busy} onclick={showPdf}>Als PDF ansehen</button>
     </div>
     <small class="muted">ZIP-Datei mit AES-Verschlüsselung; zum Öffnen braucht es ein Programm wie 7-Zip (die eingebaute ZIP-Funktion von Windows kann das nicht).</small>
   {:else}
-    <p class="muted">Noch kein Text: beim Bearbeiten der Akte eintragen.</p>
+    <p class="muted">Noch kein Text: über „Bearbeiten“ eintragen.</p>
   {/if}
 </div>
 

@@ -29,20 +29,24 @@ use serde_json::Value;
 mod backup;
 mod blobs;
 mod calendar;
+mod compact;
 mod db;
 mod devices;
 mod dispatch;
 mod domain;
 mod error;
 mod export;
+mod finance;
 mod import;
 mod invoices;
 mod letters;
 mod notes;
 mod pairing;
 mod payments;
+mod reports;
 mod retention;
 mod setup;
+mod smtp_detect;
 mod state;
 mod store;
 mod sync;
@@ -53,6 +57,7 @@ mod vault;
 mod video;
 mod wipe;
 mod word_import;
+pub(crate) mod xlsx;
 
 pub use easyprax_docs::{Mail, MailError, SmtpConfig, SmtpSecurity};
 pub use error::CoreError;
@@ -145,7 +150,7 @@ impl Core {
 
     /// Like [`Core::new`] with other parts plugged in (tests: tiny Argon2 cost, captured mail, a fake server).
     pub fn with_options(data_dir: PathBuf, host: Arc<dyn Host>, options: CoreOptions) -> Result<Self, CoreError> {
-        std::fs::create_dir_all(&data_dir)?;
+        util::create_private_dir(&data_dir)?;
         // An unfinished join or recovery from an earlier run is left where it is (stage "new"): its state is
         // only a claim in clear text until the vault is opened, so nothing is deleted on its word. A new
         // setup sets the old files aside; a recovery with the same passphrase continues with the same keys.

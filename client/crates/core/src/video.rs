@@ -9,7 +9,7 @@
 
 use chrono::{Duration, Utc};
 use easyprax_docs::Mail;
-use easyprax_proto::api::MeetKey;
+use easyprax_proto::api::{ErrorCode, MeetKey};
 use easyprax_proto::meet::{new_room_id, MeetSigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -21,6 +21,7 @@ use crate::domain::settings::{self, MailLog};
 use crate::domain::{load, new_id, out, store_diff, Ctx, CLIENT, MEET_ROOM, PRACTICE};
 use crate::error::{err, fail, internal, invalid, not_found, Result};
 use crate::invoices::{log_text, mail_failure, smtp_config, template_of};
+use crate::transport::TransportError;
 use crate::util::{b64, german_date, now_iso, unb64};
 use crate::Core;
 
@@ -162,21 +163,30 @@ pub(crate) struct VideoRoomId {
 }
 
 impl Core {
-    /// Best-effort registration of `pub_bytes` with the sync server; returns whether the server confirmed it.
-    fn try_register_meet_key(&self, pub_b64: &str, pub_bytes: [u8; 32]) -> bool {
+    /// Best-effort registration of `pub_bytes` with the sync server; returns `(registered, server_denied)`.
+    fn try_register_meet_key(&self, pub_b64: &str, pub_bytes: [u8; 32]) -> (bool, bool) {
         let already = self
             .read(|ctx| Ok(meta_get(ctx.conn(), "meet_key_registered")?.as_deref() == Some(pub_b64)))
             .unwrap_or(false);
         if already {
-            return true;
+            return (true, false);
         }
-        let Ok(net) = self.net() else { return false };
+        let Ok(net) = self.net() else { return (false, false) };
         match self.authed(&net, |token| net.transport.meet_key_put(token, &MeetKey { public_key: pub_bytes })) {
             Ok(_) => {
-                let _ = self.write_at(net.generation, |ctx| meta_set(ctx.conn(), "meet_key_registered", pub_b64));
-                true
+                let _ = self.write_at(net.generation, |ctx| {
+                    meta_set(ctx.conn(), "meet_key_registered", pub_b64)?;
+                    meta_set(ctx.conn(), "meet_key_denied", "")
+                });
+                (true, false)
             }
-            Err(_) => false,
+            Err(TransportError::Server(body))
+                if body.code == ErrorCode::Forbidden && body.message.to_ascii_lowercase().contains("video") =>
+            {
+                let _ = self.write_at(net.generation, |ctx| meta_set(ctx.conn(), "meet_key_denied", "1"));
+                (false, true)
+            }
+            Err(_) => (false, false),
         }
     }
 
@@ -185,9 +195,11 @@ impl Core {
             let p = load_practice(ctx)?;
             let enabled = !p.meet_key_pub.is_empty();
             let registered = enabled && meta_get(ctx.conn(), "meet_key_registered")?.as_deref() == Some(p.meet_key_pub.as_str());
+            let server_denied = !registered && meta_get(ctx.conn(), "meet_key_denied")?.as_deref() == Some("1");
             Ok(json!({
                 "enabled": enabled,
                 "key_registered": registered,
+                "server_denied": server_denied,
                 "meet_url": MEET_URL,
             }))
         })
@@ -196,7 +208,7 @@ impl Core {
     /// Creates (or replaces) the personal video room of a client (valid 365 days).
     pub(crate) fn video_client_create(&self, args: &VideoClientArgs) -> Result<Value> {
         let (links, pub_b64, pub_bytes) = self.write(|ctx| {
-            let stored = ctx.store.get(CLIENT, &args.client_id)?.ok_or_else(|| not_found("Diese Akte gibt es nicht (mehr)."))?;
+            let stored = ctx.store.get(CLIENT, &args.client_id)?.ok_or_else(|| not_found("Diese Person gibt es nicht (mehr)."))?;
             let mut client = Client::from_fields(stored.clone())?;
             let (key, pub_b64, pub_bytes) = ensure_key(ctx)?;
             let room = new_room_id();
@@ -207,19 +219,20 @@ impl Core {
             let links = sign_pair(ctx, &key, &room, &expires)?.ok_or_else(|| internal("Videolink"))?;
             Ok((links, pub_b64, pub_bytes))
         })?;
-        let key_registered = self.try_register_meet_key(&pub_b64, pub_bytes);
+        let (key_registered, server_denied) = self.try_register_meet_key(&pub_b64, pub_bytes);
         Ok(json!({
             "therapist": links.therapist,
             "client": links.client,
             "expires": links.expires,
             "key_registered": key_registered,
+            "server_denied": server_denied,
         }))
     }
 
     /// Removes the client's personal video link (the therapist no longer enters that room).
     pub(crate) fn video_client_remove(&self, args: &VideoClientArgs) -> Result<Value> {
         self.write(|ctx| {
-            let stored = ctx.store.get(CLIENT, &args.client_id)?.ok_or_else(|| not_found("Diese Akte gibt es nicht (mehr)."))?;
+            let stored = ctx.store.get(CLIENT, &args.client_id)?.ok_or_else(|| not_found("Diese Person gibt es nicht (mehr)."))?;
             let mut client = Client::from_fields(stored.clone())?;
             client.meet_room.clear();
             client.meet_expires = None;
@@ -240,9 +253,9 @@ impl Core {
             let generation = state.generation;
             let ctx = state.ready()?.ctx(&self.data_dir);
             let client = load_client(&ctx, &args.client_id)?;
-            let links = client_links(&ctx, &client)?.ok_or_else(|| invalid::<String>("Für diese Akte gibt es noch keinen gültigen Videolink.").unwrap_err())?;
+            let links = client_links(&ctx, &client)?.ok_or_else(|| invalid::<String>("Für diese Person gibt es noch keinen gültigen Videolink.").unwrap_err())?;
             if !via_program && client.email.is_empty() {
-                return fail("no_email", "In der Akte ist keine E-Mail-Adresse eingetragen.");
+                return fail("no_email", "Bei dieser Person ist keine E-Mail-Adresse eingetragen.");
             }
             let practice = load_practice(&ctx)?;
             let config = if via_program { None } else { Some(smtp_config(&practice)?) };
@@ -371,7 +384,7 @@ impl Core {
             store_diff(ctx, PRACTICE, &ctx.practice_key(), Some(&stored), &practice)?;
             Ok((pub_b64, pub_bytes))
         })?;
-        let key_registered = self.try_register_meet_key(&pub_b64, pub_bytes);
-        Ok(json!({ "key_registered": key_registered }))
+        let (key_registered, server_denied) = self.try_register_meet_key(&pub_b64, pub_bytes);
+        Ok(json!({ "key_registered": key_registered, "server_denied": server_denied }))
     }
 }

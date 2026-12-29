@@ -9,17 +9,21 @@
 
   let open = $state(false);
   const section = $derived(route.parts[0] ?? "");
+  const activeSection = $derived(section === "warteliste" || section === "gruppen" ? "klienten" : section);
   const tabs = $derived<[string, string, IconName][]>([
-    ["", "Dashboard", "dashboard"], ["klienten", term("Klient:innen"), "users"], ["kalender", "Kalender", "calendar"], ["sitzungen", "Sitzungen", "sessions"],
+    ["", "Dashboard", "dashboard"], ["klienten", term("Klient:innen"), "users"],
+    ...(app.practice?.calendar_active ? [["kalender", "Kalender", "calendar"] as [string, string, IconName]] : []),
+    ["sitzungen", "Sitzungen", "sessions"],
     ["rechnungen", "Rechnungen", "money"],
-    // Optional modules (Einstellungen → Supervisionen / Ausbildungen), right after Rechnungen.
+    // Optional modules (Einstellungen → Finanzen / Supervisionen / Ausbildungen), right after Rechnungen.
+    ...(app.practice?.finance_active ? [["finanzen", "Finanzen", "finance"] as [string, string, IconName]] : []),
     ...(app.practice?.supervision_active ? [["supervisionen", "Supervisionen", "supervision"] as [string, string, IconName]] : []),
     ...(app.practice?.training_active ? [["ausbildungen", "Ausbildungen", "training"] as [string, string, IconName]] : []),
     ["einstellungen", "Einstellungen", "gear"], ["hilfe", "Hilfe", "help"],
   ]);
   // Hotkey letter per tab (index into the label): the fixed items get their first letters first, so optional items
-  // that may be added (Supervisionen, Ausbildungen) only take what is left, wherever they sit in the list.
-  const FIXED = new Set(["", "klienten", "kalender", "sitzungen", "rechnungen", "einstellungen", "hilfe"]);
+  // that may be added (Kalender, Finanzen, Supervisionen, Ausbildungen) only take what is left, wherever they sit in the list.
+  const FIXED = new Set(["", "klienten", "sitzungen", "rechnungen", "einstellungen", "hilfe"]);
   const letters = $derived.by(() => {
     const order = tabs.map((_, i) => i).sort((a, b) => Number(!FIXED.has(tabs[a][0])) - Number(!FIXED.has(tabs[b][0])) || a - b);
     const found = assignKeys(order.map((i) => tabs[i][1]));
@@ -60,7 +64,7 @@
       {#each tabs as [key, label, icon], n (key)}
         {@const [pre, hk, post] = splitLabel(label, letters[n])}
         {@const alt = hk ? hint(hk) : ""}
-        <a href={href(`/${key}`)} class:active={section === key} aria-current={section === key ? "page" : undefined} data-label={label} data-route={key}
+        <a href={href(`/${key}`)} class:active={activeSection === key} aria-current={activeSection === key ? "page" : undefined} data-label={label} data-route={key}
           title={key === "hilfe" ? (alt ? `${alt} oder F1` : "F1") : alt || undefined}
           aria-keyshortcuts={key === "hilfe" ? (hk ? `Alt+${hk.toUpperCase()} F1` : "F1") : hk ? `Alt+${hk.toUpperCase()}` : undefined}><span class="tablabel"><Icon name={icon} /><span>{pre}{#if hk}<u class="hk">{hk}</u>{/if}{post}</span></span></a>
       {/each}

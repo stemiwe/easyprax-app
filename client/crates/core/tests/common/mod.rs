@@ -194,12 +194,16 @@ impl Transport for WiredTransport {
         self.up()?;
         let mut response = self.inner.pull(token, query)?;
         if self.wire.rewind.load(Ordering::SeqCst) {
-            return Ok(api::PullResponse { batches: Vec::new(), head_seq: 0, has_more: false });
+            return Ok(api::PullResponse { batches: Vec::new(), head_seq: 0, has_more: false, compacted_before: None });
         }
         if !response.batches.is_empty() && self.wire.drop_next.swap(false, Ordering::SeqCst) {
             response.batches.remove(0);
         }
         Ok(response)
+    }
+    fn compact(&self, token: &str, req: &api::CompactRequest) -> TransportResult<api::CompactResponse> {
+        self.up()?;
+        self.inner.compact(token, req)
     }
     fn blob_put(&self, token: &str, id: BlobId, data: &[u8]) -> TransportResult<api::BlobPutResponse> {
         self.up()?;

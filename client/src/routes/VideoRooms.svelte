@@ -16,6 +16,7 @@
   let title = $state("");
   let days = $state<7 | 30 | 90 | 365>(30);
   let rotateOpen = $state(false);
+  let copyFallback = $state<{ label: string; url: string } | null>(null);
 
   async function loadAll(): Promise<void> {
     try {
@@ -64,7 +65,14 @@
     try {
       const res = await core("video_rotate_key", {});
       rotateOpen = false;
-      toast(res.key_registered ? "Videotermin-Schlüssel erneuert. Alle bisherigen Links sind ungültig." : "Schlüssel erneuert (wird bei der nächsten Synchronisierung übertragen).");
+      toast(
+        res.key_registered
+          ? "Videotermin-Schlüssel erneuert. Alle bisherigen Links sind ungültig."
+          : res.server_denied
+            ? "Videotermine sind für diese Praxis am Server nicht freigeschaltet."
+            : "Schlüssel erneuert (wird bei der nächsten Synchronisierung übertragen).",
+        res.server_denied ? "error" : "ok",
+      );
       await loadAll();
     } catch (e) {
       error = errorText(e);
@@ -74,7 +82,14 @@
   }
 
   async function copy(text: string, label: string): Promise<void> {
-    try { await navigator.clipboard.writeText(text); toast(`${label} kopiert.`); } catch { toast("Kopieren hat nicht geklappt.", "error"); }
+    try {
+      await navigator.clipboard.writeText(text);
+      copyFallback = null;
+      toast(`${label} kopiert.`);
+    } catch {
+      copyFallback = { label, url: text };
+      toast("Automatisches Kopieren nicht möglich – Link wird angezeigt.", "error");
+    }
   }
 
   async function openCall(url: string): Promise<void> {
@@ -87,8 +102,8 @@
 </script>
 
 <Hint><ul>
-  <li>Videolinks für Personen ohne Akte (z. B. Erstgespräch, Supervision, Angehörige).</li>
-  <li>Persönliche Links für bestehende Akten finden Sie direkt in der jeweiligen Akte.</li>
+  <li>Videolinks für Personen ohne eigenen Eintrag (z. B. Erstgespräch, Supervision, Angehörige).</li>
+  <li>Persönliche Links für bestehende Klient:innen finden Sie direkt bei der jeweiligen Person.</li>
 </ul></Hint>
 {#if error}<p class="msg error" role="alert">{error}</p>{/if}
 
@@ -114,6 +129,13 @@
 
 <div class="card scroll">
   <h2>Weitere Videolinks</h2>
+  {#if copyFallback}
+    <div class="msg warning copy-fallback" role="status">
+      <div><strong>{copyFallback.label}</strong> (bitte manuell kopieren):</div>
+      <code class="secret">{copyFallback.url}</code>
+      <div><button type="button" class="btn small secondary" onclick={() => (copyFallback = null)}>Schließen</button></div>
+    </div>
+  {/if}
   {#if loading}<p class="muted busy">Wird geladen</p>
   {:else}
     <table class="reflow">
@@ -143,10 +165,11 @@
       <legend>Videotermin-Schlüssel dieser Praxis</legend>
       <Hint><ul>
         <li>Jede Praxis signiert ihre Videolinks lokal mit einem eigenen Schlüssel; nur der öffentliche Schlüssel liegt am Server.</li>
-        <li>Beim Erneuern werden sofort alle bisherigen Videolinks (auch in Akten) ungültig.</li>
+        <li>Beim Erneuern werden sofort alle bisherigen Videolinks ungültig.</li>
       </ul></Hint>
       <p>Status: {#if !status.enabled}<span class="muted">Noch kein Schlüssel erzeugt (wird beim ersten Link erstellt).</span>
         {:else if status.key_registered}<span class="tag ok">aktiv am Server registriert</span>
+        {:else if status.server_denied}<span class="tag warn">am Server nicht freigeschaltet</span>
         {:else}<span class="tag warn">lokal erzeugt, wartet auf Synchronisierung</span>{/if}</p>
       <div class="actions">
         <button type="button" class="btn secondary" disabled={!!busy || !status.enabled} onclick={() => (rotateOpen = true)}>Schlüssel erneuern …</button>
@@ -156,9 +179,14 @@
 {/if}
 
 <Dialog bind:open={rotateOpen} title="Videotermin-Schlüssel erneuern?">
-  <p>Alle bisher verschickten Videolinks dieser Praxis werden ungültig. Neue Links und die Anzeige in den Akten verwenden sofort den neuen Schlüssel.</p>
+  <p>Alle bisher verschickten Videolinks dieser Praxis werden ungültig. Neue Links verwenden sofort den neuen Schlüssel.</p>
   <div class="actions gap">
     <button type="button" class="btn danger" class:busy={busy === "rotate"} disabled={!!busy} onclick={rotateKey}>Schlüssel jetzt erneuern</button>
     <button type="button" class="btn secondary" onclick={() => (rotateOpen = false)}>Abbrechen</button>
   </div>
 </Dialog>
+
+<style>
+  .copy-fallback { display: flex; flex-direction: column; gap: 6px; }
+  .copy-fallback code { word-break: break-all; }
+</style>

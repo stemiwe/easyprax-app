@@ -1,13 +1,18 @@
 //! The sync server's API as a trait, and its HTTP implementation. Tests plug in an in-memory server.
 
+use std::io::Read;
 use std::time::Duration;
 
 use easyprax_proto::api::{self, paths, ErrorBody, ErrorCode};
+use easyprax_proto::blob::MAX_BLOB_STORED_BYTES;
 use easyprax_proto::BlobId;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::error::{err, invalid, CoreError};
+
+const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PULL_RESPONSE_BYTES: usize = 48 * 1024 * 1024;
 
 /// Why a request to the sync server gave no usable answer.
 #[derive(Debug, Clone)]
@@ -47,6 +52,7 @@ pub trait Transport: Send + Sync {
     fn pairing_join(&self, ticket: &str, req: &api::PairingJoinRequest) -> TransportResult<api::Empty>;
     fn push(&self, token: &str, req: &api::PushRequest) -> TransportResult<api::PushResponse>;
     fn pull(&self, token: &str, query: api::PullQuery) -> TransportResult<api::PullResponse>;
+    fn compact(&self, token: &str, req: &api::CompactRequest) -> TransportResult<api::CompactResponse>;
     fn blob_put(&self, token: &str, id: BlobId, data: &[u8]) -> TransportResult<api::BlobPutResponse>;
     fn blob_get(&self, token: &str, id: BlobId) -> TransportResult<Vec<u8>>;
     fn meet_key_put(&self, token: &str, req: &api::MeetKey) -> TransportResult<api::Empty>;
@@ -108,12 +114,24 @@ impl HttpTransport {
         Ok(Self { base, client })
     }
 
-    fn finish(&self, sent: reqwest::Result<reqwest::blocking::Response>) -> TransportResult<Vec<u8>> {
+    fn finish(&self, sent: reqwest::Result<reqwest::blocking::Response>, limit: usize) -> TransportResult<Vec<u8>> {
         let response = sent.map_err(|e| TransportError::Offline(describe(&e)))?;
         let status = response.status();
-        let bytes = response.bytes().map_err(|e| TransportError::Offline(describe(&e)))?;
+        if let Some(len) = response.content_length() {
+            if len > limit as u64 {
+                return Err(TransportError::Protocol(format!("response too large ({len} bytes)")));
+            }
+        }
+        let mut bytes = Vec::new();
+        response
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| TransportError::Offline(e.to_string()))?;
+        if bytes.len() > limit {
+            return Err(TransportError::Protocol(format!("response exceeds limit ({limit} bytes)")));
+        }
         if status.is_success() {
-            return Ok(bytes.to_vec());
+            return Ok(bytes);
         }
         match serde_json::from_slice::<ErrorBody>(&bytes) {
             Ok(body) => Err(TransportError::Server(body)),
@@ -134,11 +152,11 @@ impl HttpTransport {
     }
 
     fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, token: Option<&str>, body: &B) -> TransportResult<T> {
-        Self::json(self.finish(self.request(reqwest::Method::POST, path, token).json(body).send())?)
+        Self::json(self.finish(self.request(reqwest::Method::POST, path, token).json(body).send(), MAX_JSON_RESPONSE_BYTES)?)
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str, token: Option<&str>) -> TransportResult<T> {
-        Self::json(self.finish(self.request(reqwest::Method::GET, path, token).send())?)
+        Self::json(self.finish(self.request(reqwest::Method::GET, path, token).send(), MAX_JSON_RESPONSE_BYTES)?)
     }
 }
 
@@ -191,20 +209,23 @@ impl Transport for HttpTransport {
         if let Some(limit) = query.limit {
             path.push_str(&format!("&limit={limit}"));
         }
-        self.get(&path, Some(token))
+        Self::json(self.finish(self.request(reqwest::Method::GET, &path, Some(token)).send(), MAX_PULL_RESPONSE_BYTES)?)
+    }
+    fn compact(&self, token: &str, req: &api::CompactRequest) -> TransportResult<api::CompactResponse> {
+        self.post(paths::COMPACT, Some(token), req)
     }
     fn blob_put(&self, token: &str, id: BlobId, data: &[u8]) -> TransportResult<api::BlobPutResponse> {
         let request = self
             .request(reqwest::Method::PUT, &paths::blob(id), Some(token))
             .header("content-type", "application/octet-stream")
             .body(data.to_vec());
-        Self::json(self.finish(request.send())?)
+        Self::json(self.finish(request.send(), MAX_JSON_RESPONSE_BYTES)?)
     }
     fn blob_get(&self, token: &str, id: BlobId) -> TransportResult<Vec<u8>> {
-        self.finish(self.request(reqwest::Method::GET, &paths::blob(id), Some(token)).send())
+        self.finish(self.request(reqwest::Method::GET, &paths::blob(id), Some(token)).send(), MAX_BLOB_STORED_BYTES)
     }
     fn meet_key_put(&self, token: &str, req: &api::MeetKey) -> TransportResult<api::Empty> {
-        Self::json(self.finish(self.request(reqwest::Method::PUT, paths::MEET_KEY, Some(token)).json(req).send())?)
+        Self::json(self.finish(self.request(reqwest::Method::PUT, paths::MEET_KEY, Some(token)).json(req).send(), MAX_JSON_RESPONSE_BYTES)?)
     }
 }
 

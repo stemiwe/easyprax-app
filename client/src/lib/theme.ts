@@ -7,15 +7,15 @@ export const PRESETS: [string, string][] = [
 ];
 const KEY = "easyprax.look";
 
-export type Look = { color: string; dark: boolean; help: boolean };
+export type Look = { color: string; dark: boolean; help: boolean; spellcheck: boolean };
 
 export function loadLook(): Look {
   try {
     const v = JSON.parse(localStorage.getItem(KEY) ?? "{}");
     const color = typeof v.color === "string" && /^#[0-9a-f]{6}$/i.test(v.color) ? v.color.toLowerCase() : DEFAULT_COLOR;
-    return { color, dark: v.dark === true, help: v.help !== false };
+    return { color, dark: v.dark === true, help: v.help !== false, spellcheck: v.spellcheck !== false };
   } catch {
-    return { color: DEFAULT_COLOR, dark: false, help: true };
+    return { color: DEFAULT_COLOR, dark: false, help: true, spellcheck: true };
   }
 }
 
@@ -90,8 +90,13 @@ const VARS = ["--bg", "--card", "--text", "--muted", "--line", "--line-soft", "-
 
 export function applyLook(look: Look): void {
   const root = document.documentElement;
+  root.lang = "de-AT";
   root.dataset.theme = look.dark ? "dark" : "light";
   root.dataset.help = look.help ? "on" : "off";
+  if (document.body) {
+    document.body.spellcheck = look.spellcheck;
+    document.body.setAttribute("spellcheck", look.spellcheck ? "true" : "false");
+  }
   // The default light look is the plain stylesheet; anything else sets the derived variables inline.
   if (!look.dark && look.color === DEFAULT_COLOR) {
     for (const v of VARS) root.style.removeProperty(v);

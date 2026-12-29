@@ -18,7 +18,7 @@ pub(crate) fn path(dir: &Path) -> PathBuf {
 
 /// Opens (or creates) the database. A wrong key shows as an error on the first read.
 pub(crate) fn open(dir: &Path, key: &[u8; 32]) -> Result<Connection> {
-    std::fs::create_dir_all(dir)?;
+    crate::util::create_private_dir(dir)?;
     let conn = Connection::open(path(dir))?;
     // Raw key: SQLCipher skips its own key derivation, the vault has done that work with Argon2id.
     // The key text is built in place in a buffer that is wiped (no intermediate hex string).

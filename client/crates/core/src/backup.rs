@@ -7,6 +7,7 @@
 //! any server, closing the single-device backup gap.
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use easyprax_proto::backup::{open_backup, seal_backup};
@@ -26,8 +27,14 @@ use crate::util::{b64, hex, now_iso, now_ms, random, unb64};
 use crate::vault::{check_passphrase, VaultState};
 use crate::Core;
 
-/// Days before the dashboard reminds the user to create a fresh backup.
-const REMINDER_DAYS: i64 = 7;
+/// Cap on `.easyprax` backup file size read during restore (512 MiB).
+const MAX_BACKUP_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
+fn wrap_rk_matches_epoch(wrap_rk: &[u8], expected_epoch: u32) -> bool {
+    wrap_rk.len() == easyprax_proto::recovery::WRAP_RK_LEN
+        && wrap_rk[0] == 1
+        && u32::from_be_bytes([wrap_rk[1], wrap_rk[2], wrap_rk[3], wrap_rk[4]]) == expected_epoch
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct BackupCreateArgs {
@@ -86,21 +93,26 @@ struct BackupPayload {
     blobs: Vec<BlobRow>,
 }
 
-fn is_due(last_backup: Option<&str>) -> bool {
-    let Some(iso) = last_backup.filter(|s| !s.is_empty()) else { return true };
-    let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso) else { return true };
-    let age = chrono::Utc::now().signed_duration_since(dt.with_timezone(&chrono::Utc));
-    age.num_days() >= REMINDER_DAYS
+fn is_due(last_backup: Option<&str>, warn_days: u32) -> bool {
+    if warn_days == 0 {
+        return false;
+    }
+    last_backup
+        .filter(|s| !s.is_empty())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .is_none_or(|dt| (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_days() >= i64::from(warn_days))
 }
 
 impl Core {
-    /// When the last encrypted backup was made and whether a weekly backup is due.
+    /// When the last encrypted backup was made and whether a local backup reminder is due.
     pub(crate) fn backup_status(&self) -> Result<Value> {
         self.read(|ctx| {
             let last = meta_get(ctx.conn(), "last_backup")?;
+            let warn_days = crate::domain::practice::load_practice(ctx)?.backup_warn_days;
             Ok(json!({
                 "last_backup": last,
-                "due": is_due(last.as_deref()),
+                "due": is_due(last.as_deref(), warn_days),
+                "warn_days": warn_days,
             }))
         })
     }
@@ -114,13 +126,7 @@ impl Core {
         let need_wrap = self.read(|ctx| {
             let ring = load_keyring(ctx.conn())?;
             let have = meta_get(ctx.conn(), "wrap_rk")?.and_then(|s| unb64(&s));
-            Ok(match have {
-                Some(w) if w.len() == easyprax_proto::recovery::WRAP_RK_LEN => {
-                    let epoch = u32::from_be_bytes(w[1..5].try_into().unwrap_or([0; 4]));
-                    epoch < ring.current().epoch()
-                }
-                _ => true,
-            })
+            Ok(!have.as_deref().is_some_and(|w| wrap_rk_matches_epoch(w, ring.current().epoch())))
         })?;
         if need_wrap {
             if let Ok(net) = self.net() {
@@ -148,7 +154,8 @@ impl Core {
             let ring = load_keyring(conn)?;
             let wrap_rk = meta_get(conn, "wrap_rk")?
                 .and_then(|s| unb64(&s))
-                .ok_or_else(|| err("no_wrap_rk", "Für dieses Gerät fehlt der Wiederherstellungs-Umschlag (wrap_rk). Bitte einmal synchronisieren oder die Sicherung am Hauptgerät erstellen."))?;
+                .filter(|w| wrap_rk_matches_epoch(w, ring.current().epoch()))
+                .ok_or_else(|| err("no_wrap_rk", "Für dieses Gerät fehlt der aktuelle Wiederherstellungs-Umschlag (wrap_rk). Bitte einmal synchronisieren oder die Sicherung am Hauptgerät erstellen."))?;
             let clock = meta_get(conn, "clock")?;
 
             let records: Vec<RecordRow> = {
@@ -217,9 +224,28 @@ impl Core {
         check_passphrase(&args.passphrase)?;
 
         let bytes = if !args.path.trim().is_empty() {
-            fs::read(Path::new(&args.path)).map_err(|e| err("invalid", format!("Die Sicherungsdatei ließ sich nicht lesen ({e}).")))?
+            let file = fs::File::open(Path::new(&args.path))
+                .map_err(|e| err("invalid", format!("Die Sicherungsdatei ließ sich nicht lesen ({e}).")))?;
+            let meta = file
+                .metadata()
+                .map_err(|e| err("invalid", format!("Die Sicherungsdatei ließ sich nicht lesen ({e}).")))?;
+            if meta.len() > MAX_BACKUP_FILE_BYTES {
+                return fail("invalid", "Die Sicherungsdatei ist zu groß (höchstens 512 MB).");
+            }
+            let mut buf = Vec::new();
+            file.take(MAX_BACKUP_FILE_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| err("invalid", format!("Die Sicherungsdatei ließ sich nicht lesen ({e}).")))?;
+            if buf.len() as u64 > MAX_BACKUP_FILE_BYTES {
+                return fail("invalid", "Die Sicherungsdatei ist zu groß (höchstens 512 MB).");
+            }
+            buf
         } else if !args.data.trim().is_empty() {
-            unb64(&args.data).ok_or_else(|| err("invalid", "Die Sicherungsdatei ließ sich nicht lesen."))?
+            let buf = unb64(&args.data).ok_or_else(|| err("invalid", "Die Sicherungsdatei ließ sich nicht lesen."))?;
+            if buf.len() as u64 > MAX_BACKUP_FILE_BYTES {
+                return fail("invalid", "Die Sicherungsdatei ist zu groß (höchstens 512 MB).");
+            }
+            buf
         } else {
             return invalid("Es wurde keine Sicherungsdatei gewählt.");
         };
@@ -239,49 +265,62 @@ impl Core {
         let registry = Registry::verify(std::slice::from_ref(&founding), practice_id, &FoundingPin::Hash(pin), None)
             .map_err(|e| internal(format!("Geräteliste ({e})")))?;
 
-        let (file, mut session) = self.install(&args.passphrase, VaultState::Ready, practice_id, &keys, pin, None)?;
-        save_keyring(&session.conn, &opened.ring)?;
-        save_registry(&session.conn, std::slice::from_ref(&founding), &registry)?;
-        meta_set(&session.conn, "wrap_rk", &b64(&opened.wrap_rk))?;
-        meta_set(&session.conn, "last_backup", &opened.created_at)?;
-        if let Some(clock) = &payload.clock {
-            meta_set(&session.conn, "clock", clock)?;
-        }
+        let (file, mut session) = self.install(&args.passphrase, VaultState::Recovering, practice_id, &keys, pin, None)?;
+        let restored = (|| -> Result<crate::vault::VaultFile> {
+            save_keyring(&session.conn, &opened.ring)?;
+            save_registry(&session.conn, std::slice::from_ref(&founding), &registry)?;
+            meta_set(&session.conn, "wrap_rk", &b64(&opened.wrap_rk))?;
+            meta_set(&session.conn, "last_backup", &opened.created_at)?;
+            if let Some(clock) = &payload.clock {
+                meta_set(&session.conn, "clock", clock)?;
+            }
 
-        // Restore all records, invoice history and encrypted blobs in one transaction.
-        let blob_dir = blobs::dir(&self.data_dir);
-        fs::create_dir_all(&blob_dir)?;
-        in_tx(&session, &self.data_dir, |ctx| {
-            let conn = ctx.conn();
-            for r in &payload.records {
-                conn.execute(
-                    "INSERT INTO records (type, id, fields, hlcs, deleted_hlc) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![r.rtype, r.id, r.fields, r.hlcs, r.deleted_hlc],
-                )?;
+            // Restore all records, invoice history and encrypted blobs in one transaction.
+            let blob_dir = blobs::dir(&self.data_dir);
+            crate::util::create_private_dir(&blob_dir)?;
+            in_tx(&session, &self.data_dir, |ctx| {
+                let conn = ctx.conn();
+                for r in &payload.records {
+                    conn.execute(
+                        "INSERT INTO records (type, id, fields, hlcs, deleted_hlc) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![r.rtype, r.id, r.fields, r.hlcs, r.deleted_hlc],
+                    )?;
+                }
+                for h in &payload.history {
+                    conn.execute(
+                        "INSERT INTO history (type, id, hlc, change) VALUES (?1, ?2, ?3, ?4)",
+                        params![h.rtype, h.id, h.hlc, h.change],
+                    )?;
+                }
+                for b in &payload.blobs {
+                    let file_name = if let Some(b64_data) = &b.data {
+                        let stored = unb64(b64_data).ok_or_else(|| err("invalid", "Beschädigte Datei in der Sicherung."))?;
+                        let name = hex(&random::<16>()?);
+                        crate::util::write_private_file(&blob_dir.join(&name), &stored)?;
+                        Some(name)
+                    } else {
+                        None
+                    };
+                    conn.execute(
+                        "INSERT OR REPLACE INTO blobs (id, key, file, uploaded) VALUES (?1, ?2, ?3, 0)",
+                        params![b.id, b.key, file_name],
+                    )?;
+                }
+                crate::devices::write_label(ctx, &ctx.store.device_id.to_string(), &device_label)?;
+                Ok(())
+            })?;
+            let ready = file.with_payload(VaultState::Ready, &session.vault_key, &session.payload)?;
+            crate::vault::write(&self.data_dir, &ready)?;
+            Ok(ready)
+        })();
+        let file = match restored {
+            Ok(file) => file,
+            Err(e) => {
+                drop(session);
+                let _ = crate::setup::wipe_files(&self.data_dir);
+                return Err(e);
             }
-            for h in &payload.history {
-                conn.execute(
-                    "INSERT INTO history (type, id, hlc, change) VALUES (?1, ?2, ?3, ?4)",
-                    params![h.rtype, h.id, h.hlc, h.change],
-                )?;
-            }
-            for b in &payload.blobs {
-                let file_name = if let Some(b64_data) = &b.data {
-                    let stored = unb64(b64_data).ok_or_else(|| err("invalid", "Beschädigte Datei in der Sicherung."))?;
-                    let name = hex(&random::<16>()?);
-                    fs::write(blob_dir.join(&name), &stored)?;
-                    Some(name)
-                } else {
-                    None
-                };
-                conn.execute(
-                    "INSERT OR REPLACE INTO blobs (id, key, file, uploaded) VALUES (?1, ?2, ?3, 0)",
-                    params![b.id, b.key, file_name],
-                )?;
-            }
-            crate::devices::write_label(ctx, &ctx.store.device_id.to_string(), &device_label)?;
-            Ok(())
-        })?;
+        };
 
         session.mode = Mode::Ready;
         let mut state = self.state();

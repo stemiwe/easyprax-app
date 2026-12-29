@@ -52,10 +52,13 @@ fn export_zip_and_encrypted_backup_restore() {
     assert!(names.iter().any(|n| n == "tabellen/klienten.csv"));
     assert!(names.iter().any(|n| n == "tabellen/termine.json"));
     assert!(names.iter().any(|n| n.contains("/rechnungen/") && n.ends_with(".pdf")));
-    // Verify SMTP password is NOT in praxis/praxis.json
+    // Verify SMTP password is NOT in praxis/praxis.json and invoice_password is NOT in client export.
     let mut praxis_json = String::new();
     z.by_name("praxis/praxis.json").unwrap().read_to_string(&mut praxis_json).unwrap();
     assert!(!praxis_json.contains("geheim-smtp"));
+    let mut clients_json = String::new();
+    z.by_name("tabellen/klienten.json").unwrap().read_to_string(&mut clients_json).unwrap();
+    assert!(!clients_json.contains("invoice_password"));
 
     // Single-client export works too.
     let client_zip = export_dir.path().join("nina.zip");
@@ -161,10 +164,14 @@ fn device_revoke_and_key_rotation_across_three_devices() {
     assert_eq!(a_status["epoch"], 3);
     assert_eq!(a.call("get", json!({"type": "client", "id": from_b}))["city"], "Wien");
 
-    // Offline single-device rotation also works.
+    // Offline single-device rotation also works and syncs cleanly when sync is configured later.
     let solo = Device::new();
     let solo_rk = solo.setup("Solo", "PC");
     assert_eq!(solo.call("rotate_key", json!({"recovery_key": solo_rk}))["epoch"], 2);
+    let solo_server = easyprax_sync::spawn_test_server();
+    let solo_sync = solo.call("sync_configure", json!({"server_url": solo_server.url}));
+    assert_eq!(solo_sync["state"], "idle");
+    assert_eq!(solo_sync["epoch"], 2);
 }
 
 #[test]
@@ -231,6 +238,10 @@ fn calendar_series_overlaps_ics_and_mails() {
     let rem = a.call("appointment_remove_series", json!({"id": list[2]["id"], "scope": "following"}));
     assert_eq!(rem["removed"], 2);
     assert_eq!(a.list("appointment").len(), 3);
+
+    // Removing a client without invoices also removes its appointments.
+    a.call("remove", json!({"type": "client", "id": cid}));
+    assert_eq!(a.list("appointment").len(), 1, "only non-client appointment remains");
 }
 
 #[test]

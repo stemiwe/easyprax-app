@@ -117,6 +117,9 @@ fn save_dialog(app: &AppHandle, mut args: Value, title: &str, default_name: &str
 /// Open dialog for restoring an encrypted `.easyprax` backup file.
 fn backup_open_target(app: &AppHandle, mut args: Value) -> Result<Value, CoreError> {
     if args.get("data").and_then(Value::as_str).is_some_and(|d| !d.is_empty()) {
+        if let Some(map) = args.as_object_mut() {
+            map.remove("path");
+        }
         return Ok(args);
     }
     let chosen = app
@@ -127,6 +130,9 @@ fn backup_open_target(app: &AppHandle, mut args: Value) -> Result<Value, CoreErr
         .blocking_pick_file()
         .and_then(|file| file.into_path().ok())
         .ok_or_else(|| CoreError { code: "cancelled".into(), message: "Keine Datei gewählt.".into() })?;
+    if let Some(map) = args.as_object_mut() {
+        map.remove("data");
+    }
     args["path"] = Value::String(chosen.to_string_lossy().into_owned());
     Ok(args)
 }
@@ -134,6 +140,7 @@ fn backup_open_target(app: &AppHandle, mut args: Value) -> Result<Value, CoreErr
 const WEBSITE: &str = "https://www.easyprax.at";
 const SUPPORT: &str = "mailto:support@easyprax.at";
 const MEET_PREFIX: &str = "https://meet.easyprax.at/#";
+const RELEASES_PREFIX: &str = "https://github.com/stemiwe/easyprax-releases/releases/tag/v";
 
 /// Hands a verified address to the system browser or mail program.
 fn open_url(target: &str, what: &str) -> Result<Value, CoreError> {
@@ -164,6 +171,16 @@ fn open_meet(args: &Value) -> Result<Value, CoreError> {
     open_url(url, "Der Browser")
 }
 
+/// Opens the GitHub release notes page for a version tag (strict semver characters only).
+fn open_release_notes(args: &Value) -> Result<Value, CoreError> {
+    let ver = args.get("version").and_then(Value::as_str).unwrap_or("").trim().trim_start_matches('v');
+    let ok = !ver.is_empty() && ver.len() <= 32 && ver.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+    if !ok {
+        return Err(CoreError { code: "invalid".into(), message: "Ungültige Versionsangabe.".into() });
+    }
+    open_url(&format!("{RELEASES_PREFIX}{ver}"), "Der Browser")
+}
+
 /// The single command behind `call()` in `src/lib/api.ts`.
 #[tauri::command]
 async fn core(
@@ -191,6 +208,10 @@ async fn core(
     if cmd == "open_meet" {
         return open_meet(&args);
     }
+    // Update-Hinweis: opens the GitHub release notes page for the offered version in the system browser.
+    if cmd == "open_release_notes" {
+        return open_release_notes(&args);
+    }
     if cmd.starts_with("dictation_") {
         let speech = speech.inner().clone();
         return tauri::async_runtime::spawn_blocking(move || dictation(&core, &speech, &cmd, &args))
@@ -199,7 +220,12 @@ async fn core(
     }
     tauri::async_runtime::spawn_blocking(move || {
         let args = match cmd.as_str() {
-            "invoice_export" | "client_notes_export" => export_target(&app, args)?,
+            "invoice_export" | "client_notes_export" | "client_statement_export" | "reminder_export" | "finance_trips_export" | "report_export" | "application_export" => {
+                export_target(&app, args)?
+            }
+            "finance_export_xlsx" => {
+                save_dialog(&app, args, "Finanzen exportieren (.xlsx)", "Einnahmen-Ausgaben.xlsx", "Excel-Arbeitsmappe", &["xlsx"])?
+            }
             "file_export" => file_target(&app, args)?,
             "import_word_folder" => word_folder(&app, args)?,
             "export_data" => save_dialog(&app, args, "Datenexport speichern unter", "easyPrax-Export.zip", "ZIP-Archiv", &["zip"])?,
@@ -214,6 +240,29 @@ async fn core(
         .map_err(|e| CoreError { code: "internal".into(), message: format!("Interner Fehler: {e}") })?
 }
 
+#[cfg(target_os = "linux")]
+fn enable_linux_spellcheck() {
+    use std::ffi::{c_char, c_int, c_void};
+
+    extern "C" {
+        fn webkit_web_context_get_default() -> *mut c_void;
+        fn webkit_web_context_set_spell_checking_enabled(ctx: *mut c_void, enabled: c_int);
+        fn webkit_web_context_set_spell_checking_languages(ctx: *mut c_void, languages: *const *const c_char);
+    }
+
+    const DE_AT: &[u8] = b"de_AT\0";
+    const DE_DE: &[u8] = b"de_DE\0";
+    let langs: [*const c_char; 3] = [DE_AT.as_ptr().cast(), DE_DE.as_ptr().cast(), std::ptr::null()];
+    // SAFETY: Tauri links libwebkit2gtk-4.1 and initializes GTK/WebKit before `.setup(...)` runs.
+    unsafe {
+        let ctx = webkit_web_context_get_default();
+        if !ctx.is_null() {
+            webkit_web_context_set_spell_checking_enabled(ctx, 1);
+            webkit_web_context_set_spell_checking_languages(ctx, langs.as_ptr());
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -222,6 +271,8 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Arc::new(update::UpdateState::default()))
         .setup(|app| {
+            #[cfg(target_os = "linux")]
+            enable_linux_spellcheck();
             mail::start(); // hand-over files left by an earlier run
             // EASYPRAX_DATA_DIR lets a second instance run beside the first (testing two devices on one machine).
             let data_dir = match std::env::var_os("EASYPRAX_DATA_DIR") {

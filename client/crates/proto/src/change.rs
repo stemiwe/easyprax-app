@@ -11,8 +11,8 @@ use crate::{DeviceId, Error, Hlc, RecordId};
 pub const MAX_BATCH_CHANGES: usize = 256;
 /// Largest serialized (CBOR, before compression) batch in bytes.
 pub const MAX_BATCH_BYTES: usize = 1024 * 1024;
-/// CBOR bytes around the list of changes (map header, key, array header), rounded up.
-const BATCH_OVERHEAD: usize = 16;
+/// CBOR bytes around the list of changes (map header, keys, array header, snapshot flag), rounded up.
+const BATCH_OVERHEAD: usize = 32;
 
 /// What a change does to its record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -49,6 +49,10 @@ impl Change {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// The plaintext of one [`crate::Envelope`]: up to [`MAX_BATCH_CHANGES`] changes and
 /// [`MAX_BATCH_BYTES`] bytes. [`crate::envelope::seal`] refuses a batch over the limits; use
 /// [`split_into_batches`] to stay inside them.
@@ -60,6 +64,9 @@ pub struct ChangeBatch {
     /// Lets receivers detect a server that withholds or forks another device's history (design §13).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub seen: BTreeMap<DeviceId, u64>,
+    /// `true` for envelopes produced by server-side compaction (`POST /v1/compact`, GDPR Art. 17).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub snapshot: bool,
 }
 
 impl ChangeBatch {
@@ -95,29 +102,53 @@ fn to_cbor<T: Serialize>(value: &T) -> Vec<u8> {
     out
 }
 
-/// Splits changes into batches that respect both limits, keeping their order.
-/// [`Error::TooLarge`] if a single change is bigger than a batch may be (put big content into a
+/// Additional CBOR bytes added to a [`ChangeBatch`] by attaching `seen`.
+pub fn seen_overhead(seen: &BTreeMap<DeviceId, u64>) -> usize {
+    if seen.is_empty() {
+        return 0;
+    }
+    // 5 bytes for CBOR key "seen" + serialized map bytes.
+    5 + to_cbor(seen).len()
+}
+
+/// Splits changes into batches that respect both limits, reserving `extra_overhead` bytes per batch
+/// (e.g. from [`seen_overhead`]) so attaching extra metadata cannot push a batch over [`MAX_BATCH_BYTES`].
+/// [`Error::TooLarge`] if a single change plus overhead is bigger than a batch may be (put big content into a
 /// blob instead).
-pub fn split_into_batches(changes: Vec<Change>) -> Result<Vec<ChangeBatch>, Error> {
+pub fn split_into_batches_with_overhead(
+    changes: Vec<Change>,
+    extra_overhead: usize,
+) -> Result<Vec<ChangeBatch>, Error> {
+    let base = BATCH_OVERHEAD.saturating_add(extra_overhead);
+    if base > MAX_BATCH_BYTES {
+        return Err(Error::TooLarge);
+    }
     let mut batches = Vec::new();
     let mut current = Vec::new();
-    let mut size = BATCH_OVERHEAD;
+    let mut size = base;
     for change in changes {
         let len = change.encoded_len();
-        if BATCH_OVERHEAD + len > MAX_BATCH_BYTES {
+        if base.saturating_add(len) > MAX_BATCH_BYTES {
             return Err(Error::TooLarge);
         }
-        if current.len() == MAX_BATCH_CHANGES || size + len > MAX_BATCH_BYTES {
-            batches.push(ChangeBatch { changes: std::mem::take(&mut current), seen: BTreeMap::new() });
-            size = BATCH_OVERHEAD;
+        if current.len() == MAX_BATCH_CHANGES || size.saturating_add(len) > MAX_BATCH_BYTES {
+            batches.push(ChangeBatch { changes: std::mem::take(&mut current), seen: BTreeMap::new(), snapshot: false });
+            size = base;
         }
         size += len;
         current.push(change);
     }
     if !current.is_empty() {
-        batches.push(ChangeBatch { changes: current, seen: BTreeMap::new() });
+        batches.push(ChangeBatch { changes: current, seen: BTreeMap::new(), snapshot: false });
     }
     Ok(batches)
+}
+
+/// Splits changes into batches that respect both limits, keeping their order.
+/// [`Error::TooLarge`] if a single change is bigger than a batch may be (put big content into a
+/// blob instead).
+pub fn split_into_batches(changes: Vec<Change>) -> Result<Vec<ChangeBatch>, Error> {
+    split_into_batches_with_overhead(changes, 0)
 }
 
 #[cfg(test)]
@@ -167,7 +198,7 @@ pub(crate) mod tests {
         let mut change = sample_change(1, "x");
         change.fields = fields;
         let delete = Change { op: Op::Delete, fields: BTreeMap::new(), ..sample_change(2, "") };
-        let batch = ChangeBatch { changes: vec![change, delete], seen: BTreeMap::new() };
+        let batch = ChangeBatch { changes: vec![change, delete], seen: BTreeMap::new(), snapshot: false };
         let back = ChangeBatch::from_cbor(&batch.to_cbor().unwrap()).unwrap();
         assert_eq!(back, batch);
         // Integer-valued floats stay floats, integers stay integers.
@@ -214,12 +245,30 @@ pub(crate) mod tests {
     fn oversized_change_and_batch_are_refused() {
         let huge = sample_change(1, &"z".repeat(MAX_BATCH_BYTES));
         assert_eq!(split_into_batches(vec![huge.clone()]).unwrap_err(), Error::TooLarge);
-        assert_eq!(ChangeBatch { changes: vec![huge], seen: BTreeMap::new() }.to_cbor().unwrap_err(), Error::TooLarge);
-        let many = ChangeBatch { changes: (0..257).map(|n| sample_change(n, "a")).collect(), seen: BTreeMap::new() };
+        assert_eq!(ChangeBatch { changes: vec![huge], seen: BTreeMap::new(), snapshot: false }.to_cbor().unwrap_err(), Error::TooLarge);
+        let many = ChangeBatch { changes: (0..257).map(|n| sample_change(n, "a")).collect(), seen: BTreeMap::new(), snapshot: false };
         assert_eq!(many.to_cbor().unwrap_err(), Error::TooLarge);
         // Just under the limit works.
         let fits = sample_change(1, &"z".repeat(MAX_BATCH_BYTES - 1024));
         assert_eq!(split_into_batches(vec![fits]).unwrap().len(), 1);
         assert!(matches!(ChangeBatch::from_cbor(b"\xff\x00garbage"), Err(Error::Malformed(_))));
+    }
+
+    #[test]
+    fn splitting_with_seen_overhead_never_exceeds_max_batch_bytes() {
+        let mut seen = BTreeMap::new();
+        for i in 0..50u8 {
+            seen.insert(DeviceId::from_bytes([i; 16]), 1_000_000 + u64::from(i));
+        }
+        let overhead = seen_overhead(&seen);
+        assert!(overhead > 1000);
+        let changes: Vec<Change> = (0..6).map(|n| sample_change(n, &"x".repeat(340 * 1024))).collect();
+        let batches = split_into_batches_with_overhead(changes, overhead).unwrap();
+        assert!(batches.len() >= 2);
+        for mut b in batches {
+            b.seen = seen.clone();
+            let len = b.to_cbor().unwrap().len();
+            assert!(len <= MAX_BATCH_BYTES, "batch exceeded limit: {len}");
+        }
     }
 }

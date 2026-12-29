@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 
 use super::client::Client;
 use super::practice::load_practice;
-use super::{load, new_id, out, patched, store_diff, Ctx, APPOINTMENT, CLIENT, SESSION};
+use super::{load, new_id, out, patched, store_diff, Ctx, APPOINTMENT, CLIENT, CLIENT_GROUP, SESSION};
 use crate::error::{invalid, not_found, Result};
 use crate::util::{add_days, is_date, now_iso, parse_date};
 
@@ -30,8 +30,10 @@ pub(crate) struct Appointment {
     /// `"praxis"` | `"online"` | `"other"`.
     pub(crate) location: String,
     pub(crate) location_text: String,
-    /// `"planned"` | `"done"` | `"cancelled"`.
+    /// `"planned"` | `"done"` | `"cancelled"` | `"no_show"`.
     pub(crate) status: String,
+    /// Optional family / couple / group id.
+    pub(crate) group_id: Option<String>,
     /// Internal note (never exported to ICS or mailed).
     pub(crate) note: String,
     pub(crate) series_id: Option<String>,
@@ -51,6 +53,7 @@ impl Default for Appointment {
             location: "praxis".into(),
             location_text: String::new(),
             status: "planned".into(),
+            group_id: None,
             note: String::new(),
             series_id: None,
             series_interval_weeks: None,
@@ -118,7 +121,9 @@ pub(crate) fn load_appointment(ctx: &Ctx, id: &str) -> Result<Appointment> {
 struct AppointmentView {
     /// client_id -> (display_name, kuerzel)
     clients: BTreeMap<String, (String, String)>,
-    /// all live appointments for overlap checks: (id, date, start_min, end_min, cancelled)
+    /// client_group id -> group name
+    groups: BTreeMap<String, String>,
+    /// all live appointments for overlap checks: (id, date, start_min, end_min, inactive)
     slots: Vec<(String, String, u32, u32, bool)>,
     /// appointment_id -> session_id (explicit link)
     by_appointment: BTreeMap<String, String>,
@@ -138,9 +143,11 @@ impl AppointmentView {
         let mut slots = Vec::new();
         for (id, f) in ctx.store.list(APPOINTMENT)? {
             if let Ok(a) = load::<Appointment>(f) {
-                slots.push((id, a.date.clone(), a.start_minute(), a.end_minute(), a.status == "cancelled"));
+                let inactive = matches!(a.status.as_str(), "cancelled" | "no_show");
+                slots.push((id, a.date.clone(), a.start_minute(), a.end_minute(), inactive));
             }
         }
+        let groups = super::roadmap::group_names(ctx)?;
         let mut by_appointment = BTreeMap::new();
         let mut by_client_day = BTreeMap::new();
         let mut stmt = ctx.conn().prepare(
@@ -158,7 +165,7 @@ impl AppointmentView {
                 by_client_day.entry((cid, date)).or_insert(sid);
             }
         }
-        Ok(Self { clients, slots, by_appointment, by_client_day })
+        Ok(Self { clients, groups, slots, by_appointment, by_client_day })
     }
 
     fn out(&self, id: &str, a: &Appointment) -> Result<Map<String, Value>> {
@@ -169,20 +176,24 @@ impl AppointmentView {
             .and_then(|cid| self.clients.get(cid))
             .cloned()
             .unwrap_or_default();
+        let group_id = a.group_id.as_ref().filter(|g| self.groups.contains_key(*g));
+        let group_name = group_id.and_then(|g| self.groups.get(g)).cloned();
         let label = if !client_name.is_empty() {
             if a.title.is_empty() { client_name.clone() } else { format!("{client_name} – {}", a.title) }
+        } else if let Some(ref gname) = group_name {
+            if a.title.is_empty() { gname.clone() } else { format!("{gname} – {}", a.title) }
         } else if !a.title.is_empty() {
             a.title.clone()
         } else {
             "Termin".into()
         };
-        let overlaps: Vec<String> = if a.status == "cancelled" {
+        let overlaps: Vec<String> = if matches!(a.status.as_str(), "cancelled" | "no_show") {
             Vec::new()
         } else {
             let (s, e) = (a.start_minute(), a.end_minute());
             self.slots
                 .iter()
-                .filter(|(oid, odate, os, oe, cancelled)| !cancelled && oid != id && odate == &a.date && *os < e && *oe > s)
+                .filter(|(oid, odate, os, oe, inactive)| !inactive && oid != id && odate == &a.date && *os < e && *oe > s)
                 .map(|(oid, ..)| oid.clone())
                 .collect()
         };
@@ -194,6 +205,8 @@ impl AppointmentView {
         map.insert("end_time".into(), json!(a.end_time()));
         map.insert("client_name".into(), json!(client_name));
         map.insert("client_kuerzel".into(), json!(client_kuerzel));
+        map.insert("group_id".into(), json!(group_id));
+        map.insert("group_name".into(), json!(group_name));
         map.insert("label".into(), json!(label));
         map.insert("place".into(), json!(a.place()));
         map.insert("overlaps".into(), json!(overlaps));
@@ -204,6 +217,7 @@ impl AppointmentView {
 
 fn validate(ctx: &Ctx, a: &mut Appointment) -> Result<()> {
     a.client_id = a.client_id.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    a.group_id = a.group_id.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     a.title = a.title.trim().to_string();
     a.date = a.date.trim().to_string();
     a.start_time = a.start_time.trim().to_string();
@@ -224,8 +238,8 @@ fn validate(ctx: &Ctx, a: &mut Appointment) -> Result<()> {
     if !matches!(a.location.as_str(), "praxis" | "online" | "other") {
         return invalid("Ort: Praxis, Online oder Anderer Ort.");
     }
-    if !matches!(a.status.as_str(), "planned" | "done" | "cancelled") {
-        return invalid("Status: geplant, stattgefunden oder abgesagt.");
+    if !matches!(a.status.as_str(), "planned" | "done" | "cancelled" | "no_show") {
+        return invalid("Status: geplant, stattgefunden, nicht erschienen oder abgesagt.");
     }
     if a.title.chars().count() > 200 {
         return invalid("Titel: höchstens 200 Zeichen.");
@@ -236,12 +250,17 @@ fn validate(ctx: &Ctx, a: &mut Appointment) -> Result<()> {
     if a.note.chars().count() > 2000 {
         return invalid("Notiz: höchstens 2000 Zeichen.");
     }
+    if let Some(gid) = &a.group_id {
+        if ctx.store.get(CLIENT_GROUP, gid)?.is_none() {
+            return invalid("Die gewählte Gruppe gibt es nicht (mehr).");
+        }
+    }
     if let Some(cid) = &a.client_id {
         if ctx.store.get(CLIENT, cid)?.is_none() {
-            return invalid("Die gewählte Akte gibt es nicht (mehr).");
+            return invalid("Die gewählte Person gibt es nicht (mehr).");
         }
-    } else if a.title.is_empty() {
-        return invalid("Bitte eine Person oder einen Titel für den Termin angeben.");
+    } else if a.title.is_empty() && a.group_id.is_none() {
+        return invalid("Bitte eine Person, eine Gruppe oder einen Titel für den Termin angeben.");
     }
     Ok(())
 }
@@ -407,6 +426,9 @@ pub(crate) fn update_series(ctx: &Ctx, id: &str, patch: &Map<String, Value>, fol
         }
         if patch.contains_key("client_id") {
             other.client_id = updated.client_id.clone();
+        }
+        if patch.contains_key("group_id") {
+            other.group_id = updated.group_id.clone();
         }
         other.updated_at = now.clone();
         store_diff(ctx, APPOINTMENT, &oid, Some(&fields), &other)?;

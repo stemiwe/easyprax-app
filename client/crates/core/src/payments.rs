@@ -59,15 +59,15 @@ struct Row {
     message: String,
 }
 
-const REF: [&str; 14] = [
+pub(crate) const REF: [&str; 14] = [
     "verwendungszweck", "zahlungsreferenz", "referenz", "buchungstext", "zahlungszweck", "zweck", "mitteilung", "beschreibung",
     "text", "info", "paymentreference", "reference", "remittanceinformation", "buchungsinformation",
 ];
-const AMOUNT: [&str; 7] = ["betrag", "umsatz", "amount", "haben", "betragin", "betrageur", "wert"];
-const DATE: [&str; 9] = ["buchungsdatum", "buchungstag", "valuta", "valutadatum", "datum", "buchung", "bookingdate", "date", "wertstellung"];
+pub(crate) const AMOUNT: [&str; 7] = ["betrag", "umsatz", "amount", "haben", "betragin", "betrageur", "wert"];
+pub(crate) const DATE: [&str; 9] = ["buchungsdatum", "buchungstag", "valuta", "valutadatum", "datum", "buchung", "bookingdate", "date", "wertstellung"];
 
 /// Digit runs of a text (a number inside a longer run of digits, like an IBAN, is not a number of its own).
-fn digit_runs(text: &str) -> Vec<i64> {
+pub(crate) fn digit_runs(text: &str) -> Vec<i64> {
     let mut out = Vec::new();
     let mut run = String::new();
     for c in text.chars().chain(std::iter::once(' ')) {
@@ -86,7 +86,7 @@ fn digit_runs(text: &str) -> Vec<i64> {
 }
 
 /// "+90,00", "-90,00", "1.234,56 EUR" → cents, negative for an outgoing booking.
-fn bank_amount(value: &str) -> Option<i64> {
+pub(crate) fn bank_amount(value: &str) -> Option<i64> {
     let v = value.trim();
     let (neg, v) = match v.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -96,22 +96,22 @@ fn bank_amount(value: &str) -> Option<i64> {
     Some(if neg { -cents } else { cents })
 }
 
-fn looks_like_amount(v: &str) -> bool {
+pub(crate) fn looks_like_amount(v: &str) -> bool {
     let t = v.trim().trim_start_matches(['+', '-']);
     let t = t.trim_end_matches("EUR").trim_end_matches('€').trim();
     t.len() > 3 && bank_amount(v).is_some() && (t.contains(',') || t.contains('.'))
 }
 
-fn find_header(header: &[String], aliases: &[&str]) -> Option<usize> {
+pub(crate) fn find_header(header: &[String], aliases: &[&str]) -> Option<usize> {
     header.iter().position(|h| aliases.contains(&norm(h).as_str()))
 }
 
-fn money_text(cents: i64) -> String {
+pub(crate) fn money_text(cents: i64) -> String {
     format!("{}{}.{:02}", if cents < 0 { "-" } else { "" }, cents.abs() / 100, cents.abs() % 100)
 }
 
 /// Header (names), rows (line, cells) and whether the first line was a header.
-fn table(text: &str) -> (Vec<String>, Vec<(usize, Vec<String>)>, bool) {
+pub(crate) fn table(text: &str) -> (Vec<String>, Vec<(usize, Vec<String>)>, bool) {
     let text = text.trim_start_matches('\u{feff}');
     let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     let known = |cells: Vec<String>| cells.iter().any(|c| { let n = norm(c); REF.contains(&n.as_str()) || AMOUNT.contains(&n.as_str()) || DATE.contains(&n.as_str()) });
@@ -135,7 +135,7 @@ fn table(text: &str) -> (Vec<String>, Vec<(usize, Vec<String>)>, bool) {
     ((1..=width).map(|i| format!("Spalte {i}")).collect(), rows, false)
 }
 
-fn pick(arg: Option<i64>, width: usize) -> Option<Option<usize>> {
+pub(crate) fn pick(arg: Option<i64>, width: usize) -> Option<Option<usize>> {
     match arg {
         None => None,
         Some(n) if n < 0 || n as usize >= width => Some(None),

@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Central practice & video-feature management on meet (/opt/easyprax-sync/server/manage).
+
+Runs all operations via `easyprax-sync` as the `easyprax-sync` user so SQLite file ownership
+and WAL locking stay intact while the server is running.
+
+Usage:
+  manage                                  Interactive console
+  manage list                             List practices with index, label, sync & video status
+  manage video on|off <id-or-index>       Enable/disable video (disabling keeps existing links valid)
+  manage label <id-or-index> [text...]    Set (or clear if empty) operator label
+  manage new-code [--video] [--count N]   Create access code(s) (default: sync-only; --video adds video)
+  manage codes                            List access codes
+  manage suspend <id-or-index>            Suspend a practice (read-only)
+  manage resume <id-or-index>             Resume a suspended practice
+"""
+
+from datetime import datetime, timezone
+import os
+import shlex
+import subprocess
+import sys
+
+ENV_FILE = "/etc/easyprax-sync.env"
+SYNC_BIN = "/opt/easyprax-sync/easyprax-sync"
+
+
+def load_env() -> dict[str, str]:
+    env = dict(os.environ)
+    if os.path.exists(ENV_FILE):
+        with open(ENV_FILE, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+
+def run_sync(*args: str) -> str:
+    env = load_env()
+    if os.geteuid() == 0:
+        cmd = ["runuser", "-u", "easyprax-sync", "--", SYNC_BIN, *args]
+    else:
+        cmd = [SYNC_BIN, *args]
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    if res.returncode != 0:
+        msg = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+        raise RuntimeError(msg)
+    return res.stdout
+
+
+def parse_practices() -> list[dict[str, str]]:
+    out = run_sync("list-practices")
+    rows = []
+    for idx, line in enumerate(out.splitlines(), start=1):
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) < 6:
+            continue
+        rows.append(
+            {
+                "idx": str(idx),
+                "id": parts[0],
+                "created_at": parts[1],
+                "devices": parts[2],
+                "used_bytes": parts[3],
+                "head_seq": parts[4],
+                "status": parts[5],
+                "video": parts[6] if len(parts) > 6 else "video:on",
+                "key": parts[7] if len(parts) > 7 else "key:no",
+                "label": parts[8] if len(parts) > 8 else "",
+            }
+        )
+    return rows
+
+
+def fmt_ts(raw: str) -> str:
+    try:
+        return datetime.fromtimestamp(int(raw), tz=timezone.utc).strftime("%Y-%m-%d")
+    except ValueError:
+        return raw
+
+
+def fmt_size(raw: str) -> str:
+    try:
+        b = int(raw)
+    except ValueError:
+        return raw
+    if b >= 1024 * 1024:
+        return f"{b / (1024 * 1024):.1f} MB"
+    if b >= 1024:
+        return f"{b / 1024:.0f} KB"
+    return f"{b} B"
+
+
+def print_practices(rows: list[dict[str, str]]) -> None:
+    if not rows:
+        print("(no practices)")
+        return
+    header = f"{'#':>2}  {'Label':<22} {'Practice ID':<36} {'Created':<10} {'Dev':>3} {'Size':>8} {'Sync':<9} {'Video':<5} {'Key':<3}"
+    print(header)
+    print("-" * len(header))
+    for r in rows:
+        sync_st = "SUSPENDED" if r["status"].startswith("suspended") else "active"
+        vid = "ON" if r["video"] == "video:on" else "off"
+        key = "yes" if r["key"] == "key:yes" else "no"
+        lbl = (r["label"] or "-")[:22]
+        print(
+            f"{r['idx']:>2}  {lbl:<22} {r['id']:<36} {fmt_ts(r['created_at']):<10} "
+            f"{r['devices']:>3} {fmt_size(r['used_bytes']):>8} {sync_st:<9} {vid:<5} {key:<3}"
+        )
+
+
+def resolve_id(target: str, rows: list[dict[str, str]]) -> str:
+    t = target.lstrip("#")
+    if t.isdigit():
+        i = int(t) - 1
+        if 0 <= i < len(rows):
+            return rows[i]["id"]
+        raise RuntimeError(f"no practice #{t}")
+    matches = [r["id"] for r in rows if r["id"].startswith(t)]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise RuntimeError(f"ambiguous prefix '{t}' ({len(matches)} matches)")
+    return target
+
+
+def dispatch(argv: list[str]) -> None:
+    cmd = argv[0]
+    rest = argv[1:]
+    if cmd in ("list", "ls", "l") and not rest:
+        print_practices(parse_practices())
+    elif cmd == "video" and len(rest) == 2 and rest[0] in ("on", "off"):
+        rows = parse_practices()
+        pid = resolve_id(rest[1], rows)
+        sub = "enable-video" if rest[0] == "on" else "disable-video"
+        print(run_sync(sub, pid).strip())
+        if rest[0] == "off":
+            print("note: existing meeting links for this practice remain valid.")
+    elif cmd == "label" and len(rest) >= 1:
+        rows = parse_practices()
+        pid = resolve_id(rest[0], rows)
+        text = " ".join(rest[1:]).strip()
+        print(run_sync("label", pid, text).strip())
+    elif cmd == "new-code":
+        print(run_sync("new-code", *rest).strip())
+    elif cmd == "codes":
+        print(run_sync("list-codes").strip())
+    elif cmd == "suspend" and len(rest) == 1:
+        pid = resolve_id(rest[0], parse_practices())
+        print(run_sync("suspend", pid).strip())
+    elif cmd == "resume" and len(rest) == 1:
+        pid = resolve_id(rest[0], parse_practices())
+        print(run_sync("resume", pid).strip())
+    else:
+        print(__doc__.strip())
+        sys.exit(2)
+
+
+def interactive() -> None:
+    while True:
+        print()
+        try:
+            print_practices(parse_practices())
+        except Exception as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        print(
+            "\nCommands: video on|off <#> | label <#> <name> | new-code [--video] [--count N] | "
+            "codes | suspend <#> | resume <#> | q"
+        )
+        try:
+            line = input("easyprax> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if not line:
+            continue
+        if line in ("q", "quit", "exit"):
+            return
+        try:
+            parts = shlex.split(line)
+            if parts[0] == "v" and len(parts) == 3:
+                parts = ["video", parts[2], parts[1]] if parts[2] in ("on", "off") else ["video", parts[1], parts[2]]
+            dispatch(parts)
+        except SystemExit:
+            pass
+        except Exception as exc:
+            print(f"error: {exc}", file=sys.stderr)
+
+
+def main() -> None:
+    if len(sys.argv) <= 1:
+        interactive()
+        return
+    if sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    try:
+        dispatch(sys.argv[1:])
+    except Exception as exc:
+        print(f"manage: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

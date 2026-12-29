@@ -6,9 +6,10 @@ const press = (key: string, o: Partial<{ altKey: boolean; ctrlKey: boolean; meta
 
 describe("assignKeys", () => {
   it("uses first letters, then the next free letter", () => {
-    const labels = ["Dashboard", "Klient:innen", "Sitzungen", "Rechnungen", "Einstellungen", "Hilfe", "Supervisionen", "Ausbildungen"];
+    const labels = ["Dashboard", "Klient:innen", "Kalender", "Sitzungen", "Rechnungen", "Finanzen", "Einstellungen", "Hilfe", "Supervisionen", "Ausbildungen"];
     const keys = assignKeys(labels).map((i, n) => [...labels[n]][i]);
-    expect(keys).toEqual(["D", "K", "S", "R", "E", "H", "u", "A"]);
+    expect(keys).toEqual(["D", "K", "a", "S", "R", "F", "E", "H", "u", "b"]);
+    expect(new Set(keys.map((k) => k.toLowerCase())).size).toBe(labels.length);
   });
   it("skips taken letters, also case-insensitive and in the middle", () => {
     expect(assignKeys(["Klient:innen", "Patient:innen"]).map((i, n) => [...["Klient:innen", "Patient:innen"][n]][i])).toEqual(["K", "P"]);

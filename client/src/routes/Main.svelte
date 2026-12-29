@@ -4,12 +4,15 @@
   import Tour from "../lib/components/Tour.svelte";
   import { startIfDue } from "../lib/tour.svelte";
   import { route } from "../lib/router.svelte";
-  import { app, errorText, loadPractice, refreshSync } from "../lib/state.svelte";
+  import { app, clearToastsOnNav, errorText, loadPractice, refreshSync } from "../lib/state.svelte";
   import Dashboard from "./Dashboard.svelte";
   import Calendar from "./Calendar.svelte";
   import ClientList from "./ClientList.svelte";
   import ClientDetail from "./ClientDetail.svelte";
   import ClientForm from "./ClientForm.svelte";
+  import Waitlist from "./Waitlist.svelte";
+  import ClientGroups from "./ClientGroups.svelte";
+  import Finance from "./Finance.svelte";
   import SessionList from "./SessionList.svelte";
   import SessionDetail from "./SessionDetail.svelte";
   import SessionForm from "./SessionForm.svelte";
@@ -37,7 +40,7 @@
     return () => clearInterval(timer);
   });
   $effect(() => { if (app.practice) startIfDue(); });
-  $effect(() => { void pageKey; window.scrollTo(0, 0); });
+  $effect(() => { void pageKey; clearToastsOnNav(); window.scrollTo(0, 0); });
   // Old addresses lead to the new place: System (2026-12-07), the settings on the list pages (two-level Einstellungen,
   // 2026-12-14). The statistics are part of the dashboard (0.3).
   const MOVED: Record<string, string> = {
@@ -69,8 +72,10 @@
         {:else if p[1] === "neu"}<ClientForm />
         {:else if p[2] === "bearbeiten"}<ClientForm id={p[1]} />
         {:else}<ClientDetail id={p[1]} />{/if}
+      {:else if p[0] === "warteliste"}<Waitlist />
+      {:else if p[0] === "gruppen"}<ClientGroups />
       {:else if p[0] === "kalender"}
-        <Calendar tab={p[1] === "video" ? "video" : "termine"} />
+        <Calendar tab={p[1] === "video" || p[1] === "videolinks" ? "video" : "termine"} />
       {:else if p[0] === "sitzungen"}
         {#if !p[1]}<SessionList />
         {:else if p[1] === "neu"}<SessionForm clientId={route.query.get("klient") ?? ""} initialDate={route.query.get("datum") ?? ""} initialMinutes={Number(route.query.get("dauer") ?? "") || 0} appointmentId={route.query.get("termin") ?? ""} />
@@ -82,6 +87,7 @@
         {:else if p[1] === "neu"}<InvoiceForm clientId={route.query.get("klient") ?? ""} />
         {:else if p[2] === "bearbeiten"}<InvoiceForm id={p[1]} />
         {:else}<InvoiceDetail id={p[1]} />{/if}
+      {:else if p[0] === "finanzen"}<Finance sub={p[1] ?? "uebersicht"} />
       {:else if p[0] === "supervisionen"}
         {#if !p[1]}<SupervisionList />
         {:else if p[1] === "neu"}<SupervisionForm sessionId={route.query.get("sitzung") ?? ""} />

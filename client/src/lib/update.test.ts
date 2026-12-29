@@ -3,7 +3,7 @@ import { call } from "./api";
 import type { ApiError, UpdateStatus } from "./api";
 import { MOCK_PASSPHRASE, MOCK_VERSION, mockConfig, mockReset, mockUpdate } from "./mock";
 import { checkText, compareVersions, noteBlocks, percent, progressText, tapCounter } from "./update";
-import { checkNow, checkOnStart, installNow, loadChannel, setChannel, updateTiming, updates } from "./update.svelte";
+import { checkNow, checkOnStart, checkOnUnlock, installNow, loadChannel, setChannel, updateTiming, updates } from "./update.svelte";
 import { app } from "./state.svelte";
 
 const status = (s: Partial<UpdateStatus>): UpdateStatus => ({ phase: "idle", downloaded: 0, total: null, error: "", ...s });
@@ -33,13 +33,25 @@ describe("update helpers", () => {
       .toBe("Neue Testversion 0.2.0-rc.1 verfügbar (installiert: 0.1.0).");
   });
 
-  it("release notes: paragraphs and lists", () => {
-    expect(noteBlocks("Kurz gesagt:\nzwei Dinge\n\n- eins\n* zwei\nEnde")).toEqual([
+  it("release notes: section headings, paragraphs and lists", () => {
+    expect(noteBlocks("Kurz gesagt:\nzwei Dinge\n\nNeue Features\n- eins\n* zwei\n### Bugfixes\n- drei\nEnde")).toEqual([
       { kind: "p", text: "Kurz gesagt: zwei Dinge" },
+      { kind: "h", text: "Neue Features" },
       { kind: "ul", items: ["eins", "zwei"] },
+      { kind: "h", text: "Bugfixes" },
+      { kind: "ul", items: ["drei"] },
       { kind: "p", text: "Ende" },
     ]);
     expect(noteBlocks("")).toEqual([]);
+  });
+
+  it("checkOnUnlock brings back a dismissed update alert", async () => {
+    mockUpdate.offer = { version: "0.5.1", notes: "Neue Features\n- Test" };
+    await checkOnStart();
+    updates.later = true;
+    await checkOnUnlock();
+    expect(updates.info?.version).toBe("0.5.1");
+    expect(updates.later).toBe(false);
   });
 });
 

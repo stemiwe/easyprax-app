@@ -131,7 +131,7 @@ impl Server {
             .map(|(i, envelope)| SequencedEnvelope { seq: i as u64 + 1, envelope: envelope.clone() })
             .collect();
         let last = batches.last().map_or(query.after, |b| b.seq);
-        PullResponse { batches, head_seq: self.log.len() as u64, has_more: last < self.log.len() as u64 }
+        PullResponse { batches, head_seq: self.log.len() as u64, has_more: last < self.log.len() as u64, compacted_before: None }
     }
 }
 

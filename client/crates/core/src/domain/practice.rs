@@ -9,6 +9,10 @@ use crate::error::{internal, invalid, Result};
 use crate::texts::{NAMES, PASSWORD_NAMES};
 use crate::util::{is_date, Money, Units};
 
+fn default_backup_warn_days() -> u32 {
+    7
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Practice {
@@ -48,7 +52,12 @@ pub(crate) struct Practice {
     /// Print an EPC QR code for the transfer on invoices paid by transfer (Rechnungseinstellungen, Stefan 2026-12-08).
     pub(crate) invoice_qr: bool,
     /// Print "Zahlbar bis" on invoices; off = the due date only drives "überfällig" (Stefan 2026-12-08, default on = as before).
+    /// Show "Zahlbar bis: TT.MM.JJJJ" on transfer invoices (synced with `due_date_mode == "date"` for older devices).
     pub(crate) show_due_date: bool,
+    /// Payment-term display mode on transfer invoices: `"date"` (default when `show_due_date`), `"text"`, or `"none"`.
+    pub(crate) due_date_mode: String,
+    /// Custom payment-term text shown on transfer invoices when `due_date_mode == "text"` (variables + rich text allowed).
+    pub(crate) due_date_text: String,
     pub(crate) uid: String,
     pub(crate) sender_name: String,
     pub(crate) sender_email: String,
@@ -66,19 +75,58 @@ pub(crate) struct Practice {
     pub(crate) supervision_active: bool,
     /// Needed supervision hours (counter on the dashboard); none = no counter.
     pub(crate) supervision_hours: Option<Units>,
-    /// What the hours are counted over: "year" (calendar year) or "training" (all recorded hours).
+    /// What the hours are counted over: "year" (calendar year), "years" (X years), "custom" (date range), or "training" (all recorded hours).
     pub(crate) supervision_period: String,
+    /// Number of years when `supervision_period == "years"` (1..=20, default 5).
+    pub(crate) supervision_years: Option<u32>,
+    /// Start date (YYYY-MM-DD) for `supervision_period == "custom"` (and optional start for `"years"`).
+    pub(crate) supervision_from: Option<String>,
+    /// End date (YYYY-MM-DD) for `supervision_period == "custom"`.
+    pub(crate) supervision_until: Option<String>,
     /// Optional module "Ausbildungen".
     pub(crate) training_active: bool,
-    /// How many trainings are needed until `trainings_until`; none = no counter.
-    pub(crate) trainings_needed: Option<u32>,
+    /// How many ECTS are needed until `trainings_until`; none = no counter (accepts integer or decimal ECTS).
+    pub(crate) trainings_needed: Option<Units>,
     pub(crate) trainings_until: Option<String>,
     /// Only trainings from this date on count; none = all.
     pub(crate) trainings_from: Option<String>,
+    /// Optional module "Finanzen" (default off).
+    pub(crate) finance_active: bool,
+    /// Optional module "Kalender" (default off).
+    pub(crate) calendar_active: bool,
     /// Per-practice Ed25519 signing key for v2 video links on meet.easyprax.at (base64, E2E synced, never sent to UI).
     pub(crate) meet_key_secret: String,
     /// Public half of `meet_key_secret` (base64, registered on the sync server via `PUT /v1/meet-key`).
     pub(crate) meet_key_pub: String,
+    /// Practice address (free text).
+    pub(crate) address: String,
+    /// Per-diem (Taggeld) full daily rate in cents (default €30.00; 0 disables).
+    pub(crate) per_diem_rate: Money,
+    /// Minimum trip duration in tenths of an hour before per-diem starts (default 30 = 3.0 h).
+    pub(crate) per_diem_min_hours: u32,
+    /// Number of parts per 24 hours for Austrian per-diem calculation (default 12, range 1..=24).
+    pub(crate) per_diem_parts: u32,
+    /// Default payment term in days for reminders (Mahnungen, default 14, range 1..=90).
+    pub(crate) reminder_term_days: u32,
+    /// Default reminder fee (Mahnspesen, default €0.00).
+    pub(crate) reminder_fee: Money,
+    /// Optional PNG/JPEG full-page letterhead background (Briefpapier); stored blob ref or null.
+    pub(crate) letterhead_file: Value,
+    /// Hide the built-in text letterhead/logo when printing on letterhead paper / background.
+    pub(crate) letterhead_hide_head: bool,
+    /// Top margin in mm for documents (default 20, range 5..=100).
+    pub(crate) letterhead_top_mm: u32,
+    /// Bottom margin in mm for documents (default 18, range 5..=100).
+    pub(crate) letterhead_bottom_mm: u32,
+    /// Report / insurer application thresholds (used in Stage 2B).
+    pub(crate) approval_warn_sessions: u32,
+    pub(crate) approval_warn_days: u32,
+    pub(crate) application_first_sessions: u32,
+    pub(crate) free_sessions: u32,
+    pub(crate) application_open_days: u32,
+    /// Days between local encrypted backup reminders on the dashboard (default 7, 0 = disabled, max 365).
+    #[serde(default = "default_backup_warn_days")]
+    pub(crate) backup_warn_days: u32,
 }
 
 impl Default for Practice {
@@ -113,6 +161,8 @@ impl Default for Practice {
             show_diagnosis: true,
             invoice_qr: false,
             show_due_date: true,
+            due_date_mode: "date".into(),
+            due_date_text: String::new(),
             uid: String::new(),
             sender_name: String::new(),
             sender_email: String::new(),
@@ -126,12 +176,33 @@ impl Default for Practice {
             supervision_active: false,
             supervision_hours: None,
             supervision_period: "year".into(),
+            supervision_years: None,
+            supervision_from: None,
+            supervision_until: None,
             training_active: false,
             trainings_needed: None,
             trainings_until: None,
             trainings_from: None,
+            finance_active: false,
+            calendar_active: false,
             meet_key_secret: String::new(),
             meet_key_pub: String::new(),
+            address: String::new(),
+            per_diem_rate: Money(3000),
+            per_diem_min_hours: 30,
+            per_diem_parts: 12,
+            reminder_term_days: 14,
+            reminder_fee: Money(0),
+            letterhead_file: Value::Null,
+            letterhead_hide_head: false,
+            letterhead_top_mm: 20,
+            letterhead_bottom_mm: 18,
+            approval_warn_sessions: 2,
+            approval_warn_days: 30,
+            application_first_sessions: 7,
+            free_sessions: 10,
+            application_open_days: 28,
+            backup_warn_days: default_backup_warn_days(),
         }
     }
 }
@@ -142,6 +213,14 @@ const TRAINING_NOTE: &str = "In Ausbildung unter Supervision";
 impl Practice {
     pub(crate) fn in_training(&self) -> bool {
         self.status == "training"
+    }
+
+    /// Resolved payment-term display mode on transfer invoices (`"date"`, `"text"`, or `"none"`).
+    pub(crate) fn effective_due_date_mode(&self) -> &str {
+        match self.due_date_mode.as_str() {
+            "date" | "text" | "none" => &self.due_date_mode,
+            _ => if self.show_due_date { "date" } else { "none" },
+        }
     }
 
     /// The small text at the top right of invoices and letters.
@@ -176,9 +255,11 @@ fn view(ctx: &Ctx, practice: &Practice) -> Result<Value> {
     let mut map = out(&ctx.practice_key(), practice)?;
     map.insert("logo".into(), blobs::public_ref(&practice.logo));
     map.insert("signature".into(), blobs::public_ref(&practice.signature));
+    map.insert("letterhead_file".into(), blobs::public_ref(&practice.letterhead_file));
     map.insert("smtp_password".into(), json!(""));
     map.insert("fonts".into(), json!(easyprax_docs::INVOICE_FONTS));
     map.insert("smtp_password_set".into(), json!(!practice.smtp_password.is_empty()));
+    map.insert("due_date_mode".into(), json!(practice.effective_due_date_mode()));
     map.remove("meet_key_secret");
     map.remove("meet_key_pub");
     Ok(Value::Object(map))
@@ -210,7 +291,7 @@ fn image_ref(ctx: &Ctx, current: &Value, wanted: &Value) -> Result<Value> {
 pub(crate) fn save(ctx: &Ctx, patch: &Map<String, Value>) -> Result<Value> {
     let stored = ctx.store.get(PRACTICE, &ctx.practice_key())?.ok_or_else(|| internal("Die Praxisdaten fehlen"))?;
     let old: Practice = load(stored.clone())?;
-    let mut p: Practice = patched(&old, patch, &["logo", "signature", "smtp_password", "meet_key_secret", "meet_key_pub"])?;
+    let mut p: Practice = patched(&old, patch, &["logo", "signature", "letterhead_file", "smtp_password", "meet_key_secret", "meet_key_pub"])?;
 
     p.name = p.name.trim().to_string();
     if p.name.is_empty() {
@@ -255,14 +336,46 @@ pub(crate) fn save(ctx: &Ctx, patch: &Map<String, Value>) -> Result<Value> {
     if p.mail_signature.chars().count() > 2000 {
         return invalid("Signatur: höchstens 2000 Zeichen.");
     }
-    if !matches!(p.supervision_period.as_str(), "year" | "training") {
-        return invalid("Zeitraum: pro Jahr oder während der Ausbildung unter Supervision.");
+    if !matches!(p.supervision_period.as_str(), "year" | "years" | "custom" | "training") {
+        return invalid("Zeitraum: pro Jahr, X Jahre, eigener Zeitraum oder während der Ausbildung unter Supervision.");
     }
     if p.supervision_hours.is_some_and(|h| !h.within(1, 1_000_000)) {
         return invalid("Benötigte Supervisionsstunden: bitte eine Zahl über 0 eingeben (oder leer lassen).");
     }
-    if p.trainings_needed.is_some_and(|n| n == 0 || n > 10_000) {
-        return invalid("Benötigte Ausbildungen: bitte eine ganze Zahl über 0 eingeben (oder leer lassen).");
+    if p.supervision_years.is_some_and(|y| !(1..=20).contains(&y)) {
+        return invalid("Supervisionen (Jahre): bitte eine ganze Zahl zwischen 1 und 20 eingeben.");
+    }
+    if p.supervision_period == "years" && p.supervision_years.is_none() {
+        p.supervision_years = Some(5);
+    }
+    p.supervision_from = p.supervision_from.take().filter(|d| !d.is_empty());
+    p.supervision_until = p.supervision_until.take().filter(|d| !d.is_empty());
+    if p.supervision_from.as_deref().is_some_and(|d| !is_date(d)) || p.supervision_until.as_deref().is_some_and(|d| !is_date(d)) {
+        return invalid("Datum (Supervisionen): bitte ein gültiges Datum eingeben (oder leer lassen).");
+    }
+    if let (Some(from), Some(until)) = (&p.supervision_from, &p.supervision_until) {
+        if from > until {
+            return invalid("Supervisionen (Zeitraum): das Startdatum liegt nach dem Enddatum.");
+        }
+    }
+    if p.trainings_needed.is_some_and(|n| !n.within(1, 1_000_000)) {
+        return invalid("Benötigte ECTS: bitte eine Zahl über 0 eingeben (oder leer lassen).");
+    }
+    // Keep show_due_date and due_date_mode in sync for backward compatibility.
+    if patch.contains_key("due_date_mode") {
+        p.due_date_mode = p.due_date_mode.trim().to_string();
+        if !matches!(p.due_date_mode.as_str(), "date" | "text" | "none") {
+            return invalid("Zahlungsziel-Anzeige: Datum, eigener Text oder nichts.");
+        }
+        p.show_due_date = p.due_date_mode == "date";
+    } else if patch.contains_key("show_due_date") {
+        p.due_date_mode = if p.show_due_date { "date" } else { "none" }.into();
+    } else if p.due_date_mode.is_empty() {
+        p.due_date_mode = if p.show_due_date { "date" } else { "none" }.into();
+    }
+    p.due_date_text = p.due_date_text.trim().to_string();
+    if p.due_date_text.chars().count() > 300 {
+        return invalid("Eigener Text zum Zahlungsziel: höchstens 300 Zeichen.");
     }
     p.trainings_until = p.trainings_until.take().filter(|d| !d.is_empty());
     p.trainings_from = p.trainings_from.take().filter(|d| !d.is_empty());
@@ -277,8 +390,36 @@ pub(crate) fn save(ctx: &Ctx, patch: &Map<String, Value>) -> Result<Value> {
             return invalid("Zählen ab: das Datum liegt nach dem Fälligkeitsdatum.");
         }
     }
+    p.address = p.address.replace("\r\n", "\n").trim().to_string();
+    if p.address.chars().count() > 500 {
+        return invalid("Adresse: höchstens 500 Zeichen.");
+    }
+    if p.per_diem_min_hours > 240 {
+        return invalid("Taggeld-Mindestdauer: 0 bis 24 Stunden.");
+    }
+    if !(1..=24).contains(&p.per_diem_parts) {
+        return invalid("Taggeld-Teile: 1 bis 24.");
+    }
+    if !(1..=90).contains(&p.reminder_term_days) {
+        return invalid("Mahnfrist: 1 bis 90 Tage.");
+    }
+    if !(5..=100).contains(&p.letterhead_top_mm) {
+        return invalid("Briefpapier oberer Rand: 5 bis 100 mm.");
+    }
+    if !(5..=100).contains(&p.letterhead_bottom_mm) {
+        return invalid("Briefpapier unterer Rand: 5 bis 100 mm.");
+    }
+    if p.approval_warn_sessions > 100 || p.application_first_sessions > 100 || p.free_sessions > 100 {
+        return invalid("Sitzungsgrenzen: 0 bis 100.");
+    }
+    if p.approval_warn_days > 365 || p.application_open_days > 365 {
+        return invalid("Tagesgrenzen: 0 bis 365 Tage.");
+    }
+    if p.backup_warn_days > 365 {
+        return invalid("Sicherungserinnerung: 0 (aus) bis 365 Tage.");
+    }
     p.invoice_password_pattern = p.invoice_password_pattern.trim().to_string();
-    check_variables(&[&p.vat_note, &p.text_transfer, &p.text_cash, &p.invoice_text], &NAMES, false)?;
+    check_variables(&[&p.vat_note, &p.text_transfer, &p.text_cash, &p.invoice_text, &p.due_date_text], &NAMES, false)?;
     check_variables(&[&p.invoice_password_pattern], &PASSWORD_NAMES, false)?;
 
     if let Some(wanted) = patch.get("logo") {
@@ -286,6 +427,9 @@ pub(crate) fn save(ctx: &Ctx, patch: &Map<String, Value>) -> Result<Value> {
     }
     if let Some(wanted) = patch.get("signature") {
         p.signature = image_ref(ctx, &old.signature, wanted)?;
+    }
+    if let Some(wanted) = patch.get("letterhead_file") {
+        p.letterhead_file = image_ref(ctx, &old.letterhead_file, wanted)?;
     }
     // Write-only for the UI: an empty value keeps the stored password.
     if let Some(password) = patch.get("smtp_password").and_then(Value::as_str).filter(|p| !p.is_empty()) {
@@ -303,5 +447,7 @@ pub(crate) fn save(ctx: &Ctx, patch: &Map<String, Value>) -> Result<Value> {
 pub(crate) fn seed(ctx: &Ctx, name: &str) -> Result<()> {
     let practice = Practice { name: name.to_string(), letterhead: name.to_string(), sender_name: name.to_string(), ..Practice::default() };
     store_diff(ctx, PRACTICE, &ctx.practice_key(), None, &practice)?;
-    settings::seed(ctx)
+    settings::seed(ctx)?;
+    super::finance::seed(ctx)?;
+    super::reports::seed(ctx)
 }

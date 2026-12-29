@@ -76,16 +76,19 @@ pub(crate) struct Limiter {
 }
 
 impl Limiter {
-    /// Whether the key's bucket has a token, without taking it.
-    pub(crate) fn has_token(&self, key: Key, limit: RateLimit) -> bool {
+    /// Gives one token back to the key's bucket (capped at `burst`), e.g. when a speculative
+    /// charge turned out not to be a failure.
+    pub(crate) fn refund(&self, key: Key, limit: RateLimit) {
         if limit.burst == 0 {
-            return true;
+            return;
         }
+        let burst = f64::from(limit.burst);
         let now = Instant::now();
-        let buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        buckets.get(&key).is_none_or(|(tokens, at)| {
-            (*tokens + now.duration_since(*at).as_secs_f64() * limit.per_second).min(f64::from(limit.burst)) >= 1.0
-        })
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((tokens, at)) = buckets.get_mut(&key) {
+            *tokens = (*tokens + now.duration_since(*at).as_secs_f64() * limit.per_second + 1.0).min(burst);
+            *at = now;
+        }
     }
 
     /// Takes one token from the key's bucket; `false` when it is empty.
@@ -130,14 +133,22 @@ mod tests {
     }
 
     #[test]
-    fn has_token_only_looks() {
+    fn refund_restores_token_up_to_burst() {
         let limiter = Limiter::default();
         let limit = RateLimit::new(2, 0.0);
         let key = Key::ip(Some("10.0.0.9".parse().unwrap())).access_code_failures();
-        assert!(limiter.has_token(key, limit) && limiter.has_token(key, limit));
         assert!(limiter.allow(key, limit) && limiter.allow(key, limit));
-        assert!(!limiter.has_token(key, limit));
-        assert!(limiter.has_token(Key::ip(Some("10.0.0.9".parse().unwrap())), limit), "the request bucket is separate");
+        assert!(!limiter.allow(key, limit));
+        limiter.refund(key, limit);
+        assert!(limiter.allow(key, limit));
+        assert!(!limiter.allow(key, limit));
+        // Refunding beyond burst stays capped at burst.
+        for _ in 0..5 {
+            limiter.refund(key, limit);
+        }
+        assert!(limiter.allow(key, limit) && limiter.allow(key, limit));
+        assert!(!limiter.allow(key, limit));
+        assert!(limiter.allow(Key::ip(Some("10.0.0.9".parse().unwrap())), limit), "the request bucket is separate");
     }
 
     #[test]

@@ -1,0 +1,5 @@
+#!/bin/sh
+# On meet as root: set or clear an operator label for a practice (<practice_id> [label]).
+set -eu
+set -a; . /etc/easyprax-sync.env; set +a
+exec runuser -u easyprax-sync -- /opt/easyprax-sync/easyprax-sync label "$@"

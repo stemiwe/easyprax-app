@@ -58,7 +58,12 @@ export async function printPdf(base64: string): Promise<void> {
   document.head.append(pageStyle);
   document.body.append(holder);
   document.body.classList.add("printing-pdf");
+  let cleaned = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    clearTimeout(timer);
     document.body.classList.remove("printing-pdf");
     pageStyle.remove();
     holder.remove();
@@ -68,7 +73,7 @@ export async function printPdf(base64: string): Promise<void> {
   window.addEventListener("afterprint", cleanup);
   window.print();
   // Webviews without the afterprint event: clean up a little later anyway.
-  setTimeout(cleanup, 120000);
+  if (!cleaned) timer = setTimeout(cleanup, 120000);
 }
 
 /** Browser-only fallback for "PDF speichern unter …": offers the bytes as a download. */

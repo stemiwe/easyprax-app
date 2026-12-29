@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Appointment, BackupStatus, Client, DiskCheck, Invoice, ReminderDue, Session, Supervision, Training } from "../lib/api";
+  import type { Appointment, BackupStatus, Client, DiskCheck, Invoice, ReminderDue, ReportReminderItem, Session, Supervision, Training } from "../lib/api";
   import { euro, formatDate, formatDateTime, today } from "../lib/format";
   import { href } from "../lib/router.svelte";
   import { app, core, errorText, list, term, toast } from "../lib/state.svelte";
@@ -19,6 +19,7 @@
   let appointments = $state<Appointment[]>([]);
   let backup = $state<BackupStatus | null>(null);
   let reminders = $state<ReminderDue[]>([]);
+  let appReminders = $state<ReportReminderItem[]>([]);
   let remindBusy = $state(false);
   let disk = $state<DiskCheck | null>(null);
   let ackBusy = $state(false);
@@ -33,18 +34,24 @@
   // Required session fields still empty (Stefan 2026-12-08: "unvollständig dokumentiert").
   const undocumented = $derived(sessions.filter((s) => s.missing_fields?.length));
   const todayStr = today();
-  const todayAppointments = $derived(appointments.filter((a) => a.date === todayStr && a.status !== "cancelled"));
-  const pastUndocumented = $derived(appointments.filter((a) => a.client_id && a.status !== "cancelled" && a.date < todayStr && !a.session_id));
+  const calendarActive = $derived(!!app.practice?.calendar_active);
+  const todayAppointments = $derived(calendarActive ? appointments.filter((a) => a.date === todayStr && a.status !== "cancelled" && a.status !== "no_show") : []);
+  const pastUndocumented = $derived(calendarActive ? appointments.filter((a) => a.client_id && a.status !== "cancelled" && a.status !== "no_show" && a.date < todayStr && !a.session_id) : []);
   const SHOW = 8;
   const sync = $derived(app.sync);
 
   async function loadAll(): Promise<void> {
     try {
-      [clients, invoices, sessions, appointments, backup, reminders, disk] = await Promise.all([
-        list("client"), list("invoice"), list("session"), list("appointment"),
-        core("backup_status", {}), core("calendar_reminders_due", {}), core("disk_check", {}),
+      const [cl, inv, ses, bak, repRem, dsk] = await Promise.all([
+        list("client"), list("invoice"), list("session"),
+        core("backup_status", {}), core("reports_reminders", {}), core("disk_check", {}),
       ]);
-      // the two optional modules only when switched on (their cards show only then)
+      clients = cl; invoices = inv; sessions = ses;
+      backup = bak; appReminders = repRem.items ?? []; disk = dsk;
+      // Optional modules only when switched on
+      if (app.practice?.calendar_active) {
+        [appointments, reminders] = await Promise.all([list("appointment"), core("calendar_reminders_due", {})]);
+      }
       if (app.practice?.supervision_active) supervisions = await list("supervision");
       if (app.practice?.training_active) trainings = await list("training");
     } catch (e) {
@@ -60,7 +67,9 @@
     remindBusy = true;
     try {
       const res = await core("calendar_reminders_send", { ids: reminders.map((r) => r.id) });
-      toast(res.failed ? `${res.sent} Erinnerungen gesendet, ${res.failed} fehlgeschlagen.` : `${res.sent} Erinnerungen für morgen gesendet.`, res.failed ? "error" : "ok");
+      const count = `${res.sent} ${res.sent === 1 ? "Erinnerung" : "Erinnerungen"}`;
+      const detail = res.errors?.[0] ? ` (${res.errors[0]})` : "";
+      toast(res.failed ? `${count} gesendet, ${res.failed} fehlgeschlagen.${detail}` : `${count} für morgen gesendet.`, res.failed ? "error" : "ok");
       reminders = await core("calendar_reminders_due", {});
     } catch (e) {
       toast(errorText(e), "error");
@@ -87,8 +96,9 @@
 {/if}
 <OutdatedDevices {sync} />
 {#if backup?.due}
+  {@const warnDays = backup.warn_days ?? 7}
   <div class="msg warning" role="note">
-    <strong>Wöchentliche Sicherung fällig.</strong>
+    <strong>{warnDays === 7 ? "Wöchentliche Sicherung fällig." : warnDays === 1 ? "Tägliche Sicherung fällig." : `Sicherung fällig (alle ${warnDays} Tage).`}</strong>
     {backup.last_backup ? `Letzte Sicherung: ${formatDateTime(backup.last_backup)}.` : "Es wurde noch keine Sicherungsdatei (.easyprax) erstellt."}
     <a href={href("/einstellungen/export")}>Sicherung erstellen</a>
   </div>
@@ -120,12 +130,21 @@
   {/if}
   <div class="card todo">
     <h2>To-dos</h2>
-    {#if !uninvoiced.length && !overdue.length && !unsent.length && !undocumented.length && !pastUndocumented.length}<p class="muted">Nichts zu tun.</p>{/if}
+    {#if !uninvoiced.length && !overdue.length && !unsent.length && !undocumented.length && !pastUndocumented.length && !appReminders.length}<p class="muted">Nichts zu tun.</p>{/if}
+    {#if appReminders.length}
+      <h3>Kassenanträge &amp; Kontingente ({appReminders.length})</h3>
+      <ul class="plain">
+        {#each appReminders.slice(0, SHOW) as r (`${r.kind}-${r.client_id}-${r.application_id ?? ""}`)}
+          <li><a href={href(`/klienten/${r.client_id}`)}>{r.client_name}</a> · {r.text}{#if r.urgent} <span class="tag warn">dringend</span>{/if}</li>
+        {/each}
+      </ul>
+    {/if}
     {#if pastUndocumented.length}
       <h3>Vergangene Termine ohne Sitzung ({pastUndocumented.length})</h3>
       <ul class="plain">
         {#each pastUndocumented.slice(0, SHOW) as a (a.id)}<li><a href={href(`/sitzungen/neu?klient=${a.client_id}&datum=${a.date}&dauer=${a.minutes}&termin=${a.id}`)}>{formatDate(a.date)} {a.start_time}</a> · {a.label}</li>{/each}
       </ul>
+      {#if pastUndocumented.length > SHOW}<p><a href={href("/kalender")}>Alle {pastUndocumented.length} anzeigen</a></p>{/if}
     {/if}
     {#if uninvoiced.length}
       <h3>Sitzungen ohne Rechnung ({uninvoiced.length})</h3>

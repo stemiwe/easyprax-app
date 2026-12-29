@@ -3,7 +3,6 @@
 //! ever sees `{id, size, mime, name}`.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use easyprax_proto::blob::{self, BlobKey};
@@ -47,12 +46,10 @@ pub(crate) fn stored_ref(conn: &Connection, id: &str) -> Result<Value> {
 
 fn write_file(data_dir: &Path, stored: &[u8]) -> Result<String> {
     let dir = dir(data_dir);
-    fs::create_dir_all(&dir)?;
+    crate::util::create_private_dir(&dir)?;
     let name = hex(&random::<16>()?);
     let tmp = dir.join(format!("{name}.tmp"));
-    let mut f = fs::File::create(&tmp)?;
-    f.write_all(stored)?;
-    f.sync_all()?;
+    crate::util::write_private_file(&tmp, stored)?;
     fs::rename(&tmp, dir.join(&name))?;
     Ok(name)
 }

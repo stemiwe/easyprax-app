@@ -11,6 +11,7 @@
 
   let coreBad = $state<number | null>(null);
   let checksumBad = $state(false);
+  let verifiedKey = $state("");
   let ticket = 0;
   const inputs: HTMLInputElement[] = [];
 
@@ -24,7 +25,8 @@
     if (localBad.some(Boolean) || coreBad !== null) status = "bad";
     else if (!complete) status = "incomplete";
     else if (check && checksumBad) status = "checksum";
-    else status = "ok";
+    else if (!check || verifiedKey === joinGroups(groups)) status = "ok";
+    else status = "incomplete";
   });
 
   // Runs after typing and when the parent fills the groups.
@@ -36,14 +38,16 @@
     // Only the complete groups from the start: an empty group in between would shift the rest.
     let n = 0;
     while (n < count && groups[n]?.length === GROUP_LENGTH) n++;
-    if (n === 0) { coreBad = null; checksumBad = false; return; }
+    if (n === 0) { coreBad = null; checksumBad = false; verifiedKey = ""; return; }
+    const joined = joinGroups(groups.slice(0, n));
     try {
-      const r = await call("recovery_key_check", { recovery_key: joinGroups(groups.slice(0, n)) });
+      const r = await call("recovery_key_check", { recovery_key: joined });
       if (mine !== ticket) return;
       coreBad = r.bad_group !== null && r.bad_group < n ? r.bad_group : null;
       checksumBad = n === count && !r.ok && coreBad === null;
+      verifiedKey = n === count && r.ok ? joined : "";
     } catch {
-      if (mine === ticket) { coreBad = null; checksumBad = false; }
+      if (mine === ticket) { coreBad = null; checksumBad = false; verifiedKey = ""; }
     }
   }
 

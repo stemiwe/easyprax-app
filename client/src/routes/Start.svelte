@@ -245,14 +245,16 @@
     if (!inTauri && !backupData && !demo) { error = "Bitte eine .easyprax-Sicherungsdatei wählen."; return; }
     busy = true; error = "";
     const typed = passphrase, key = joinGroups(keyGroups), data = backupData;
-    passphrase = ""; repeat = "";
+    let cancelled = false;
     try {
       const next = await call("backup_restore", { ...(data ? { data } : {}), recovery_key: key, passphrase: typed, device_label: deviceLabel.trim() });
       finished("Die Praxis wurde aus der Sicherungsdatei wiederhergestellt.");
       setAppState(next);
     } catch (err) {
-      if ((err as { code?: string }).code !== "cancelled") error = errorText(err);
+      if ((err as { code?: string }).code === "cancelled") cancelled = true;
+      else error = errorText(err);
     } finally {
+      if (!cancelled) { passphrase = ""; repeat = ""; }
       busy = false;
     }
   }
@@ -390,7 +392,7 @@
       {#if error}<p class="msg error" role="alert">{error}</p>{/if}
       <form onsubmit={restoreBackup}>
         <Hint><ul>
-          <li>Stellt alle Akten, Sitzungen, Rechnungen, Termine und Dateien vollständig offline wieder her.</li>
+          <li>Stellt alle Klient:innen, Sitzungen, Rechnungen, Termine und Dateien vollständig offline wieder her.</li>
           <li>Sie brauchen Ihre .easyprax-Sicherungsdatei und das gedruckte Wiederherstellungsblatt.</li>
         </ul></Hint>
         {#if !inTauri}

@@ -50,9 +50,9 @@ impl Settings {
     }
 
     pub(crate) fn save(&self, dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(dir)?;
+        crate::util::create_private_dir(dir)?;
         let tmp = dir.join(format!("{SETTINGS_FILE}.tmp"));
-        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        crate::util::write_private_file(&tmp, serde_json::to_string_pretty(self)?.as_bytes())?;
         std::fs::rename(tmp, dir.join(SETTINGS_FILE))?;
         Ok(())
     }

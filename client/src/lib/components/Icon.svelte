@@ -1,6 +1,6 @@
 <script lang="ts" module>
   // Line icons (drawn after the open Lucide set, ISC licence; inline SVG, nothing loaded).
-  export type IconName = "dashboard" | "users" | "sessions" | "money" | "chart" | "gear" | "lock" | "search" | "edit" | "archive" | "unarchive" | "file" | "download" | "trash" | "note" | "help" | "paid" | "unpaid" | "clock" | "mail" | "supervision" | "training" | "calendar";
+  export type IconName = "dashboard" | "users" | "sessions" | "money" | "finance" | "chart" | "gear" | "lock" | "search" | "edit" | "archive" | "unarchive" | "file" | "download" | "trash" | "note" | "help" | "paid" | "unpaid" | "clock" | "mail" | "supervision" | "training" | "calendar";
 </script>
 
 <script lang="ts">
@@ -16,6 +16,8 @@
     <rect x="3" y="4" width="18" height="18" rx="2" /><path d="M16 2v4M8 2v4M3 10h18" /><path d="m9 16 2 2 4-4" />
   {:else if name === "money"}
     <rect x="2" y="6" width="20" height="12" rx="2" /><circle cx="12" cy="12" r="2" /><path d="M6 12h.01M18 12h.01" />
+  {:else if name === "finance"}
+    <path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1" /><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4" />
   {:else if name === "chart"}
     <path d="M3 3v18h18" /><path d="M18 17V9M13 17V5M8 17v-3" />
   {:else if name === "lock"}

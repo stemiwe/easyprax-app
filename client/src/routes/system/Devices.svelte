@@ -4,7 +4,6 @@
   import type { Device, PairingOffer, PairingState } from "../../lib/api";
   import { formatDate } from "../../lib/format";
   import { GROUP_LENGTH, RECOVERY_GROUPS, joinGroups, normalizeKeyText } from "../../lib/recovery";
-  import { href } from "../../lib/router.svelte";
   import { app, core, errorText, refreshSync, toast } from "../../lib/state.svelte";
   import Dialog from "../../lib/components/Dialog.svelte";
   import Hint from "../../lib/components/Hint.svelte";
@@ -76,7 +75,7 @@
     if (tick) clearInterval(tick);
     poll = tick = null;
   }
-  onDestroy(stop);
+  onDestroy(() => { stop(); rkGroups = []; });
 
   async function startPairing(): Promise<void> {
     if (busy) return;
@@ -172,6 +171,28 @@
     }
   }
 
+  async function compactServer(): Promise<void> {
+    if (busy) return;
+    busy = true; error = "";
+    try {
+      const r = await core("sync_compact", {});
+      toast(`Sync-Server bereinigt (${r.dropped_envelopes} alte Pakete, ${r.dropped_blobs} ungenutzte Dateien entfernt).`);
+      await refreshSync();
+    } catch (e) {
+      error = errorText(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  $effect(() => {
+    if (!revokeOpen && !rotateOpen) {
+      rkGroups = [];
+      rkStatus = "incomplete";
+      rotError = "";
+    }
+  });
+
   $effect(() => {
     // Closing the dialog while a pairing waits ends it.
     if (!pairOpen && offer) {
@@ -188,7 +209,7 @@
   <li>Die Daten gehen verschlüsselt über den Sync-Server von Gerät zu Gerät.</li>
 </ul></Hint>
 {#if error}<p class="msg error" role="alert">{error}</p>{/if}
-{#if app.sync?.state === "off"}<p class="msg warning">Für ein zweites Gerät muss zuerst die <a href={href("/einstellungen/geraete")}>Synchronisierung</a> eingerichtet sein.</p>{/if}
+{#if app.sync?.state === "off"}<p class="msg warning">Für ein zweites Gerät muss zuerst oben die Synchronisierung eingerichtet sein.</p>{/if}
 <div class="card form scroll">
   <fieldset><legend>Geräte</legend>
   {#if loading}<p class="muted busy">Wird geladen</p>
@@ -218,6 +239,9 @@
   <div class="actions">
     <button type="button" class="btn" class:busy disabled={busy} onclick={startPairing}>Gerät hinzufügen</button>
     <button type="button" class="btn secondary" disabled={busy} onclick={openRotate}>Praxisschlüssel erneuern …</button>
+    {#if app.sync && app.sync.state !== "off"}
+      <button type="button" class="btn secondary" class:busy disabled={busy} onclick={compactServer}>Sync-Server bereinigen</button>
+    {/if}
   </div>
   </fieldset>
 </div>

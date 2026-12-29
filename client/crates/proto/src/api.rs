@@ -78,6 +78,8 @@ pub mod paths {
     pub const PAIRING_JOIN_ROUTE: &str = "/v1/pairing/{ticket}/join";
     /// `POST` push, `GET` pull.
     pub const CHANGES: &str = "/v1/changes";
+    /// `POST`: compact envelopes up to `up_to_seq` into admin-signed snapshot envelopes and drop unreferenced blobs.
+    pub const COMPACT: &str = "/v1/compact";
     /// Route of `PUT` / `GET /v1/blobs/{id}`.
     pub const BLOB_ROUTE: &str = "/v1/blobs/{id}";
     /// `PUT`: register or rotate the practice's Ed25519 video-link public key.
@@ -150,6 +152,8 @@ pub enum ErrorCode {
     TooLarge,
     /// Too many requests: try again later.
     RateLimited,
+    /// Server-wide storage limit reached (HTTP 507).
+    Quota,
     /// The server failed.
     Internal,
 }
@@ -166,6 +170,7 @@ impl ErrorCode {
             ErrorCode::Expired => 410,
             ErrorCode::TooLarge => 413,
             ErrorCode::RateLimited => 429,
+            ErrorCode::Quota => 507,
             ErrorCode::Internal => 500,
         }
     }
@@ -517,6 +522,34 @@ pub struct PullResponse {
     pub head_seq: u64,
     /// Whether there are envelopes after the last one returned.
     pub has_more: bool,
+    /// Set when the server compacted history past the requested `after` seq: the first available
+    /// server seq (an admin-signed snapshot starts here).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_before: Option<u64>,
+}
+
+/// `POST /compact`: atomically replaces envelopes `<= up_to_seq` with admin-signed snapshot
+/// envelopes and deletes any server blobs not listed in `keep_blobs` (GDPR Art. 17).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactRequest {
+    /// Must equal the practice's current `head_seq` (else [`ErrorCode::Conflict`]).
+    pub up_to_seq: u64,
+    /// 1..=[`MAX_PUSH_BATCHES`] admin-signed envelopes carrying the compacted live state.
+    pub snapshots: Vec<Envelope>,
+    /// Blobs still referenced by live records; all other practice blobs are deleted.
+    #[serde(default)]
+    pub keep_blobs: Vec<BlobId>,
+}
+
+/// Answer to [`CompactRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactResponse {
+    /// The practice's new `head_seq` after storing the snapshot envelopes.
+    pub seq: u64,
+    /// Number of old envelopes deleted from the server.
+    pub dropped_envelopes: u64,
+    /// Number of unreferenced blobs deleted from the server.
+    pub dropped_blobs: u64,
 }
 
 // ---- blobs and health ------------------------------------------------------------------------
@@ -565,6 +598,7 @@ mod tests {
             (ErrorCode::Expired, "expired", 410),
             (ErrorCode::TooLarge, "too_large", 413),
             (ErrorCode::RateLimited, "rate_limited", 429),
+            (ErrorCode::Quota, "quota", 507),
             (ErrorCode::Internal, "internal", 500),
         ];
         for (code, name, status) in all {

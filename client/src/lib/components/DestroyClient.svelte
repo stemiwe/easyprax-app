@@ -1,13 +1,13 @@
 <script lang="ts">
   // "Daten vernichten" in the client record, only once the retention period is over (the core checks it again). The
   // dialog says what goes, what stays and what easyPrax can't reach; the core wants the typed word too.
-  import type { Client, Invoice, Session } from "../api";
+  import type { Appointment, Client, Invoice, Session } from "../api";
   import { formatDate } from "../format";
   import { go } from "../router.svelte";
   import { app, core, errorText, toast } from "../state.svelte";
   import Dialog from "./Dialog.svelte";
 
-  let { client, sessions, invoices }: { client: Client; sessions: Session[]; invoices: Invoice[] } = $props();
+  let { client, sessions, invoices, appointments = [] }: { client: Client; sessions: Session[]; invoices: Invoice[]; appointments?: Appointment[] } = $props();
 
   const WORD = "VERNICHTEN";
   let open = $state(false);
@@ -28,8 +28,17 @@
     busy = true; error = "";
     try {
       const r = await core("client_destroy", { client_id: client.id, confirm: typed.trim() });
+      let serverNote = "";
+      if (synced) {
+        try {
+          await core("sync_compact", {});
+          serverNote = " Sync-Server bereinigt.";
+        } catch {
+          serverNote = " Sync-Server später unter Einstellungen → Geräte bereinigen.";
+        }
+      }
       open = false;
-      toast(`Vernichtet: die Akte und ${count(r.sessions, "Sitzung", "Sitzungen")}. ${count(r.invoices, "Rechnung", "Rechnungen")} anonymisiert.`, "ok", 8000);
+      toast(`Vernichtet: alle Daten der Person und ${count(r.sessions, "Sitzung", "Sitzungen")}. ${count(r.invoices, "Rechnung", "Rechnungen")} anonymisiert.${serverNote}`, "ok", 8000);
       go("/klienten", true);
     } catch (e) {
       error = errorText(e);
@@ -51,8 +60,10 @@
     <p class="msg error" role="note"><strong>Das lässt sich nicht rückgängig machen</strong> und gilt für alle verbundenen Geräte.</p>
     <h3>Wird vernichtet</h3>
     <ul>
-      <li>die Akte mit allen Angaben und Dateien</li>
+      <li>alle Stammdaten und Dateien der Person</li>
       <li>{count(sessions.length, "Sitzung", "Sitzungen")} mit allen Protokollen und Dateien</li>
+      <li>{appointments.length ? `${count(appointments.length, "Termin", "Termine")} im Kalender` : "Termine im Kalender"}</li>
+      <li>alle Berichte, Status psychicus, Testergebnisse, Kassenanträge, Kontingente, Mahnungen und Ereignisse</li>
       {#if finals}<li>die PDFs der Rechnungen, auch frühere Fassungen</li>{/if}
       {#if drafts}<li>{count(drafts, "Rechnungsentwurf", "Rechnungsentwürfe")}</li>{/if}
       <li>die Einträge im E-Mail-Protokoll</li>
@@ -68,7 +79,7 @@
     <ul>
       <li>Verschickte E-Mails, gespeicherte oder gedruckte Dokumente, eigene Sicherungen und Papierakten: bitte selbst vernichten.</li>
       {#if synced}
-        <li>Sync-Server: Die bisherigen Daten bleiben dort verschlüsselt liegen, easyPrax kann sie noch nicht löschen. Entschlüsseln lassen sie sich nur mit dem Schlüssel der Praxis (Geräte, Wiederherstellungsblatt).</li>
+        <li>Sync-Server: easyPrax bereinigt alte verschlüsselte Pakete und gelöschte Dateien direkt danach am Server (falls offline, später über Einstellungen → Geräte → „Sync-Server bereinigen“).</li>
         <li>Andere Geräte: Sie vernichten die Daten bei ihrer nächsten Synchronisierung, mit einer Version vor 0.3 erst nach dem Update.</li>
       {/if}
     </ul>

@@ -1,0 +1,5 @@
+#!/bin/sh
+# On meet as root: list all practices (id, created_at, active devices, used_bytes, head_seq, status, video, key, label).
+set -eu
+set -a; . /etc/easyprax-sync.env; set +a
+exec runuser -u easyprax-sync -- /opt/easyprax-sync/easyprax-sync list-practices "$@"

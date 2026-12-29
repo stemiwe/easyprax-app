@@ -48,6 +48,43 @@ pub(crate) fn year_of(date: &str) -> Option<i64> {
     parse_date(date).map(|d| i64::from(d.year()))
 }
 
+/// Moves `date` forward by `months` months; clamps the day to the last day of shorter months (e.g. Jan 31 + 1m -> Feb 28/29).
+pub(crate) fn add_months(date: &str, months: i32) -> Option<String> {
+    let d = parse_date(date)?;
+    let total = d.year() * 12 + (d.month() as i32 - 1) + months;
+    let y = total.div_euclid(12);
+    let m = (total.rem_euclid(12) + 1) as u32;
+    let last_day = (1..=31).rev().find(|&day| NaiveDate::from_ymd_opt(y, m, day).is_some())?;
+    let next = NaiveDate::from_ymd_opt(y, m, d.day().min(last_day))?;
+    Some(next.format("%Y-%m-%d").to_string())
+}
+
+/// Parses `"HH:MM"` (strict 5-char 24h clock) into minutes after midnight.
+pub(crate) fn parse_hhmm(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if text.len() != 5 {
+        return None;
+    }
+    let (h, m) = text.split_once(':')?;
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// Exact integer split of a gross amount in cents into `(net, vat)` for `vat_rate_tenths` (tenths of %,
+/// e.g. `200` = 20.0 %, `135` = 13.5 %). Uses round-half-away-from-zero so `net + vat == gross_cents`
+/// for both positive invoices and negative Stornos.
+pub(crate) fn split_vat(gross_cents: i64, vat_rate_tenths: u32) -> (i64, i64) {
+    if vat_rate_tenths == 0 || gross_cents == 0 {
+        return (gross_cents, 0);
+    }
+    let denom = 1000i128 + i128::from(vat_rate_tenths);
+    let sign = if gross_cents < 0 { -1i128 } else { 1i128 };
+    let num = i128::from(gross_cents.unsigned_abs()) * 1000i128;
+    let net_abs = (2 * num + denom) / (2 * denom);
+    let net = (sign * net_abs) as i64;
+    (net, gross_cents - net)
+}
+
 /// "2026-01-05" as "05.01.2026"; anything else unchanged.
 pub(crate) fn german_date(date: &str) -> String {
     match parse_date(date) {
@@ -64,6 +101,38 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Creates `dir` (and parents) and sets `0700` on Unix.
+pub(crate) fn create_private_dir(dir: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Writes `data` to `path` with `0600` permissions on Unix and syncs it to disk.
+pub(crate) fn write_private_file(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut f = options.open(path)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn b64(bytes: &[u8]) -> String {
@@ -124,6 +193,17 @@ impl Money {
         Some(Money(whole * 100 + frac))
     }
 
+    /// Like [`Money::parse`], allowing an optional leading `-` (for Storno invoices).
+    pub(crate) fn parse_signed(text: &str) -> Option<Money> {
+        let trimmed = text.trim();
+        if let Some(rest) = trimmed.strip_prefix('-') {
+            let abs = Money::parse(rest)?;
+            Some(Money(-abs.0))
+        } else {
+            Money::parse(trimmed)
+        }
+    }
+
     pub(crate) fn from_value(value: &Value) -> Option<Money> {
         match value {
             Value::String(s) => Money::parse(s),
@@ -133,10 +213,25 @@ impl Money {
         }
     }
 
-    /// "1234,50 €" as the Django app writes amounts in texts.
-    pub(crate) fn german(self) -> String {
-        format!("{},{:02} €", self.0 / 100, self.0 % 100)
+    pub(crate) fn from_value_signed(value: &Value) -> Option<Money> {
+        match value {
+            Value::String(s) => Money::parse_signed(s),
+            Value::Number(n) => Money::parse_signed(&n.to_string()),
+            _ => None,
+        }
     }
+
+    /// "1234,50 €" (or "-160,00 €") as the Django app writes amounts in texts.
+    pub(crate) fn german(self) -> String {
+        let sign = if self.0 < 0 { "-" } else { "" };
+        let abs = self.0.unsigned_abs();
+        format!("{sign}{},{:02} €", abs / 100, abs % 100)
+    }
+}
+
+pub(crate) fn deserialize_signed_money<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Money, D::Error> {
+    let value = Value::deserialize(d)?;
+    Money::from_value_signed(&value).ok_or_else(|| serde::de::Error::custom("amount"))
 }
 
 impl std::fmt::Display for Money {

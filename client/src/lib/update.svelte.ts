@@ -30,6 +30,19 @@ export async function checkOnStart(): Promise<void> {
   }
 }
 
+/** On every unlock: check quietly and bring the alert back if an update is available. */
+export async function checkOnUnlock(): Promise<void> {
+  try {
+    const c = await call("update_check", {});
+    updates.current = c.current;
+    updates.channel = c.channel ?? updates.channel;
+    updates.info = c.available;
+    if (c.available) updates.later = false;
+  } catch {
+    /* quiet by design */
+  }
+}
+
 /** "Nach Updates suchen": answers the line to show; a found update also brings the banner back. */
 export async function checkNow(): Promise<{ ok: boolean; text: string }> {
   updates.checking = true;

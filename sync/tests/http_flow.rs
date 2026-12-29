@@ -18,7 +18,7 @@ use easyprax_proto::{
     wrap, Change, DeviceId, DeviceKeys, Error, Hlc, KeyRing, PracticeId, PracticeKey, RecoveryKey, Registry,
     RegistryState, Role, FIRST_EPOCH,
 };
-use easyprax_sync::spawn_test_server;
+use easyprax_sync::{spawn_test_server, spawn_test_server_with, Config};
 
 /// What a client device keeps.
 struct Device {
@@ -439,4 +439,533 @@ fn meet_key_put_get_and_rotation_hashes() {
     let keys: KeysResponse = api.get(paths::KEYS, Some(&p.token)).unwrap();
     assert_eq!(keys.wrap_rk.as_deref(), Some(wrap_rk.as_slice()));
     assert_eq!(keys.key_ring.as_deref(), Some(key_ring.as_slice()));
+}
+
+#[test]
+fn revoke_race_conflicts_when_target_pushed_newer_seq() {
+    let server = spawn_test_server();
+    let api = Api::http(&server.url);
+    let p = api.practice();
+    let (phone, phone_token) = api.add_device(&p, Role::Member);
+
+    // Target pushes seq 1 and seq 2.
+    api.push(&phone_token, None, vec![p.envelope(&phone, 1), p.envelope(&phone, 2)]).unwrap();
+
+    let pk2 = PracticeKey::generate(2);
+    let mut ring = KeyRing::new(p.pk.clone());
+    ring.insert(pk2.clone());
+    let wrap_rk = recovery::wrap_rk(&p.rk, p.id, &pk2);
+    let key_ring = ring.seal(p.id);
+    let sha = |b: &[u8]| -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(b).into()
+    };
+    let state = api.registry(&p, &p.token);
+    let wrapped = wrap::wrap_pk_for_device(&p.founder.public(), p.id, &pk2, &p.founder).unwrap();
+
+    // Admin signs a revoke claiming revoked_last_seq = 1, but phone already pushed 2 -> Conflict.
+    let stale_revoke = Registry::revoke_and_rotate(
+        &state,
+        &p.founder,
+        phone.device_id(),
+        1,
+        2,
+        sha(&wrap_rk),
+        sha(&key_ring),
+        NOW + 1,
+    )
+    .unwrap();
+    let err = api
+        .append(
+            &p.token,
+            &RegistryAppendRequest {
+                entries: vec![stale_revoke],
+                wrapped_keys: vec![wrapped.clone()],
+                wrap_rk: Some(wrap_rk.clone()),
+                key_ring: Some(key_ring.clone()),
+                pairing_ticket: None,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    // Phone is still active because the revoke did not commit.
+    assert!(api.registry(&p, &p.token).is_active(phone.device_id()));
+
+    // Retrying with the true max device_seq (2) succeeds.
+    let exact_revoke = Registry::revoke_and_rotate(
+        &state,
+        &p.founder,
+        phone.device_id(),
+        2,
+        2,
+        sha(&wrap_rk),
+        sha(&key_ring),
+        NOW + 2,
+    )
+    .unwrap();
+    api.append(
+        &p.token,
+        &RegistryAppendRequest {
+            entries: vec![exact_revoke],
+            wrapped_keys: vec![wrapped],
+            wrap_rk: Some(wrap_rk),
+            key_ring: Some(key_ring),
+            pairing_ticket: None,
+        },
+    )
+    .unwrap();
+    assert!(!api.registry(&p, &p.token).is_active(phone.device_id()));
+}
+
+#[test]
+fn rotation_requires_wrap_rk_and_key_ring_and_added_device_uses_current_epoch() {
+    let server = spawn_test_server();
+    let api = Api::http(&server.url);
+    let p = api.practice();
+    let (phone, _) = api.add_device(&p, Role::Member);
+
+    let pk2 = PracticeKey::generate(2);
+    let mut ring = KeyRing::new(p.pk.clone());
+    ring.insert(pk2.clone());
+    let wrap_rk = recovery::wrap_rk(&p.rk, p.id, &pk2);
+    let key_ring = ring.seal(p.id);
+    let sha = |b: &[u8]| -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(b).into()
+    };
+    let state = api.registry(&p, &p.token);
+    let wrapped_founder = wrap::wrap_pk_for_device(&p.founder.public(), p.id, &pk2, &p.founder).unwrap();
+    let wrapped_phone = wrap::wrap_pk_for_device(&phone.public(), p.id, &pk2, &p.founder).unwrap();
+
+    // Rotate without wrap_rk or without key_ring -> BadRequest.
+    let rotate = Registry::rotate_key(&state, &p.founder, 2, sha(&wrap_rk), sha(&key_ring), NOW + 1).unwrap();
+    let no_wrap = api.append(
+        &p.token,
+        &RegistryAppendRequest {
+            entries: vec![rotate.clone()],
+            wrapped_keys: vec![wrapped_founder.clone(), wrapped_phone.clone()],
+            wrap_rk: None,
+            key_ring: Some(key_ring.clone()),
+            pairing_ticket: None,
+        },
+    );
+    assert_eq!(no_wrap.unwrap_err().code, ErrorCode::BadRequest);
+
+    let no_ring = api.append(
+        &p.token,
+        &RegistryAppendRequest {
+            entries: vec![rotate.clone()],
+            wrapped_keys: vec![wrapped_founder.clone(), wrapped_phone.clone()],
+            wrap_rk: Some(wrap_rk.clone()),
+            key_ring: None,
+            pairing_ticket: None,
+        },
+    );
+    assert_eq!(no_ring.unwrap_err().code, ErrorCode::BadRequest);
+
+    // Revoke+rotate without wrap_rk or key_ring -> BadRequest.
+    let revoke_rot = Registry::revoke_and_rotate(
+        &state,
+        &p.founder,
+        phone.device_id(),
+        0,
+        2,
+        sha(&wrap_rk),
+        sha(&key_ring),
+        NOW + 1,
+    )
+    .unwrap();
+    assert_eq!(
+        api.append(
+            &p.token,
+            &RegistryAppendRequest {
+                entries: vec![revoke_rot.clone()],
+                wrapped_keys: vec![wrapped_founder.clone()],
+                wrap_rk: None,
+                key_ring: Some(key_ring.clone()),
+                pairing_ticket: None,
+            },
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        api.append(
+            &p.token,
+            &RegistryAppendRequest {
+                entries: vec![revoke_rot],
+                wrapped_keys: vec![wrapped_founder.clone()],
+                wrap_rk: Some(wrap_rk.clone()),
+                key_ring: None,
+                pairing_ticket: None,
+            },
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::BadRequest
+    );
+
+    // Valid rotation commits epoch 2.
+    api.append(
+        &p.token,
+        &RegistryAppendRequest {
+            entries: vec![rotate],
+            wrapped_keys: vec![wrapped_founder, wrapped_phone],
+            wrap_rk: Some(wrap_rk),
+            key_ring: Some(key_ring),
+            pairing_ticket: None,
+        },
+    )
+    .unwrap();
+
+    // Adding a device at epoch 2 with an epoch-1 wrapped key -> BadRequest; epoch 2 succeeds.
+    let state = api.registry(&p, &p.token);
+    let tablet = DeviceKeys::generate();
+    let add = Registry::add_device(&state, &p.founder, tablet.public(), Role::Member, NOW + 2).unwrap();
+    let stale_key = wrap::wrap_pk_for_device(&tablet.public(), p.id, &p.pk, &p.founder).unwrap();
+    assert_eq!(
+        api.append(
+            &p.token,
+            &RegistryAppendRequest {
+                entries: vec![add.clone()],
+                wrapped_keys: vec![stale_key],
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::BadRequest
+    );
+    let fresh_key = wrap::wrap_pk_for_device(&tablet.public(), p.id, &pk2, &p.founder).unwrap();
+    api.append(
+        &p.token,
+        &RegistryAppendRequest { entries: vec![add], wrapped_keys: vec![fresh_key], ..Default::default() },
+    )
+    .unwrap();
+}
+
+#[test]
+fn unauthenticated_json_bodies_capped_at_64_kib() {
+    use std::io::{Read, Write};
+
+    let server = spawn_test_server();
+    let (direct, _) = Api::direct();
+    let huge = vec![b' '; 64 * 1024 + 1];
+    let ticket = PairingSecret::generate().ticket();
+    for path in [
+        paths::PRACTICES.to_string(),
+        paths::AUTH_CHALLENGE.to_string(),
+        paths::AUTH_LOGIN.to_string(),
+        paths::AUTH_RECOVERY.to_string(),
+        paths::pairing_join(&ticket),
+    ] {
+        // Direct router (no Content-Length header): exercises streaming body-byte cap.
+        let (status, bytes) = direct.raw("POST", &path, None, Some(huge.clone()));
+        let err: ErrorBody = serde_json::from_slice(&bytes).unwrap_or_else(|_| panic!("POST {path}: status {status}"));
+        assert_eq!((status, err.code), (413, ErrorCode::TooLarge), "direct POST {path}");
+
+        // Real HTTP with declared Content-Length > 64 KiB: rejected immediately with 413.
+        let mut stream = std::net::TcpStream::connect(server.addr).unwrap();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            huge.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap_or_else(|| panic!("bad HTTP response for {path}: {resp}"));
+        assert!(head.starts_with("HTTP/1.1 413 "), "http POST {path}: {head}");
+        let err: ErrorBody = serde_json::from_str(body).unwrap_or_else(|_| panic!("POST {path}: bad JSON {body}"));
+        assert_eq!(err.code, ErrorCode::TooLarge, "http POST {path}");
+    }
+}
+
+#[test]
+fn meet_key_get_exempts_loopback_without_x_real_ip() {
+    let mut cfg = easyprax_sync::Config::in_memory();
+    cfg.trust_proxy = true;
+    cfg.limits.ip_rate = easyprax_sync::RateLimit::new(1, 0.0);
+    let server = easyprax_sync::spawn_test_server_with(cfg);
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let url = format!("{}{}", server.url, paths::meet_key(PracticeId::new()));
+
+    // Direct loopback calls without X-Real-IP are never rate-limited (404, not 429).
+    for _ in 0..5 {
+        let res = agent.get(&url).call().unwrap();
+        assert_eq!(res.status().as_u16(), 404);
+    }
+
+    // Calls carrying X-Real-IP are rate-limited after burst (1).
+    let res1 = agent.get(&url).header("x-real-ip", "198.51.100.1").call().unwrap();
+    assert_eq!(res1.status().as_u16(), 404);
+    let res2 = agent.get(&url).header("x-real-ip", "198.51.100.1").call().unwrap();
+    assert_eq!(res2.status().as_u16(), 429);
+}
+
+#[test]
+fn suspend_blocks_writes_allows_reads_and_resume_restores_writes() {
+    let server = spawn_test_server();
+    let api = Api::http(&server.url);
+    let p = api.practice();
+
+    // Seed an envelope, a blob, and an open pairing mailbox.
+    api.push(&p.token, None, vec![p.envelope(&p.founder, 1)]).unwrap();
+    let (blob_key, blob_bytes) = easyprax_proto::blob::encrypt_blob(b"client data").unwrap();
+    api.put_blob(blob_key.id, &p.token, blob_bytes.clone()).unwrap();
+    let secret = PairingSecret::generate();
+    let offer = PairingOffer::new(&secret, p.id, &p.founder.public(), p.founding.hash(p.id));
+    api.post::<_, PairingCreateResponse>(
+        paths::PAIRING,
+        Some(&p.token),
+        &PairingCreateRequest { ticket: secret.ticket(), offer: offer.clone() },
+    )
+    .unwrap();
+
+    // Active in list_practices.
+    let list = server.state.list_practices().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].practice_id, p.id);
+    assert_eq!(list[0].devices, 1);
+    assert_eq!(list[0].head_seq, 1);
+    assert_eq!(list[0].suspended_at, None);
+
+    // Suspend the practice.
+    server.state.suspend_practice(p.id).unwrap();
+    let list = server.state.list_practices().unwrap();
+    assert!(list[0].suspended_at.is_some());
+
+    // Open pairing tickets were cleared on suspend.
+    assert_eq!(
+        api.get::<PairingStatusResponse>(&paths::pairing_ticket(&secret.ticket()), None).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+
+    // Writes are refused with Forbidden("practice suspended").
+    let err = api.push(&p.token, None, vec![p.envelope(&p.founder, 2)]).unwrap_err();
+    assert_eq!((err.code, err.message.as_str()), (ErrorCode::Forbidden, "practice suspended"));
+
+    let (blob2, blob2_bytes) = easyprax_proto::blob::encrypt_blob(b"more data").unwrap();
+    let err = api.put_blob(blob2.id, &p.token, blob2_bytes.clone()).unwrap_err();
+    assert_eq!((err.code, err.message.as_str()), (ErrorCode::Forbidden, "practice suspended"));
+
+    let secret2 = PairingSecret::generate();
+    let offer2 = PairingOffer::new(&secret2, p.id, &p.founder.public(), p.founding.hash(p.id));
+    let err = api
+        .post::<_, PairingCreateResponse>(
+            paths::PAIRING,
+            Some(&p.token),
+            &PairingCreateRequest { ticket: secret2.ticket(), offer: offer2 },
+        )
+        .unwrap_err();
+    assert_eq!((err.code, err.message.as_str()), (ErrorCode::Forbidden, "practice suspended"));
+
+    let state = api.registry(&p, &p.token);
+    let extra = DeviceKeys::generate();
+    let add = Registry::add_device(&state, &p.founder, extra.public(), Role::Member, NOW + 1).unwrap();
+    let err = api
+        .append(
+            &p.token,
+            &RegistryAppendRequest {
+                entries: vec![add],
+                wrapped_keys: vec![wrap::wrap_pk_for_device(&extra.public(), p.id, &p.pk, &p.founder).unwrap()],
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!((err.code, err.message.as_str()), (ErrorCode::Forbidden, "practice suspended"));
+
+    let (status, body) = api.raw(
+        "PUT",
+        paths::MEET_KEY,
+        Some(&p.token),
+        Some(serde_json::to_vec(&MeetKey { public_key: [7u8; 32] }).unwrap()),
+    );
+    assert_eq!(status, 403);
+    let err: ErrorBody = serde_json::from_slice(&body).unwrap();
+    assert_eq!((err.code, err.message.as_str()), (ErrorCode::Forbidden, "practice suspended"));
+
+    // Read & export endpoints + fresh login STILL work while suspended.
+    let fresh_token = api.login(p.id, &p.founder).unwrap();
+    assert_eq!(api.pull(&fresh_token, 0, None).unwrap().batches.len(), 1);
+    assert_eq!(api.get_blob(blob_key.id, &fresh_token).unwrap(), blob_bytes);
+    let keys: KeysResponse = api.get(paths::KEYS, Some(&fresh_token)).unwrap();
+    assert_eq!(keys.wrapped_keys.len(), 1);
+
+    // Resume restores writes.
+    server.state.resume_practice(p.id).unwrap();
+    assert_eq!(server.state.list_practices().unwrap()[0].suspended_at, None);
+    api.push(&fresh_token, None, vec![p.envelope(&p.founder, 2)]).unwrap();
+    api.put_blob(blob2.id, &fresh_token, blob2_bytes).unwrap();
+}
+
+#[test]
+fn global_max_total_bytes_cap_returns_507_quota() {
+    let mut cfg = easyprax_sync::Config::in_memory();
+    // Allow ~10 KiB total across all practices (enough for founding metadata + one 4 KiB envelope, not two more).
+    cfg.limits.max_total_bytes = 10 * 1024;
+    let server = easyprax_sync::spawn_test_server_with(cfg);
+    let api = Api::http(&server.url);
+    let p1 = api.practice();
+    let p2 = api.practice();
+
+    api.push(&p1.token, None, vec![p1.envelope(&p1.founder, 1)]).unwrap();
+    // Next 4 KiB envelope + 4 KiB blob push total over 10 KiB -> 507 Quota.
+    let (blob_key, blob_bytes) = easyprax_proto::blob::encrypt_blob(&vec![42u8; 6000]).unwrap();
+    assert!(blob_bytes.len() >= 8192);
+    let err = api.put_blob(blob_key.id, &p2.token, blob_bytes).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Quota);
+    assert_eq!(err.message, "server storage full");
+
+    // Push also enforces max_total_bytes.
+    api.push(&p2.token, None, vec![p2.envelope(&p2.founder, 1)]).unwrap();
+    let err = api.push(&p2.token, None, vec![p2.envelope(&p2.founder, 2)]).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Quota);
+    assert_eq!(err.message, "server storage full");
+}
+
+#[test]
+fn compact_drops_old_envelopes_and_blobs_rejects_stale_and_non_admin() {
+    let server = spawn_test_server();
+    let api = Api::http(&server.url);
+    let p = api.practice();
+    let (member, member_token) = api.add_device(&p, Role::Member);
+
+    // Push envelopes from founder (1, 2) and member (1) -> head_seq = 3.
+    api.push(&p.token, None, vec![p.envelope(&p.founder, 1), p.envelope(&p.founder, 2)]).unwrap();
+    api.push(&member_token, None, vec![p.envelope(&member, 1)]).unwrap();
+
+    // Upload two blobs: one to keep, one to drop.
+    let (keep_key, keep_bytes) = easyprax_proto::blob::encrypt_blob(b"keep me").unwrap();
+    let (drop_key, drop_bytes) = easyprax_proto::blob::encrypt_blob(b"drop me").unwrap();
+    api.put_blob(keep_key.id, &p.token, keep_bytes.clone()).unwrap();
+    api.put_blob(drop_key.id, &p.token, drop_bytes).unwrap();
+
+    // Member device cannot compact -> Forbidden.
+    let member_snap = p.envelope(&member, 2);
+    let err = api
+        .post::<_, CompactResponse>(
+            paths::COMPACT,
+            Some(&member_token),
+            &CompactRequest { up_to_seq: 3, snapshots: vec![member_snap], keep_blobs: vec![keep_key.id] },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Forbidden);
+
+    // Admin with stale up_to_seq -> Conflict with head_seq = 3.
+    let mut snap_batch = easyprax_proto::ChangeBatch {
+        changes: vec![common::change(&p.founder, "live")],
+        seen: std::collections::BTreeMap::from([(p.founder.device_id(), 2), (member.device_id(), 1)]),
+        snapshot: true,
+    };
+    snap_batch.snapshot = true;
+    let snap_env = easyprax_proto::envelope::seal(&snap_batch, p.id, &p.founder, 3, &p.pk).unwrap();
+    let err = api
+        .post::<_, CompactResponse>(
+            paths::COMPACT,
+            Some(&p.token),
+            &CompactRequest { up_to_seq: 2, snapshots: vec![snap_env.clone()], keep_blobs: vec![keep_key.id] },
+        )
+        .unwrap_err();
+    assert_eq!((err.code, err.head_seq), (ErrorCode::Conflict, Some(3)));
+
+    // Admin compacts cleanly up to head_seq = 3.
+    let res: CompactResponse = api
+        .post(
+            paths::COMPACT,
+            Some(&p.token),
+            &CompactRequest { up_to_seq: 3, snapshots: vec![snap_env], keep_blobs: vec![keep_key.id] },
+        )
+        .unwrap();
+    assert_eq!(res, CompactResponse { seq: 4, dropped_envelopes: 3, dropped_blobs: 1 });
+
+    // Kept blob survives, unreferenced blob is gone.
+    assert_eq!(api.get_blob(keep_key.id, &p.token).unwrap(), keep_bytes);
+    assert_eq!(api.get_blob(drop_key.id, &p.token).unwrap_err().code, ErrorCode::NotFound);
+
+    // Pull from after=0 returns compacted_before=Some(4) and starts at seq 4.
+    let lagging = api.pull(&p.token, 0, None).unwrap();
+    assert_eq!(lagging.compacted_before, Some(4));
+    assert_eq!(lagging.head_seq, 4);
+    assert!(!lagging.has_more);
+    assert_eq!(lagging.batches.len(), 1);
+    assert_eq!(lagging.batches[0].seq, 4);
+
+    // Pull from after=3 (caught up) returns compacted_before=None and seq 4.
+    let caught_up = api.pull(&p.token, 3, None).unwrap();
+    assert_eq!(caught_up.compacted_before, None);
+    assert_eq!(caught_up.batches.len(), 1);
+    assert_eq!(caught_up.batches[0].seq, 4);
+
+    // Member device can continue pushing from device_seq=2 (its pre-compaction last_seq=1 was preserved!).
+    let pushed = api.push(&member_token, None, vec![p.envelope(&member, 2)]).unwrap();
+    assert_eq!(pushed, PushResponse { seqs: vec![5], head_seq: 5 });
+}
+
+#[test]
+fn video_flag_gates_meet_key_put_without_invalidating_existing_links() {
+    let config = Config { access_codes: true, ..Config::in_memory() };
+    let server = spawn_test_server_with(config);
+    let api = Api::http(&server.url);
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+
+    // Default code creates a sync-only practice (video_enabled = false).
+    let sync_code = server.state.new_access_codes(1).unwrap().remove(0);
+    let video_code = server.state.new_access_codes_with_video(1, true).unwrap().remove(0);
+    let codes = server.state.access_codes().unwrap();
+    assert_eq!(codes.iter().filter(|c| !c.video_enabled).count(), 1);
+    assert_eq!(codes.iter().filter(|c| c.video_enabled).count(), 1);
+
+    let (body1, p1) = Practice::new();
+    api.post::<_, CreatePracticeResponse>(paths::PRACTICES, None, &CreatePracticeRequest { access_code: Some(sync_code), ..body1 }).unwrap();
+    let tok1 = api.login(p1.id, &p1.founder).unwrap();
+
+    // PUT /v1/meet-key refused when video_enabled = false.
+    let key1 = MeetKey { public_key: [11u8; 32] };
+    let res = agent
+        .put(format!("{}{}", server.url, paths::MEET_KEY))
+        .header("authorization", format!("Bearer {tok1}"))
+        .send_json(&key1)
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+    assert_eq!(agent.get(format!("{}{}", server.url, paths::meet_key(p1.id))).call().unwrap().status().as_u16(), 404);
+
+    // Enable video + label -> PUT succeeds and GET returns key1.
+    server.state.set_video_enabled(p1.id, true).unwrap();
+    server.state.set_practice_label(p1.id, "Praxis\tAlpha\n").unwrap();
+    let res = agent
+        .put(format!("{}{}", server.url, paths::MEET_KEY))
+        .header("authorization", format!("Bearer {tok1}"))
+        .send_json(&key1)
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(api.get::<MeetKey>(&paths::meet_key(p1.id), None).unwrap(), key1);
+
+    let info = server.state.list_practices().unwrap().into_iter().find(|x| x.practice_id == p1.id).unwrap();
+    assert!(info.video_enabled);
+    assert!(info.has_meet_key);
+    assert_eq!(info.label, "Praxis Alpha");
+
+    // Disable video afterwards -> new PUT is refused, BUT existing GET /v1/meet-key/<id> STILL serves key1!
+    server.state.set_video_enabled(p1.id, false).unwrap();
+    let key2 = MeetKey { public_key: [22u8; 32] };
+    let res = agent
+        .put(format!("{}{}", server.url, paths::MEET_KEY))
+        .header("authorization", format!("Bearer {tok1}"))
+        .send_json(&key2)
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+    assert_eq!(api.get::<MeetKey>(&paths::meet_key(p1.id), None).unwrap(), key1);
+
+    // Practice created with a --video code starts with video_enabled = true immediately.
+    let (body2, p2) = Practice::new();
+    api.post::<_, CreatePracticeResponse>(paths::PRACTICES, None, &CreatePracticeRequest { access_code: Some(video_code), ..body2 }).unwrap();
+    let tok2 = api.login(p2.id, &p2.founder).unwrap();
+    let res = agent
+        .put(format!("{}{}", server.url, paths::MEET_KEY))
+        .header("authorization", format!("Bearer {tok2}"))
+        .send_json(&key2)
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(api.get::<MeetKey>(&paths::meet_key(p2.id), None).unwrap(), key2);
 }

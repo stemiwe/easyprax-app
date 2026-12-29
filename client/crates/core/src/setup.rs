@@ -276,7 +276,11 @@ impl Core {
         let payload = file.open(&key)?;
         let session = Session::open(&self.data_dir, &file, key, payload)?;
         if session.mode == Mode::Ready {
-            crate::state::in_tx(&session, &self.data_dir, |ctx| ctx.store.apply_parked())?;
+            crate::state::in_tx(&session, &self.data_dir, |ctx| {
+                ctx.store.apply_parked()?;
+                crate::domain::finance::ensure_seeded(ctx)?;
+                crate::domain::reports::ensure_seeded(ctx)
+            })?;
             crate::blobs::sweep(&session.conn, &self.data_dir)?;
             // Only cleaning: a full disk must not lock the user out. The mark stays, the next unlock tries again.
             let _ = crate::wipe::clean_up_at_unlock(&session.ctx(&self.data_dir));

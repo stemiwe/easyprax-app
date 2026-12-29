@@ -83,6 +83,11 @@
 </script>
 
 <ListHead title={term("Klient:innen")} newHref={href("/klienten/neu")} settings="/einstellungen/praxis" />
+<div class="tabs" role="navigation" aria-label={term("Bereiche Klient:innen")}>
+  <a href={href("/klienten")} class="active" aria-current="page">{term("Klient:innen")}</a>
+  <a href={href("/warteliste")}>Warteliste</a>
+  <a href={href("/gruppen")}>Familien &amp; Paare</a>
+</div>
 {#if error}<p class="msg error" role="alert">{error}</p>{/if}
 <div class="filters wide" role="search">
   <input type="search" bind:value={q} placeholder="Name, Kürzel oder E-Mail …" aria-label="Name, Kürzel oder E-Mail suchen" autocomplete="off">

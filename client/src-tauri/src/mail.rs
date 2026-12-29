@@ -41,7 +41,16 @@ const KEEP: Duration = Duration::from_secs(60 * 60);
 const KEEP: Duration = Duration::from_secs(30);
 
 fn remember(dir: PathBuf, from: Instant) {
-    HANDED.lock().unwrap_or_else(|p| p.into_inner()).push((dir, from));
+    let mut handed = HANDED.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(entry) = handed.iter_mut().find(|(d, _)| *d == dir) {
+        entry.1 = from;
+    } else {
+        handed.push((dir, from));
+    }
+}
+
+fn has_attachment(mail: &MailDraft) -> bool {
+    !(mail.attachment.is_empty() && mail.attachment_name.is_empty())
 }
 
 /// Removes the hand-over folders whose time is up (called by the shell's tick); `all` = every one (app quits).
@@ -220,8 +229,13 @@ mod linux {
         let base = match &program {
             Program::Thunderbird { base, .. } | Program::XdgEmail { base } => base.clone(),
         };
-        let file = write_private(&base, mail)?;
-        let dir = file.parent().map(Path::to_path_buf).unwrap_or_else(|| base.clone());
+        let attached = if has_attachment(mail) {
+            let file = write_private(&base, mail)?;
+            let dir = file.parent().map(Path::to_path_buf).unwrap_or_else(|| base.clone());
+            Some((file, dir))
+        } else {
+            None
+        };
         let started = match program {
             Program::Thunderbird { cmd, .. } => {
                 let mut fields = vec![format!("subject={}", tb_value(&mail.subject)), format!("body={}", tb_value(&mail.body))];
@@ -231,27 +245,36 @@ mod linux {
                 if !mail.from.is_empty() {
                     fields.push(format!("from={}", tb_value(&mail.from)));
                 }
-                fields.push(format!("attachment={}", tb_value(&file_url(&file))));
+                if let Some((file, _)) = &attached {
+                    fields.push(format!("attachment={}", tb_value(&file_url(file))));
+                }
                 let mut command = Command::new(&cmd[0]);
                 command.args(&cmd[1..]).arg("-compose").arg(fields.join(","));
                 run(&mut command)
             }
             Program::XdgEmail { .. } => {
                 let mut email = Command::new("xdg-email");
-                email.arg("--utf8").arg("--subject").arg(&mail.subject).arg("--body").arg(&mail.body).arg("--attach").arg(&file);
+                email.arg("--utf8").arg("--subject").arg(&mail.subject).arg("--body").arg(&mail.body);
+                if let Some((file, _)) = &attached {
+                    email.arg("--attach").arg(file);
+                }
                 if !mail.to.is_empty() {
-                    email.arg(&mail.to);
+                    email.arg("--").arg(&mail.to);
                 }
                 run(&mut email)
             }
         };
         match started {
             Ok(()) => {
-                remember(dir, Instant::now());
+                if let Some((_, dir)) = attached {
+                    remember(dir, Instant::now());
+                }
                 Ok(())
             }
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&dir);
+                if let Some((_, dir)) = attached {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
                 Err(e)
             }
         }
@@ -402,19 +425,32 @@ mod windows {
         check()?;
         let send = send_mail_w().ok_or_else(|| UNSUPPORTED.to_string())?;
         // %TEMP% is the user's own (its ACL lets only the user and the system in); a fresh folder per mail.
-        let base = std::env::temp_dir().join(format!("easyPrax-mail-{}", std::process::id()));
-        let file = write_private(&base, mail)?;
-        let dir = file.parent().map(Path::to_path_buf).unwrap_or(base);
+        let attached = if has_attachment(mail) {
+            let base = std::env::temp_dir().join(format!("easyPrax-mail-{}", std::process::id()));
+            let file = write_private(&base, mail)?;
+            let dir = file.parent().map(Path::to_path_buf).unwrap_or(base);
+            remember(dir.clone(), Instant::now());
+            Some((file, dir))
+        } else {
+            None
+        };
         let (to, subject, body, name) = (mail.to.clone(), mail.subject.clone(), mail.body.replace("\r\n", "\n").replace('\n', "\r\n"), safe_name(&mail.attachment_name));
         let (tx, rx) = std::sync::mpsc::channel::<u32>();
-        let path = file.clone();
-        let folder = dir.clone();
+        let thread_attached = attached.clone();
         std::thread::spawn(move || {
-            let (w_subject, w_body, w_path, w_name) = (wide(&subject), wide(&body), wide(&path.to_string_lossy()), wide(&name));
+            let (w_subject, w_body) = (wide(&subject), wide(&body));
             let w_addr = wide(&format!("SMTP:{to}"));
             let w_to = wide(&to);
             let mut recip = MapiRecipDescW { ul_reserved: 0, ul_recip_class: MAPI_TO, lpsz_name: w_to.as_ptr(), lpsz_address: w_addr.as_ptr(), ul_eid_size: 0, lp_entry_id: null_mut() };
-            let mut file = MapiFileDescW { ul_reserved: 0, fl_flags: 0, n_position: u32::MAX, lpsz_path_name: w_path.as_ptr(), lpsz_file_name: w_name.as_ptr(), lp_file_type: null_mut() };
+            let w_file = thread_attached.as_ref().map(|(path, _)| (wide(&path.to_string_lossy()), wide(&name)));
+            let mut file = w_file.as_ref().map(|(w_path, w_name)| MapiFileDescW {
+                ul_reserved: 0,
+                fl_flags: 0,
+                n_position: u32::MAX,
+                lpsz_path_name: w_path.as_ptr(),
+                lpsz_file_name: w_name.as_ptr(),
+                lp_file_type: null_mut(),
+            });
             let mut message = MapiMessageW {
                 ul_reserved: 0,
                 lpsz_subject: w_subject.as_ptr(),
@@ -426,8 +462,8 @@ mod windows {
                 lp_originator: null_mut(),
                 n_recip_count: u32::from(!to.is_empty()),
                 lp_recips: if to.is_empty() { null_mut() } else { &mut recip },
-                n_file_count: 1,
-                lp_files: &mut file,
+                n_file_count: u32::from(file.is_some()),
+                lp_files: file.as_mut().map_or(null_mut(), |f| f as *mut MapiFileDescW),
             };
             // SAFETY: every pointer refers to a buffer that lives until the call returns. Outlook wants an STA.
             let status = unsafe {
@@ -439,15 +475,19 @@ mod windows {
                 status
             };
             let _ = tx.send(status);
-            // The program has its own copy now; ours goes after a short grace (see the module text).
-            remember(folder, Instant::now());
+            // The program has its own copy now; update the grace timestamp so ours goes after KEEP.
+            if let Some((_, folder)) = thread_attached {
+                remember(folder, Instant::now());
+            }
         });
         // With the dialog the call returns only when the user closes the mail (Outlook): still running after a
         // few seconds = the mail is open. A quick answer is either success or a refusal.
         match rx.recv_timeout(Duration::from_secs(6)) {
             Ok(SUCCESS_SUCCESS) | Ok(MAPI_USER_ABORT) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(()),
             Ok(code) => {
-                let _ = std::fs::remove_dir_all(&dir);
+                if let Some((_, dir)) = &attached {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
                 Err(format!("Das Mailprogramm hat die Mail abgelehnt (MAPI-Fehler {code}). {UNSUPPORTED}"))
             }
             Err(e) => Err(e.to_string()),

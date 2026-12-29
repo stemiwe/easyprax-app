@@ -86,6 +86,86 @@ class Tokens(unittest.TestCase):
         loaded = linktoken.load_raw_public_key(raw_b64)
         self.assertEqual(linktoken.verify_v2(t2, lambda pid, f=False: loaded), (practice, room, "c"))
 
+    def test_v2_negative_cache_not_bypassed(self):
+        practice = "01900000-0000-7000-8000-000000000002"
+        room = "N" * 22
+        k = Ed25519PrivateKey.generate()
+        exp = int(time.time()) + 60
+        tok = f"{practice}.{room}.t.{exp}.{linktoken.b64(k.sign(f'{linktoken.PREFIX_V2}{practice}.{room}.t.{exp}'.encode()))}"
+
+        # Direct verify_v2 check: returning None on force=False must not retry with force=True.
+        calls = []
+
+        def missing(pid, force=False):
+            calls.append((pid, force))
+            return None
+
+        self.assertIsNone(linktoken.verify_v2(tok, missing))
+        self.assertEqual(calls, [(practice, False)])
+
+        # End-to-end with fetch_practice_key: a 404 is negatively cached and not bypassed.
+        s._practice_keys.clear()
+        with mock.patch("urllib.request.urlopen", side_effect=s.urllib.error.URLError("404")) as m_open:
+            self.assertIsNone(linktoken.verify_v2(tok, s.fetch_practice_key))
+            self.assertEqual(m_open.call_count, 1)
+            self.assertIsNone(linktoken.verify_v2(tok, s.fetch_practice_key))
+            self.assertEqual(m_open.call_count, 1)
+        s._practice_keys.clear()
+
+    def test_v2_key_rotation_refreshes_cached_key(self):
+        practice = "01900000-0000-7000-8000-000000000003"
+        room = "K" * 22
+        k1 = Ed25519PrivateKey.generate()
+        k2 = Ed25519PrivateKey.generate()
+        exp = int(time.time()) + 60
+        make = lambda k, role="t": f"{practice}.{room}.{role}.{exp}.{linktoken.b64(k.sign(f'{linktoken.PREFIX_V2}{practice}.{room}.{role}.{exp}'.encode()))}"
+        raw = lambda k: linktoken.b64(k.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+        current = {"pub": raw(k1)}
+
+        class FakeResp:
+            status = 200
+
+            def __init__(self, pub):
+                self._body = json.dumps({"public_key": pub}).encode()
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        s._practice_keys.clear()
+        with mock.patch("urllib.request.urlopen", side_effect=lambda *a, **kw: FakeResp(current["pub"])) as m_open:
+            self.assertEqual(linktoken.verify_v2(make(k1), s.fetch_practice_key), (practice, room, "t"))
+            self.assertEqual(m_open.call_count, 1)
+            # Rotate key on sync server; cached k1 fails verify -> triggers single force_refresh.
+            current["pub"] = raw(k2)
+            self.assertEqual(linktoken.verify_v2(make(k2, "c"), s.fetch_practice_key), (practice, room, "c"))
+            self.assertEqual(m_open.call_count, 2)
+            # Subsequent check uses the refreshed cached k2 without hitting network.
+            self.assertEqual(linktoken.verify_v2(make(k2, "t"), s.fetch_practice_key), (practice, room, "t"))
+            self.assertEqual(m_open.call_count, 2)
+        s._practice_keys.clear()
+
+    def test_practice_key_cache_cap_lru(self):
+        self.assertEqual(s.MAX_PRACTICE_KEY_CACHE, 4096)
+        s._practice_keys.clear()
+        with mock.patch.object(s, "MAX_PRACTICE_KEY_CACHE", 4), \
+                mock.patch("urllib.request.urlopen", side_effect=s.urllib.error.URLError("404")):
+            for i in range(4):
+                s.fetch_practice_key(f"p{i}")
+            # Touch p0 so p1 becomes least-recently used.
+            s.fetch_practice_key("p0")
+            s.fetch_practice_key("p4")
+            self.assertEqual(len(s._practice_keys), 4)
+            self.assertIn("p0", s._practice_keys)
+            self.assertNotIn("p1", s._practice_keys)
+            self.assertIn("p4", s._practice_keys)
+        s._practice_keys.clear()
+
     def test_turn(self):
         user = s.ice_servers("turn", "h", "ROOMROOMROOMROOM")[1]["username"]
         self.assertNotIn("ROOM", user)  # the room id must not reach coturn or the wire

@@ -186,6 +186,13 @@ pub async fn dispatch(
         "update_status" => Ok(state.status()),
         "update_channel" => Ok(json!({ "channel": state.channel().name() })),
         "update_channel_set" => {
+            let unlocked = core
+                .dispatch("app_state", json!({}))
+                .map(|s| s["stage"] == "unlocked")
+                .unwrap_or(false);
+            if !unlocked {
+                return Err(CoreError { code: "locked".into(), message: "Die Anwendung ist gesperrt.".into() });
+            }
             let channel = args["channel"].as_str().and_then(Channel::parse).ok_or_else(|| CoreError {
                 code: "invalid".into(),
                 message: "Unbekannter Kanal.".into(),

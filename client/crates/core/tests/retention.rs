@@ -74,6 +74,7 @@ fn everything_about_the_person_goes_and_the_accounts_stay() {
     d.save("client", Some(&nina), json!({"files": [kept]}));
     d.save("client", Some(&paul), json!({"files": [pauls]}));
     let session = save_id(&d, "session", json!({"client_id": nina, "date": "2011-05-05", "minutes": 50}));
+    let _appt = save_id(&d, "appointment", json!({"client_id": nina, "date": "2011-05-05", "start_time": "10:00", "minutes": 50}));
     let (one, two) = (
         save_id(&d, "invoice", json!({"client_id": nina, "session_id": session, "remarks": "privat", "extra_text": "für Nina"})),
         save_id(&d, "invoice", json!({"client_id": nina, "date": "2011-05-06", "payment_method": "U"})),
@@ -94,7 +95,7 @@ fn everything_about_the_person_goes_and_the_accounts_stay() {
     let done = destroy(&d, &nina);
     assert_eq!(done, json!({"sessions": 1, "invoices": 2, "drafts": 1, "mail_log": 1}));
     assert_eq!(d.list("client").iter().map(|c| c["id"].clone()).collect::<Vec<_>>(), [json!(paul)]);
-    assert!(d.list("session").is_empty() && d.list("mail_log").is_empty());
+    assert!(d.list("session").is_empty() && d.list("mail_log").is_empty() && d.list("appointment").is_empty());
     assert_eq!(d.code("get", json!({"type": "invoice", "id": draft})), "not_found");
     let s = get(&d, "supervision", &supervision);
     assert_eq!((s["supervisor"].as_str(), s["session_id"].clone(), s["client_name"].clone()), (Some("Ada Vorlage"), Value::Null, Value::Null));
@@ -161,6 +162,7 @@ fn another_device_that_was_offline_brings_nothing_back() {
     b.save("client", Some(&nina), json!({"phone": "+43 1 111"}));
     b.save("session", Some(&session), json!({"minutes": 50}));
     b.save("session", None, json!({"client_id": nina, "date": "2026-01-01"}));
+    b.save("appointment", None, json!({"client_id": nina, "date": "2026-01-02", "start_time": "10:00", "minutes": 50}));
     b.call("invoice_edit", json!({"id": inv, "fields": {"remarks": "spät"}}));
     b.call("invoice_send", json!({"id": inv}));
     b.call("invoice_set_paid", json!({"id": inv, "paid_on": "2026-01-02"}));
@@ -171,7 +173,7 @@ fn another_device_that_was_offline_brings_nothing_back() {
         a.sync();
     }
     for d in [&a, &b] {
-        assert!(d.list("client").is_empty() && d.list("session").is_empty() && d.list("mail_log").is_empty());
+        assert!(d.list("client").is_empty() && d.list("session").is_empty() && d.list("mail_log").is_empty() && d.list("appointment").is_empty());
         assert_eq!(d.list("invoice").len(), 1);
         assert!(files(&d.data_dir().join("blobs")).is_empty());
     }

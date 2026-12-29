@@ -5,7 +5,7 @@ import { call, get, list as apiList, save as apiSave, remove as apiRemove } from
 import type { ApiError, AppState, Commands, Id, Practice, RecordType, RecordTypes, SyncStatus } from "./api";
 import { term as termFor } from "./term";
 
-export interface Toast { id: number; text: string; kind: "ok" | "error" }
+export interface Toast { id: number; text: string; kind: "ok" | "error"; fromDom?: boolean }
 
 export const app = $state<{
   ready: boolean;
@@ -29,15 +29,31 @@ export function errorCode(e: unknown): string {
 }
 
 let toastId = 0;
-export function toast(text: string, kind: "ok" | "error" = "ok", ms = 5000): void {
+let lastToastAt = 0;
+
+/** Shows a floating message at the bottom. Replaces any previous message and stays until replaced, dismissed, or page change. */
+export function toast(text: string, kind: "ok" | "error" = "ok", _ms?: number, fromDom = false): number {
   const id = ++toastId;
-  app.toasts.push({ id, text, kind });
-  if (app.toasts.length > 3) app.toasts.splice(0, app.toasts.length - 3); // quick actions must not bury the page
-  setTimeout(() => dismissToast(id), kind === "error" ? Math.max(ms, 9000) : ms);
+  lastToastAt = Date.now();
+  app.toasts.splice(0, app.toasts.length, { id, text, kind, fromDom });
+  return id;
 }
+
 export function dismissToast(id: number): void {
   const i = app.toasts.findIndex((t) => t.id === id);
   if (i >= 0) app.toasts.splice(i, 1);
+}
+
+/** Clears floating messages when changing pages (preserves a message emitted right before a redirect). */
+export function clearToastsOnNav(): void {
+  if (Date.now() - lastToastAt < 300) return;
+  app.toasts.splice(0);
+}
+
+export function clearDomErrorToast(): void {
+  if (app.toasts.length === 1 && app.toasts[0].fromDom) {
+    app.toasts.splice(0);
+  }
 }
 
 /** Takes a new app state; leaving "unlocked" drops everything that was loaded. */

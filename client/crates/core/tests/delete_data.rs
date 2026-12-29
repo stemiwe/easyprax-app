@@ -24,6 +24,8 @@ fn deletes_everything_but_final_invoices_and_syncs_the_deletions() {
     a.save("client", Some(&paul), json!({"files": [file.clone()]}));
     a.save("session", None, json!({"client_id": nina, "date": "2026-11-20", "minutes": 50}));
     a.save("session", None, json!({"client_id": paul, "date": "2026-11-21", "minutes": 50}));
+    a.save("appointment", None, json!({"client_id": paul, "date": "2026-11-25", "start_time": "10:00", "minutes": 50}));
+    a.call("video_room_create", json!({"title": "Gast", "days": 7}));
     let fin = a.save("invoice", None, json!({"client_id": nina}))["id"].as_str().unwrap().to_string();
     a.call("invoice_finalize", json!({"id": fin}));
     a.save("invoice", None, json!({"client_id": paul}));
@@ -53,6 +55,8 @@ fn deletes_everything_but_final_invoices_and_syncs_the_deletions() {
     assert_eq!(left, [nina.clone()], "the client of the final invoice stays");
     assert_eq!(a.list("invoice").iter().map(|i| i["id"].as_str().unwrap()).collect::<Vec<_>>(), [fin.as_str()]);
     assert!(a.list("session").is_empty());
+    assert!(a.list("appointment").is_empty(), "appointments are deleted by wipe");
+    assert!(a.list("meet_room").is_empty(), "meet rooms are deleted by wipe");
     assert_eq!(a.code("blob_get", json!({"id": file["id"]})), "not_found", "the deleted client's file is gone here");
     assert!(a.list("session_field").iter().any(|f| f["label"] == "Eigenes Feld"), "settings stay without the flag");
     assert_eq!(a.call("get", json!({"type": "practice"}))["iban"], "AT00 0000 0000 0000 0000");
@@ -62,6 +66,8 @@ fn deletes_everything_but_final_invoices_and_syncs_the_deletions() {
     a.sync();
     b.sync();
     assert_eq!((b.list("client").len(), b.list("session").len(), b.list("invoice").len()), (1, 0, 1));
+    assert!(b.list("appointment").is_empty());
+    assert!(b.list("meet_room").is_empty());
     assert_eq!(b.call("app_state", json!({}))["stage"], "unlocked", "devices and keys untouched");
     assert_eq!(a.call("devices", json!({})).as_array().unwrap().len(), 2);
 

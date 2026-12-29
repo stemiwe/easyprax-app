@@ -748,3 +748,313 @@ describe("final invoices: editing and retention (as the core)", () => {
     expect((await failure(call("invoice_pdf", { id: i.id }))).code).toBe("anonymized");
   });
 });
+
+describe("0.4.0 calendar, video and backup parity (mock)", () => {
+  it("allows backup_restore from stage new", async () => {
+    expect((await call("app_state", {})).stage).toBe("new");
+    const state = await call("backup_restore", { recovery_key: MOCK_RECOVERY_KEY, passphrase: PASS, device_label: "Restore" });
+    expect(state.stage).toBe("unlocked");
+  });
+
+  it("validates appointments, filters ICS, tracks reminders and logs appointment/video mails", async () => {
+    await setup();
+    const c = await save("client", { first_name: "Lina", last_name: "Test", email: "lina@example.at" });
+    const bad = await save("client", { first_name: "Fehler", last_name: "Mail", email: "fehler@example.at" });
+
+    // Appointment validation
+    expect((await failure(save("appointment", { title: "Kurz", minutes: 4 }))).code).toBe("invalid");
+    expect((await failure(save("appointment", { title: "Lang", minutes: 1441 }))).code).toBe("invalid");
+    expect((await failure(save("appointment", { title: "Ort", location: "moon" as never }))).code).toBe("invalid");
+    expect((await failure(save("appointment", { title: "Stat", status: "unknown" as never }))).code).toBe("invalid");
+    expect((await failure(save("appointment", { title: "x".repeat(201) }))).code).toBe("invalid");
+    expect((await failure(save("appointment", { client_id: "missing-client" }))).code).toBe("invalid");
+
+    // Client save strips computed video_links
+    await save("client", { video_links: { therapist: "x", client: "y", expires: "2099-01-01" } }, c.id);
+    expect((await get("client", c.id)).video_links ?? null).toBeNull();
+    expect((await failure(call("video_client_send", { client_id: c.id }))).code).toBe("invalid");
+
+    // Video links & mail logging
+    await call("video_client_create", { client_id: c.id });
+    expect((await get("client", c.id)).video_links).not.toBeNull();
+    await call("video_client_send", { client_id: c.id, mode: "smtp" });
+    expect((await list("mail_log"))[0]).toMatchObject({ kind: "video", ok: true, client_id: c.id });
+
+    // ICS filtering (id, from, to, excludes cancelled)
+    const tmr = addDays(today(), 1);
+    const later = addDays(today(), 5);
+    const a1 = await save("appointment", { client_id: c.id, date: tmr, start_time: "10:00", minutes: 50 });
+    const a2 = await save("appointment", { client_id: bad.id, date: tmr, start_time: "11:00", minutes: 50 });
+    await save("appointment", { title: "Abgesagt", date: tmr, start_time: "12:00", status: "cancelled" });
+    const a3 = await save("appointment", { title: "Später", date: later, start_time: "14:00" });
+
+    expect((await call("calendar_ics", { from: tmr, to: tmr })).count).toBe(2);
+    expect((await call("calendar_export", { from: later })).count).toBe(1);
+    expect((await call("calendar_ics", { id: a3.id })).count).toBe(1);
+
+    // Appointment mail error simulation & reminders deduplication
+    expect((await failure(call("appointment_mail_send", { id: a2.id, kind: "invite", mode: "smtp" }))).code).toBe("smtp_failed");
+    expect((await call("calendar_reminders_due", {})).map((r) => r.id)).toEqual([a1.id, a2.id]);
+    const sent = await call("calendar_reminders_send", {});
+    expect(sent).toMatchObject({ sent: 1, failed: 1 });
+    expect(sent.errors).toHaveLength(1);
+    // a1 is now reminded and excluded from due; a2 failed so remains due
+    expect((await call("calendar_reminders_due", {})).map((r) => r.id)).toEqual([a2.id]);
+
+    // delete_all_data removes appointments and meet_rooms
+    await call("video_room_create", { title: "Gast", days: 7 });
+    expect((await list("meet_room")).length).toBe(1);
+    await call("delete_all_data", { confirm: "ALLES LÖSCHEN" });
+    expect(await list("appointment")).toHaveLength(0);
+    expect(await list("meet_room")).toHaveLength(0);
+
+    // client_destroy removes client's appointments
+    const old = await save("client", { first_name: "Alt", last_name: "Akte" });
+    await save("session", { client_id: old.id, date: addDays(today(), -366 * 10) });
+    await save("appointment", { client_id: old.id, date: today(), start_time: "09:00" });
+    await call("client_destroy", { client_id: old.id, confirm: "VERNICHTEN" });
+    expect(await list("appointment", { client_id: old.id })).toHaveLength(0);
+  });
+});
+
+describe("0.5.0 Stage 2A finance, VAT, Storno, Mahnungen & Leistungsnachweis (mock)", () => {
+  beforeEach(setup);
+
+  it("handles VAT on session kinds & invoices, Storno cancellation, and Mahnungen", async () => {
+    const [kind] = await list("session_kind");
+    const vatKind = await save("session_kind", { vat_rate: 200 }, kind.id);
+    expect(vatKind.vat_rate).toBe(200);
+
+    const c = await save("client", { first_name: "Eva", last_name: "Storno", email: "eva@example.at" });
+    const sess = await save("session", { client_id: c.id, date: "2026-03-10", kind_id: vatKind.id, minutes: 50 });
+    const def = await call("invoice_defaults", { client_id: c.id, session_id: sess.id });
+    expect(def.vat_rate).toBe(200);
+
+    const draft = await save("invoice", { client_id: c.id, session_id: sess.id, date: "2026-03-10", amount: "120.00", vat_rate: 200 });
+    expect([draft.net, draft.vat, draft.status]).toEqual(["100.00", "20.00", "entwurf"]);
+
+    const fin = await call("invoice_finalize", { id: draft.id });
+    expect([fin.status, fin.is_open]).toEqual(["offen", true]);
+
+    // Mahnungen levels 1..3, PDF, export, SMTP & program mail
+    const r1 = await call("reminder_create", { invoice_id: fin.id, fee: "5.00" });
+    expect([r1.level, r1.title, r1.total, r1.invoice_number]).toEqual([1, "Zahlungserinnerung", "125.00", fin.number]);
+    const rPdf = await call("reminder_pdf", { id: r1.id });
+    expect(rPdf.filename).toBe(`Mahnung-${fin.number}-M1.pdf`);
+    expect(new TextDecoder("latin1").decode(base64ToBytes(rPdf.pdf)).startsWith("%PDF-1.")).toBe(true);
+    await call("reminder_export", { id: r1.id, filename: rPdf.filename });
+    const r1Sent = await call("reminder_send", { id: r1.id, mode: "smtp" });
+    expect(r1Sent.sent_at).not.toBeNull();
+    expect((await list("mail_log"))[0]).toMatchObject({ kind: "reminder", ok: true, invoice_id: fin.id });
+    expect((await failure(remove("reminder", r1.id))).code).toBe("already_sent");
+
+    const r2 = await call("reminder_create", { invoice_id: fin.id });
+    expect([r2.level, r2.title]).toEqual([2, "1. Mahnung"]);
+    const r2Open = await call("reminder_mail_open", { id: r2.id });
+    expect(r2Open.sent_at).not.toBeNull();
+    const r3 = await call("reminder_create", { invoice_id: fin.id });
+    expect(r3.level).toBe(3);
+    expect((await failure(call("reminder_create", { invoice_id: fin.id }))).code).toBe("invalid");
+    await remove("reminder", r3.id);
+
+    // Storno cancels finalized invoice and updates both statuses
+    const storno = await call("invoice_cancel", { id: fin.id, reason: "Irrtum" });
+    expect([storno.status, storno.amount, storno.net, storno.vat, storno.cancels_id, storno.cancel_reason]).toEqual(["storno", "-120.00", "-100.00", "-20.00", fin.id, "Irrtum"]);
+    const origAfter = await get("invoice", fin.id);
+    expect([origAfter.status, origAfter.cancelled_by, origAfter.is_open]).toEqual(["storniert", storno.id, false]);
+    expect((await failure(call("invoice_cancel", { id: fin.id }))).code).toBe("already_cancelled");
+
+    // Leistungsnachweis PDF + export
+    const stmt = await call("client_statement_pdf", { client_id: c.id, insurer: true });
+    expect(stmt.count).toBe(1);
+    expect(stmt.filename).toContain("Leistungsnachweis-Kasse-");
+    expect((await call("client_statement_export", { client_id: c.id })).count).toBe(1);
+  });
+
+  it("handles bookings, recurring tombstones, trips + Taggeld, summary, VAT Ist/Soll, and bank paste", async () => {
+    const cats = await list("booking_category");
+    expect(cats.length).toBe(7);
+    const rates = await list("mileage_rate");
+    expect(rates.length).toBe(2);
+
+    const cat = await save("booking_category", { name: "Software" });
+    const booking = await save("booking", { kind: "A", date: "2026-04-05", amount: "120.00", text: "Hosting Rechnung", category_id: cat.id, vat_rate: 200 });
+    expect([booking.net, booking.vat, booking.category_name]).toEqual(["100.00", "20.00", "Software"]);
+    expect((await failure(remove("booking_category", cat.id))).code).toBe("in_use");
+
+    const nextNum = await call("finance_next_income_number", { year: 2026 });
+    const inc = await save("booking", { kind: "E", date: "2026-04-10", amount: "240.00", text: "Supervision Gruppe", vat_rate: 200, number: nextNum.number });
+    expect(inc.number).toBe(nextNum.number);
+    expect((await call("finance_next_income_number", { year: 2026 })).number).toBe(nextNum.number + 1);
+
+    // Recurring bookings respect tombstones
+    const rec = await save("recurring_booking", { kind: "A", amount: "50.00", text: "Internet", interval: "M", start: "2026-01-15", end: "2026-03-15", category_id: cat.id });
+    expect(rec.next_due).toBe("2026-01-15");
+    expect((await call("finance_book_recurring", { until: "2026-03-20" })).created).toBe(3);
+    expect((await call("finance_book_recurring", { until: "2026-03-20" })).created).toBe(0);
+    const booked = (await list("booking")).filter((b) => b.recurring_id === rec.id);
+    expect(booked).toHaveLength(3);
+    await remove("booking", booked[0].id);
+    expect((await call("finance_book_recurring", { until: "2026-03-20" })).created).toBe(0);
+
+    // Trips & Austrian Taggeld
+    const trip = await save("trip", { date: "2026-04-12", start_time: "08:00", end_time: "14:30", origin: "Wien", destination: "Linz", purpose: "Kongress", km: 3700 });
+    expect([trip.rate, trip.km_money, trip.hours, trip.per_diem]).toEqual(["0.50", "185.00", 6.5, "17.50"]);
+
+    const summary = await call("finance_summary", { year: 2026 });
+    expect(summary.year).toBe(2026);
+    expect(summary.months).toHaveLength(12);
+    expect(summary.trips.count).toBeGreaterThanOrEqual(1);
+    const vatIst = await call("finance_vat", { year: 2026, by_payment: true });
+    const vatSoll = await call("finance_vat", { year: 2026, by_payment: false });
+    expect([vatIst.quarters.length, vatSoll.by_payment]).toEqual([4, false]);
+    const tripsPdf = await call("finance_trips_pdf", { year: 2026 });
+    expect(tripsPdf.filename).toBe("Fahrtenbuch-2026.pdf");
+    await call("finance_trips_export", { year: 2026 });
+    await call("finance_export_xlsx", { year: 2026 });
+
+    // Bank paste preview & import
+    const paste = "Datum;Text;Betrag\n06.04.2026;Hosting Rechnung;-120,00\n07.04.2026;A1 Telekom;-39,90\n05.04.2026;Hosting Rechnung;-120,00\n";
+    const preview = await call("finance_bank_preview", { text: paste });
+    expect(preview.rows).toHaveLength(3);
+    expect(preview.rows[0].category_id).toBe(cat.id);
+    expect(preview.rows[2].duplicate).toBe(true);
+    expect(preview.rows[2].checked).toBe(false);
+    const imp = await call("finance_bank_import", { rows: [{ kind: "A", date: "2026-04-07", amount: "39.90", text: "A1 Telekom", category_id: cat.id }] });
+    expect(imp.imported).toBe(1);
+  });
+});
+
+describe("0.5.0 Stage 2B reports, status, applications, waitlist, groups & chronology (mock)", () => {
+  beforeEach(setup);
+
+  it("seeds defaults, validates report templates, prefills safely, finalizes reports & composes status", async () => {
+    expect((await list("report_template")).length).toBe(6);
+    expect((await list("status_category")).length).toBe(14);
+    expect((await list("test_catalog_entry")).length).toBe(38);
+
+    // Reject unknown var & clinical var in ZB
+    expect((await failure(save("report_template", { kind: "BR", name: "Bad", body: "${unbekannt}" }))).code).toBe("invalid");
+    expect((await failure(save("report_template", { kind: "ZB", name: "BadZB", body: "Diagnose ${diagnosen}" }))).code).toBe("invalid");
+
+    // Two-pass injection-safe prefill + ZB single-appointment time auto-fill
+    const c = await save("client", { first_name: "${svnr}", last_name: "Muster", gender: "F", svnr: "9999", birth_date: "1990-01-01", insurer: "ÖGK", diagnosis: "F32.1" });
+    await save("appointment", { client_id: c.id, date: "2026-05-04", start_time: "10:00", minutes: 50, status: "planned" });
+    const zb = await call("report_prefill", { client_id: c.id, kind: "ZB", day: "2026-05-04" });
+    expect(zb.body).toContain("10:00");
+    expect(zb.body).toContain("10:50");
+    const bf = await call("report_prefill", { client_id: c.id, kind: "BF" });
+    expect(bf.body).toContain("${svnr}");
+    expect(bf.body).toContain("Frau Muster");
+
+    // Report draft -> finalize lock + PDF
+    const rep = await save("report", { client_id: c.id, kind: "BF", title: "Befund", date: "2026-05-04", body: bf.body });
+    expect(rep.locked).toBe(false);
+    const fin = await call("report_finalize", { id: rep.id });
+    expect([fin.locked, fin.has_pdf]).toEqual([true, true]);
+    expect((await failure(save("report", { title: "Neu" }, rep.id))).code).toBe("finalized");
+    expect((await failure(remove("report", rep.id))).code).toBe("finalized");
+    expect((await call("report_pdf", { id: rep.id })).filename).toContain(".pdf");
+    await call("report_export", { id: rep.id });
+
+    // Status compose & auto-compose on save
+    const composed = await call("status_compose", { selections: { Bewusstsein: ["wach und bewusstseinsklar"], Suizidalität: ["absprachefähig"] } });
+    expect(composed.text).toBe("Bewusstsein: wach und bewusstseinsklar.\nSuizidalität: absprachefähig.");
+    const sf = await save("status_finding", { client_id: c.id, date: "2026-05-04", selections: { Bewusstsein: ["wach und bewusstseinsklar"] } });
+    expect(sf.text).toBe("Bewusstsein: wach und bewusstseinsklar.");
+
+    // Test result + insurer application + auto-synced quota + reminders + insurer form
+    await save("test_result", { client_id: c.id, name: "PHQ-9", date: "2026-05-04", scores: "Summe: 12" });
+    expect((await failure(save("insurance_application", { client_id: c.id, insurer: "OEGK", land: "" }))).code).toBe("invalid");
+    const app = await save("insurance_application", {
+      client_id: c.id, insurer: "OEGK", land: "W", kind: "E", requested: 20,
+      submitted_on: "2026-05-01", approved_on: "2026-05-05", approved_sessions: 20, approved_from: "2026-05-05", approved_until: "2026-05-20",
+    });
+    expect([app.status, app.insurer_label]).toEqual(["bewilligt", "ÖGK Wien"]);
+    const cAfter = await get("client", c.id);
+    expect([cAfter.quota_approved, cAfter.quota_covered, cAfter.quota_left, cAfter.quota_over]).toEqual([20, 30, 30, 0]);
+    expect((await call("application_pdf", { id: app.id })).filename).toContain("Datenblatt-Erstantrag-");
+    await call("application_export", { id: app.id });
+    const rems = await call("reports_reminders", { today: "2026-05-15" });
+    expect(rems.items.some((r) => r.client_id === c.id && r.kind === "expiring")).toBe(true);
+
+    // Insurer form rejects non-PDF, accepts PDF
+    const txtBlob = await call("blob_put", { name: "x.txt", mime: "text/plain", data: btoa("hello"), purpose: "file" });
+    expect((await failure(save("insurer_form", { title: "Bad", file: txtBlob }))).code).toBe("invalid");
+    const pdfBlob = await call("blob_put", { name: "oegk.pdf", mime: "application/pdf", data: btoa("%PDF-1.4\n%%EOF"), purpose: "file" });
+    const form = await save("insurer_form", { title: "ÖGK Antrag", file: pdfBlob });
+    expect(form.file.name).toBe("oegk.pdf");
+  });
+
+  it("handles waitlist reorder/convert, groups, custom fields, no_show, chronology & notes text", async () => {
+    const w1 = await save("waitlist_entry", { first_name: "Anna", last_name: "Eins", phone: "0660 1" });
+    const w2 = await save("waitlist_entry", { first_name: "Berta", last_name: "Zwei", insurer: "SVS", note: "Abends" });
+    const reordered = await call("waitlist_reorder", { ids: [w2.id, w1.id] });
+    expect(reordered[0].id).toBe(w2.id);
+    const converted = await call("waitlist_convert", { id: w2.id });
+    expect([converted.first_name, converted.last_name, converted.insurer, converted.comment]).toEqual(["Berta", "Zwei", "SVS", "Abends"]);
+    expect((await list("waitlist_entry")).some((w) => w.id === w2.id)).toBe(false);
+
+    // Custom fields + group linked to session & appointment (with no_show) + client_event + chronology + notes text
+    const cf = await save("client_field", { label: "Zuweiser:in", multiline: false });
+    const c = await save("client", { custom_fields: { [cf.id]: "Dr. Hausarzt" } }, converted.id);
+    expect(c.custom_fields[cf.id]).toBe("Dr. Hausarzt");
+
+    const grp = await save("client_group", { name: "Familie Zwei", kind: "familie", member_ids: [c.id] });
+    expect([grp.kind_label, grp.member_names]).toEqual(["Familie", ["Berta Zwei"]]);
+    const [field] = await list("session_field");
+    const sess = await save("session", { client_id: c.id, date: "2026-06-01", minutes: 50, group_id: grp.id, entries: { [field.id]: { label: "", text: "<b>Wichtig</b>\n<li>Punkt 1</li>" } } });
+    expect(sess.group_name).toBe("Familie Zwei");
+    const ap = await save("appointment", { client_id: c.id, group_id: grp.id, date: "2026-06-08", start_time: "09:00", status: "no_show" });
+    expect([ap.status, ap.group_name]).toEqual(["no_show", "Familie Zwei"]);
+    const ev = await save("client_event", { client_id: c.id, date: "2026-06-05", kind: "telefonat", title: "Rückruf", note: "Termin verschoben" });
+    expect(ev.kind_label).toBe("Telefonat");
+
+    const chrono = await call("client_chronology", { client_id: c.id });
+    expect(chrono.items.map((i) => i.ref_type)).toEqual(["appointment", "client_event", "session"]);
+    const notesText = await call("client_notes_text", { client_id: c.id });
+    expect(notesText.text).toContain("Wichtig");
+    expect(notesText.text).toContain("• Punkt 1");
+    expect(notesText.text).not.toContain("<b>");
+
+    // client_destroy unlinks trips & groups and deletes finalized reports
+    const old = await save("client", { first_name: "Uralt", last_name: "Test" });
+    await save("session", { client_id: old.id, date: addDays(today(), -366 * 10) });
+    const oldGrp = await save("client_group", { name: "Altgruppe", kind: "gruppe", member_ids: [old.id, c.id] });
+    const oldTrip = await save("trip", { date: today(), origin: "A", destination: "B", purpose: "Hausbesuch", km: 100, client_id: old.id });
+    const oldRep = await save("report", { client_id: old.id, kind: "BR", title: "Alt", body: "Text" });
+    await call("report_finalize", { id: oldRep.id });
+    await call("client_destroy", { client_id: old.id, confirm: "VERNICHTEN" });
+    expect((await get("client_group", oldGrp.id)).member_ids).toEqual([c.id]);
+    expect((await get("trip", oldTrip.id)).client_id).toBeNull();
+    expect(await list("report", { client_id: old.id })).toHaveLength(0);
+  });
+
+  it("supports select2 session fields, kind fee override, non-sitting numbering, and backup_warn_days", async () => {
+    const sf = await save("session_field", { label: "Methode", field_type: "select", options: [" Systemisch ", "", "EMDR", "Systemisch"] });
+    expect([sf.field_type, sf.options]).toEqual(["select", ["Systemisch", "EMDR"]]);
+
+    const kinds = await list("session_kind");
+    const therapy = kinds.find((k) => k.key === "P")!;
+    const cancel = kinds.find((k) => k.key === "A")!;
+    const first = kinds.find((k) => k.key === "E")!;
+    const updatedFirst = await save("session_kind", { fee: "65,50" }, first.id);
+    expect(updatedFirst.fee).toBe("65.50");
+
+    const c = await save("client", { first_name: "Test", last_name: "Nummer", fee: "110.00" });
+    const s1 = await save("session", { client_id: c.id, date: "2026-11-01", kind_id: first.id });
+    const s2 = await save("session", { client_id: c.id, date: "2026-11-02", kind_id: cancel.id });
+    const s3 = await save("session", { client_id: c.id, date: "2026-11-03", kind_id: therapy.id });
+    expect([s1.nr, s1.kind_key]).toEqual([1, "E"]);
+    expect([s2.nr, s2.total_nr, s2.kind_key]).toEqual([null, null, "A"]);
+    expect([s3.nr, s3.kind_key]).toEqual([2, "P"]);
+
+    const defs = await call("invoice_defaults", { client_id: c.id, session_id: s1.id });
+    expect(defs.amount).toBe("65.50");
+
+    await save("practice", { backup_warn_days: 0 });
+    expect(await call("backup_status", {})).toMatchObject({ due: false, warn_days: 0 });
+    await save("practice", { backup_warn_days: 14 });
+    expect(await call("backup_status", {})).toMatchObject({ due: true, warn_days: 14 });
+  });
+});

@@ -7,7 +7,10 @@ use serde_json::{json, Map, Value};
 
 use super::practice::{load_practice, Practice};
 use super::settings::{self, MailTemplate};
-use super::{load, looks_like_email, new_id, out, patched, store_diff, Ctx, CLIENT, INVOICE, SESSION};
+use super::{
+    load, looks_like_email, new_id, out, patched, store_diff, Ctx, APPOINTMENT, APPROVED_QUOTA, CLIENT, CLIENT_EVENT, INSURANCE_APPLICATION,
+    INVOICE, REPORT, SESSION, STATUS_FINDING, TEST_RESULT,
+};
 use crate::error::{fail, invalid, not_found, Result};
 use crate::texts::{fill, PASSWORD_ALPHABET};
 use crate::util::{is_date, now_iso, random, sort_key, Money, Units};
@@ -58,6 +61,8 @@ pub(crate) struct Client {
     /// Personal video room id (meet.easyprax.at v2) and its ISO expiry; managed via `video_client_*`.
     pub(crate) meet_room: String,
     pub(crate) meet_expires: Option<String>,
+    /// Values of practice-defined custom fields (`client_field.id -> text`).
+    pub(crate) custom_fields: BTreeMap<String, String>,
     pub(crate) created_at: String,
 }
 
@@ -169,7 +174,7 @@ pub(crate) fn derived_kuerzel(first: &str, last: &str) -> String {
 }
 
 pub(crate) fn load_client(ctx: &Ctx, id: &str) -> Result<Client> {
-    Client::from_fields(ctx.store.get(CLIENT, id)?.ok_or_else(|| not_found("Diese Akte gibt es nicht (mehr)."))?)
+    Client::from_fields(ctx.store.get(CLIENT, id)?.ok_or_else(|| not_found("Diese Person gibt es nicht (mehr)."))?)
 }
 
 fn random_chars(n: usize) -> Result<String> {
@@ -295,6 +300,8 @@ pub(crate) struct ClientView {
     last_invoices: BTreeMap<String, String>,
     /// normalised short code → how many clients have it
     shorts: BTreeMap<String, u32>,
+    /// client id → total approved insurer quota sessions
+    quotas: BTreeMap<String, u32>,
 }
 
 impl ClientView {
@@ -370,7 +377,8 @@ impl ClientView {
             let c: Client = load(f)?;
             *shorts.entry(crate::import::norm(&c.short())).or_insert(0) += 1;
         }
-        Ok(Self { practice, templates: settings::templates(ctx)?, session_counts, sittings, first_sessions, last_dates, last_invoices, shorts })
+        let quotas = super::reports::quotas_by_client(ctx)?;
+        Ok(Self { practice, templates: settings::templates(ctx)?, session_counts, sittings, first_sessions, last_dates, last_invoices, shorts, quotas })
     }
 
     pub(crate) fn out(&self, ctx: &Ctx, id: &str, client: &Client) -> Result<Map<String, Value>> {
@@ -388,10 +396,22 @@ impl ClientView {
         map.insert("svnr_full".into(), json!(client.svnr_full()));
         map.insert("unit_fee".into(), json!(client.unit_fee(&self.practice)));
         map.insert("salutation_text".into(), json!(client.anrede(settings::template_for(&self.templates, own_template))));
-        map.insert("session_count".into(), json!(self.session_counts.get(id).copied().unwrap_or(0)));
+        let session_count = self.session_counts.get(id).copied().unwrap_or(0);
+        map.insert("session_count".into(), json!(session_count));
         let (sitting_count, unit_total) = self.sittings.get(id).copied().unwrap_or((0, Units(0)));
         map.insert("sitting_count".into(), json!(sitting_count));
         map.insert("unit_total".into(), json!(unit_total));
+        let quota_approved = self.quotas.get(id).copied().unwrap_or(0);
+        let (quota_covered, quota_left, quota_over) = if quota_approved > 0 {
+            let covered = self.practice.free_sessions.saturating_add(quota_approved);
+            (Some(covered), Some(covered.saturating_sub(session_count)), session_count.saturating_sub(covered))
+        } else {
+            (None, None, 0)
+        };
+        map.insert("quota_approved".into(), json!(quota_approved));
+        map.insert("quota_covered".into(), json!(quota_covered));
+        map.insert("quota_left".into(), json!(quota_left));
+        map.insert("quota_over".into(), json!(quota_over));
         map.insert("start".into(), json!(self.start(id, client)));
         map.insert("last_date".into(), json!(self.last_dates.get(id)));
         map.insert("retention_over".into(), json!(self.retention_over(id)));
@@ -442,7 +462,7 @@ pub(crate) fn list(ctx: &Ctx, filter: &str) -> Result<Vec<Map<String, Value>>> {
 
 pub(crate) fn save(ctx: &Ctx, id: Option<&str>, patch: &Map<String, Value>) -> Result<Map<String, Value>> {
     let stored = match id {
-        Some(id) => Some(ctx.store.get(CLIENT, id)?.ok_or_else(|| not_found("Diese Akte gibt es nicht (mehr)."))?),
+        Some(id) => Some(ctx.store.get(CLIENT, id)?.ok_or_else(|| not_found("Diese Person gibt es nicht (mehr)."))?),
         None => None,
     };
     let mut base: Client = match &stored {
@@ -452,7 +472,37 @@ pub(crate) fn save(ctx: &Ctx, id: Option<&str>, patch: &Map<String, Value>) -> R
     // An old end date becomes the checkbox (the update of 2026-12-07); the date itself goes.
     base.closed = base.is_closed();
     base.ended_on = None;
-    let mut c: Client = patched(&base, patch, &["created_at", "ended_on", "files", "medical_files", "meet_room", "meet_expires"])?;
+    let mut c: Client = patched(&base, patch, &["created_at", "ended_on", "files", "medical_files", "meet_room", "meet_expires", "custom_fields"])?;
+    if let Some(wanted) = patch.get("custom_fields") {
+        match wanted {
+            Value::Null => c.custom_fields.clear(),
+            Value::Object(obj) => {
+                if obj.len() > 200 {
+                    return invalid("Eigene Felder: höchstens 200 Einträge.");
+                }
+                let mut next = BTreeMap::new();
+                for (k, v) in obj {
+                    let key = k.trim().to_string();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let val = match v {
+                        Value::Null => String::new(),
+                        Value::String(s) => s.replace("\r\n", "\n").trim_end().to_string(),
+                        _ => return invalid("Eigene Felder: bitte nur Text angeben."),
+                    };
+                    if val.chars().count() > 10_000 {
+                        return invalid("Eigene Felder: höchstens 10000 Zeichen pro Feld.");
+                    }
+                    if !val.trim().is_empty() {
+                        next.insert(key, val);
+                    }
+                }
+                c.custom_fields = next;
+            }
+            _ => return invalid("Ungültige Angabe bei eigenen Feldern."),
+        }
+    }
     if let Some(wanted) = patch.get("files") {
         c.files = super::files_in(ctx, &base.files, wanted)?;
     }
@@ -523,12 +573,32 @@ pub(crate) fn remove(ctx: &Ctx, id: &str) -> Result<()> {
         let count = if invoices == 1 { "eine Rechnung".to_string() } else { format!("{invoices} Rechnungen") };
         return fail(
             "has_invoices",
-            format!("Zu dieser Akte gibt es {count}: Sie lässt sich wegen der Aufbewahrungspflicht nicht löschen. Die Akte stattdessen abschließen (Häkchen „Abgeschlossen“ beim Bearbeiten)."),
+            format!("Zu dieser Person gibt es {count}: Sie lässt sich wegen der Aufbewahrungspflicht nicht löschen. Stattdessen als abgeschlossen markieren (Häkchen „Abgeschlossen“ beim Bearbeiten)."),
         );
+    }
+    let reports = ctx.store.list_of_client(REPORT, id)?;
+    let final_reports = reports.iter().filter(|(_, f)| f.get("finalized_at").is_some_and(|v| !v.is_null())).count();
+    if final_reports > 0 {
+        return fail(
+            "has_reports",
+            "Zu dieser Person gibt es abgeschlossene Dokumente: Sie lässt sich nicht löschen. Stattdessen als abgeschlossen markieren (Häkchen „Abgeschlossen“ beim Bearbeiten).",
+        );
+    }
+    for (rid, _) in reports {
+        ctx.store.delete(REPORT, &rid)?;
     }
     for (session, _) in ctx.store.list_of_client(SESSION, id)? {
         ctx.store.delete(SESSION, &session)?;
     }
+    for (appointment, _) in ctx.store.list_of_client(APPOINTMENT, id)? {
+        ctx.store.delete(APPOINTMENT, &appointment)?;
+    }
+    for rtype in [STATUS_FINDING, TEST_RESULT, INSURANCE_APPLICATION, APPROVED_QUOTA, CLIENT_EVENT] {
+        for (oid, _) in ctx.store.list_of_client(rtype, id)? {
+            ctx.store.delete(rtype, &oid)?;
+        }
+    }
+    super::roadmap::remove_client_from_groups(ctx, id)?;
     ctx.store.delete(CLIENT, id)
 }
 

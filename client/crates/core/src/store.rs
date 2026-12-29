@@ -35,6 +35,7 @@ use crate::error::{internal, Result};
 use crate::util::now_ms;
 
 pub(crate) const INVOICE: &str = "invoice";
+pub(crate) const REPORT: &str = "report";
 
 /// What may still change on a final invoice: payment and mail status. Everything else, the stored PDF
 /// included, is fixed by the finalising change.
@@ -44,14 +45,25 @@ pub(crate) const FINAL_OPEN_FIELDS: [&str; 4] = ["paid_on", "last_paid_on", "sen
 pub(crate) const REVISION_FIXED: [&str; 7] = ["number", "finalized_at", "client_id", "created_at", "sent_pdf", "revision", "versions"];
 
 /// What stays of an anonymised invoice: the accounting data, and what the fold decides by.
-const ANONYMOUS_FIELDS: [&str; 17] = [
+const ANONYMOUS_FIELDS: [&str; 20] = [
     "number", "date", "kind", "units", "amount", "payment_method", "due_on", "paid_on", "last_paid_on", "finalized_at", "sent_at", "sent_pdf",
-    "created_at", "service", "edited_at", "reimport", "revision",
+    "created_at", "service", "edited_at", "reimport", "revision", "vat_rate", "cancels_id", "cancel_reason",
 ];
 
 const CLIENT: &str = "client";
 /// Record types that go with their client (`client_id`; it never changes in them).
-const OWNED: [&str; 3] = ["session", "mail_log", "appointment"];
+const OWNED: [&str; 10] = [
+    "session",
+    "mail_log",
+    "appointment",
+    "reminder",
+    "report",
+    "status_finding",
+    "test_result",
+    "insurance_application",
+    "approved_quota",
+    "client_event",
+];
 
 /// Schema of ordinary changes (what every app version since 0.1.0 understands).
 const PLAIN_SCHEMA: u32 = 1;
@@ -161,6 +173,33 @@ fn fold_invoice(changes: &mut [Change]) -> (Fields, BTreeMap<String, String>, Op
         // A draft of a destroyed client is gone; if its finalisation turns up after all, the (anonymous) invoice stays.
         if final_hlc.is_none() {
             deleted = deleted.or_else(|| changes.last().map(|c| c.hlc));
+        }
+    }
+    (fields, hlcs, deleted)
+}
+
+/// The state of a report from all its changes (any order in, same state out).
+/// Once any change sets `finalized_at`, later edits and non-destroy deletes are ignored.
+fn fold_report(changes: &mut [Change]) -> (Fields, BTreeMap<String, String>, Option<Hlc>) {
+    changes.sort_by_key(|c| c.hlc);
+    let final_hlc = changes.iter().find(|c| has_value(c, "finalized_at")).map(|c| c.hlc);
+    let mut fields = Fields::new();
+    let mut hlcs = BTreeMap::new();
+    let mut deleted = None;
+    for change in changes.iter() {
+        let after_final = final_hlc.is_some_and(|f| change.hlc > f);
+        match change.op {
+            Op::Upsert => {
+                if after_final {
+                    continue;
+                }
+                for (name, value) in &change.fields {
+                    fields.insert(name.clone(), value.clone());
+                    hlcs.insert(name.clone(), change.hlc.to_string());
+                }
+            }
+            Op::Delete if final_hlc.is_none() => deleted = Some(change.hlc),
+            Op::Delete => {}
         }
     }
     (fields, hlcs, deleted)
@@ -299,6 +338,13 @@ impl<'a> Store<'a> {
         self.commit_local(&change)
     }
 
+    /// Irreversibly destroys a report (even if finalized), wiping its history and PDF blob (used by retention & wipe).
+    pub(crate) fn destroy_report(&self, id: &str) -> Result<()> {
+        let fields = BTreeMap::from([("destroyed".to_string(), Value::Bool(true))]);
+        let change = Change { record_type: REPORT.into(), record_id: record_id(id)?, op: Op::Delete, fields, hlc: self.next_hlc()?, schema: REVISION_SCHEMA };
+        self.commit_local(&change)
+    }
+
     /// The one way a local write happens: apply the change and queue it for the server.
     pub(crate) fn commit_local(&self, change: &Change) -> Result<()> {
         self.apply(change)?;
@@ -334,6 +380,9 @@ impl<'a> Store<'a> {
         let id = change.record_id.to_string();
         if change.record_type == INVOICE {
             return self.refold_invoice(&id, Some(change), false);
+        }
+        if change.record_type == REPORT {
+            return self.refold_report(&id, Some(change), false, None);
         }
 
         let current = self
@@ -384,7 +433,7 @@ impl<'a> Store<'a> {
     /// Recomputes an invoice from its history, with `change` added. `anonymize` (or a mark in the history, or a
     /// destroyed client) replaces every change by its redacted form, so nothing personal stays in the database.
     fn refold_invoice(&self, id: &str, change: Option<&Change>, anonymize: bool) -> Result<()> {
-        let mut changes = self.history(id)?;
+        let mut changes = self.history(INVOICE, id)?;
         let added = change.filter(|new| changes.iter().all(|c| c.hlc != new.hlc));
         changes.extend(added.cloned());
         let (mut fields, mut hlcs, mut deleted) = fold_invoice(&mut changes);
@@ -394,7 +443,7 @@ impl<'a> Store<'a> {
             changes = full.iter().map(redact).collect();
             self.conn.execute("DELETE FROM history WHERE type = ?1 AND id = ?2", params![INVOICE, id])?;
             for c in &changes {
-                self.add_history(id, c)?;
+                self.add_history(INVOICE, id, c)?;
             }
             (fields, hlcs, deleted) = fold_invoice(&mut changes);
             self.put(INVOICE, id, &fields, &hlcs, deleted)?;
@@ -402,25 +451,62 @@ impl<'a> Store<'a> {
             return meta_set(self.conn, ERASED, "1");
         }
         if let Some(new) = added {
-            self.add_history(id, new)?;
+            self.add_history(INVOICE, id, new)?;
             self.note_blobs(new)?;
         }
         self.put(INVOICE, id, &fields, &hlcs, deleted)
     }
 
-    fn history(&self, id: &str) -> Result<Vec<Change>> {
+    /// Recomputes a report from its history, locking it once finalized unless explicitly destroyed or its client was destroyed.
+    fn refold_report(&self, id: &str, change: Option<&Change>, destroy: bool, destroy_hlc: Option<Hlc>) -> Result<()> {
+        let already_destroyed: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT deleted_hlc FROM records WHERE type = ?1 AND id = ?2 AND deleted_hlc IS NOT NULL AND json_extract(fields, '$.destroyed') = 1",
+                params![REPORT, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut changes = self.history(REPORT, id)?;
+        let added = change.filter(|new| changes.iter().all(|c| c.hlc != new.hlc));
+        changes.extend(added.cloned());
+        let (fields, hlcs, deleted) = fold_report(&mut changes);
+        let marked_destroyed = changes.iter().any(|c| c.op == Op::Delete && marked(c, "destroyed"));
+        let gone = already_destroyed.is_some()
+            || destroy
+            || marked_destroyed
+            || self.client_destroyed(fields.get("client_id").and_then(Value::as_str))?;
+        if gone {
+            let prev_hlc = already_destroyed.as_deref().map(parse_hlc).transpose()?;
+            let hlc = destroy_hlc
+                .or(prev_hlc)
+                .or_else(|| changes.iter().map(|c| c.hlc).max())
+                .ok_or_else(|| internal("report destroy hlc"))?;
+            self.conn.execute("DELETE FROM history WHERE type = ?1 AND id = ?2", params![REPORT, id])?;
+            self.erase(REPORT, id, &fields, hlc, true)?;
+            self.forget_blobs(changes.iter().flat_map(|c| c.fields.values()))?;
+            return Ok(());
+        }
+        if let Some(new) = added {
+            self.add_history(REPORT, id, new)?;
+            self.note_blobs(new)?;
+        }
+        self.put(REPORT, id, &fields, &hlcs, deleted)
+    }
+
+    fn history(&self, rtype: &str, id: &str) -> Result<Vec<Change>> {
         let mut stmt = self.conn.prepare_cached("SELECT change FROM history WHERE type = ?1 AND id = ?2")?;
         let mut changes = Vec::new();
-        for row in stmt.query_map(params![INVOICE, id], |r| r.get::<_, String>(0))? {
+        for row in stmt.query_map(params![rtype, id], |r| r.get::<_, String>(0))? {
             changes.push(serde_json::from_str::<Change>(&row?)?);
         }
         Ok(changes)
     }
 
-    fn add_history(&self, id: &str, change: &Change) -> Result<()> {
+    fn add_history(&self, rtype: &str, id: &str, change: &Change) -> Result<()> {
         self.conn.execute(
             "INSERT INTO history (type, id, hlc, change) VALUES (?1, ?2, ?3, ?4)",
-            params![INVOICE, id, change.hlc.to_string(), serde_json::to_string(change)?],
+            params![rtype, id, change.hlc.to_string(), serde_json::to_string(change)?],
         )?;
         Ok(())
     }
@@ -453,18 +539,29 @@ impl<'a> Store<'a> {
             Ok(rows)
         };
         for rtype in OWNED {
+            if rtype == REPORT {
+                continue;
+            }
             for id in ids(rtype)? {
                 let fields = self.get(rtype, &id)?.unwrap_or_default();
                 self.erase(rtype, &id, &fields, hlc, false)?;
             }
         }
+        let mut reports = ids(REPORT)?;
         let mut invoices = ids(INVOICE)?;
         // A sealed envelope goes out as it is: the other devices will anonymise what it says about this client, so
         // this one does too, even if the draft has moved to another client since.
         for change in self.sealed_changes()?.into_iter().flat_map(|(_, changes)| changes) {
-            if change.record_type == INVOICE && change.fields.get("client_id").and_then(Value::as_str) == Some(client_id) {
-                invoices.push(change.record_id.to_string());
+            if change.fields.get("client_id").and_then(Value::as_str) == Some(client_id) {
+                if change.record_type == INVOICE {
+                    invoices.push(change.record_id.to_string());
+                } else if change.record_type == REPORT {
+                    reports.push(change.record_id.to_string());
+                }
             }
+        }
+        for id in reports {
+            self.refold_report(&id, None, true, Some(hlc))?;
         }
         for id in invoices {
             self.refold_invoice(&id, None, true)?;
@@ -564,16 +661,11 @@ impl<'a> Store<'a> {
 
     /// Remembers the key of every blob a change refers to, so the blob can be fetched when it is wanted.
     fn note_blobs(&self, change: &Change) -> Result<()> {
-        // A field is one reference (logo, PDF) or a list of them (attached files).
-        let refs = change.fields.values().flat_map(|v| match v {
-            Value::Array(items) => items.iter().collect::<Vec<_>>(),
-            other => vec![other],
-        });
-        for value in refs {
-            let Some(object) = value.as_object() else { continue };
-            let (Some(id), Some(_), Some(_)) = (object.get("id").and_then(Value::as_str), object.get("key"), object.get("size")) else {
-                continue;
-            };
+        let mut refs = Vec::new();
+        for value in change.fields.values() {
+            blob_refs(value, &mut refs);
+        }
+        for (id, value) in refs {
             self.conn.execute(
                 "INSERT OR IGNORE INTO blobs (id, key, file, uploaded) VALUES (?1, ?2, NULL, 1)",
                 params![id, serde_json::to_string(value)?],
@@ -1145,5 +1237,34 @@ mod tests {
         meta_set(&conn, "clock", &wild.to_string()).unwrap();
         assert_eq!(store.next_hlc().unwrap_err().code, "clock_wrong");
         assert_eq!(store.write("client", &id, BTreeMap::from([("city".to_string(), json!("Graz"))])).unwrap_err().code, "clock_wrong");
+    }
+
+    #[test]
+    fn final_reports_lock_against_edits_and_plain_deletes_but_yield_to_destroy() {
+        let (a, b) = (DeviceId::new(), DeviceId::new());
+        let (rep, destroyed_rep) = (RecordId::new(), RecordId::new());
+        let mark_destroy = |id, at| Change {
+            record_type: REPORT.into(),
+            record_id: id,
+            op: Op::Delete,
+            fields: BTreeMap::from([("destroyed".to_string(), Value::Bool(true))]),
+            hlc: at,
+            schema: REVISION_SCHEMA,
+        };
+        let changes = vec![
+            up(REPORT, rep, hlc(10, a), json!({"client_id": "c1", "title": "Entwurf", "body": "Alt", "finalized_at": null})),
+            up(REPORT, rep, hlc(20, a), json!({"client_id": "c1", "title": "Befund", "body": "Final", "finalized_at": "2026-06-01T10:00:00Z", "pdf": pdf("rep-p1")})),
+            up(REPORT, rep, hlc(30, b), json!({"title": "Manipuliert", "body": "Geändert"})),
+            del(REPORT, rep, hlc(40, b)),
+            up(REPORT, destroyed_rep, hlc(10, a), json!({"client_id": "c1", "title": "Alt", "body": "Geheim", "finalized_at": "2026-06-01T10:00:00Z", "pdf": pdf("rep-p2")})),
+            mark_destroy(destroyed_rep, hlc(50, a)),
+            up(REPORT, destroyed_rep, hlc(60, b), json!({"body": "Spät"})),
+        ];
+        let state = settled(&changes);
+        let find = |id: RecordId| state.iter().find(|r| r.1 == id.to_string()).unwrap();
+        assert!(!find(rep).3, "finalized report survives plain delete");
+        assert_eq!(find(rep).2["title"], "Befund");
+        assert_eq!(find(rep).2["body"], "Final");
+        assert!(find(destroyed_rep).3, "destroyed report stays erased regardless of order");
     }
 }

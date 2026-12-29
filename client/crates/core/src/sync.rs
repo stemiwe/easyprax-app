@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use easyprax_proto::api::{ChallengeRequest, ErrorCode, LoginRequest, LoginResponse, MeetKey, PullQuery, PullResponse, PushRequest, MAX_PUSH_BATCHES, UPDATE_NEEDED};
-use easyprax_proto::change::split_into_batches;
+use easyprax_proto::change::{seen_overhead, split_into_batches_with_overhead};
 use easyprax_proto::registry::FoundingPin;
 use easyprax_proto::{auth, envelope, sha256_bytes, wrap, BlobId, Change, DeviceId, DevicePublic, Envelope, KeyRing, PracticeId, Registry};
 use rusqlite::{params, OptionalExtension};
@@ -84,6 +84,10 @@ impl From<TransportError> for SyncFail {
             TransportError::Cancelled => SyncFail::Locked,
             TransportError::Server(body) => match body.code {
                 ErrorCode::RateLimited | ErrorCode::Internal => SyncFail::Offline,
+                ErrorCode::Quota => SyncFail::Fatal("Der Speicher des Sync-Servers ist voll. Bitte den Betreiber kontaktieren.".into()),
+                ErrorCode::Forbidden if body.message == "practice suspended" => {
+                    SyncFail::Fatal("Die Praxis ist auf dem Sync-Server vorübergehend gesperrt (nur Lesezugriff).".into())
+                }
                 ErrorCode::Forbidden => SyncFail::Fatal("Der Sync-Server lehnt dieses Gerät ab. Es wurde vermutlich aus der Praxis entfernt.".into()),
                 _ if body.message == UPDATE_NEEDED => SyncFail::Fatal(body.message),
                 _ => SyncFail::Fatal(format!("Der Sync-Server hat die Synchronisierung abgelehnt ({:?}: {}).", body.code, body.message)),
@@ -207,6 +211,59 @@ fn reconcile_own(ctx: &Ctx, device_seq: u64, pulled: &Envelope) -> Result<(), Co
     if meta_u64(conn, "device_seq")? < device_seq {
         meta_set(conn, "device_seq", &device_seq.to_string())?;
     }
+    Ok(())
+}
+
+/// Finishes a snapshot-based reset: re-applies local unpushed changes on top of the snapshot,
+/// drops `uploaded = 1` blob rows no longer referenced by any live/pending data, and clears `snapshot_sync`.
+fn finish_snapshot_sync(ctx: &Ctx) -> Result<(), CoreError> {
+    let conn = ctx.conn();
+    let sealed_payloads: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT payload FROM sealed WHERE base_seq IS NULL AND payload IS NOT NULL ORDER BY device_seq")?;
+        let rows = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    for payload in sealed_payloads {
+        let changes: Vec<Change> = serde_json::from_str(&payload)?;
+        for change in &changes {
+            ctx.store.apply(change)?;
+        }
+    }
+    let outbox_rows: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT change FROM outbox ORDER BY n")?;
+        let rows = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    for text in outbox_rows {
+        let change: Change = serde_json::from_str(&text)?;
+        ctx.store.apply(&change)?;
+    }
+
+    let mut live_blobs = std::collections::BTreeSet::new();
+    for sql in [
+        "SELECT fields FROM records WHERE deleted_hlc IS NULL",
+        "SELECT change FROM outbox",
+        "SELECT payload FROM sealed WHERE payload IS NOT NULL",
+    ] {
+        let mut stmt = conn.prepare(sql)?;
+        for text in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            let value: Value = serde_json::from_str(&text?)?;
+            let mut refs = Vec::new();
+            crate::store::blob_refs(&value, &mut refs);
+            live_blobs.extend(refs.into_iter().map(|(id, _)| id.to_string()));
+        }
+    }
+    let synced_blobs: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT id FROM blobs WHERE uploaded = 1")?;
+        let rows = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    for id in synced_blobs {
+        if !live_blobs.contains(&id) {
+            conn.execute("DELETE FROM blobs WHERE id = ?1", [&id])?;
+        }
+    }
+    meta_set(conn, "snapshot_sync", "0")?;
     Ok(())
 }
 
@@ -349,6 +406,9 @@ impl Core {
                 meta_set(ctx.conn(), "wrap_rk", &b64(wrap_rk))?;
             }
             if target_epoch > ring.current().epoch() {
+                let rotation_seq = registry.epoch_seq(target_epoch).ok_or_else(|| {
+                    SyncFail::Fatal("Die Geräteliste enthält keinen Eintrag für die neue Schlüsselepoche.".into())
+                })?;
                 let wrapped = answer
                     .wrapped_keys
                     .iter()
@@ -356,8 +416,12 @@ impl Core {
                     .ok_or_else(|| SyncFail::Fatal("Der Sync-Server hat den neuen Praxisschlüssel für dieses Gerät nicht geliefert.".into()))?;
                 let signer = registry
                     .device(wrapped.by)
-                    .filter(|d| d.role == easyprax_proto::Role::Admin)
-                    .ok_or_else(|| SyncFail::Fatal("Der neue Praxisschlüssel stammt von keinem Verwaltungsgerät.".into()))?;
+                    .filter(|d| {
+                        d.role == easyprax_proto::Role::Admin
+                            && d.added_seq <= rotation_seq
+                            && d.revoked_seq.is_none_or(|r| r > rotation_seq)
+                    })
+                    .ok_or_else(|| SyncFail::Fatal("Der neue Praxisschlüssel stammt von keinem damals aktiven Verwaltungsgerät.".into()))?;
                 let pk = wrap::unwrap_pk_for_device(wrapped, net.practice_id, ctx.keys, &signer.public).map_err(|e| {
                     SyncFail::Fatal(format!("Der neue Praxisschlüssel lässt sich nicht entschlüsseln ({e})."))
                 })?;
@@ -377,15 +441,131 @@ impl Core {
     }
 
     /// Applies one page of a pull, all of it or nothing: the server seq, the per-device counters and the
-    /// records move together. Returns the highest `seen` counters claimed by peer batches in this page.
-    fn apply_pulled(&self, net: &Net, response: &PullResponse, claimed: &mut BTreeMap<DeviceId, u64>) -> Result<(), SyncFail> {
+    /// records move together. Returns the updated `last_seq` and updates `claimed` with peer `seen` maps.
+    fn apply_pulled(&self, net: &Net, response: &PullResponse, claimed: &mut BTreeMap<DeviceId, u64>) -> Result<u64, SyncFail> {
         self.step(net, |ctx| {
             let registry = ctx.registry()?;
             let ring = load_keyring(ctx.conn())?;
             let own = net.device.device_id;
             let now = now_ms();
             let mut last = meta_u64(ctx.conn(), "last_seq")?;
+            let mut applying_snapshot = meta_get(ctx.conn(), "snapshot_sync")?.as_deref() == Some("1");
+            let mut reset_at = response.compacted_before.filter(|&cb| cb > last + 1);
+
+            if reset_at.is_some() && response.batches.is_empty() {
+                return Err(SyncFail::Fatal(
+                    "Der Sync-Server meldet eine Bereinigung, liefert aber keinen Snapshot. Es wird nicht weiter synchronisiert.".into(),
+                ));
+            }
+
             for item in &response.batches {
+                if let Some(cb) = reset_at.take() {
+                    if item.seq != cb {
+                        return Err(SyncFail::Fatal(format!(
+                            "Der Sync-Server hat beim Snapshot Änderungen ausgelassen (erwartet Nr. {cb}, erhalten Nr. {}). Es wird nicht weiter synchronisiert.",
+                            item.seq
+                        )));
+                    }
+                    let sender_id = item.envelope.device_id();
+                    let Some(sender) = registry.device(sender_id) else {
+                        return Err(SyncFail::Retry);
+                    };
+                    if sender.role != easyprax_proto::Role::Admin {
+                        return Err(SyncFail::Fatal(
+                            "Ein Snapshot vom Sync-Server stammt nicht von einem Verwaltungsgerät. Es wird nicht weiter synchronisiert.".into(),
+                        ));
+                    }
+                    if let Some(limit) = sender.revoked_last_seq {
+                        if item.envelope.device_seq() > limit {
+                            return Err(SyncFail::Fatal(
+                                "Der Sync-Server hat einen Snapshot eines bereits entfernten Geräts geliefert. Es wird nicht weiter synchronisiert.".into(),
+                            ));
+                        }
+                    }
+                    let batch = match envelope::open(&item.envelope, net.practice_id, &sender.public, &ring) {
+                        Ok(b) => b,
+                        Err(easyprax_proto::Error::UnknownEpoch(_)) => return Err(SyncFail::Retry),
+                        Err(e) => {
+                            return Err(SyncFail::Fatal(format!(
+                                "Der Snapshot vom Sync-Server lässt sich nicht prüfen oder entschlüsseln ({e}). Es wird nicht weiter synchronisiert."
+                            )));
+                        }
+                    };
+                    if !batch.snapshot {
+                        return Err(SyncFail::Fatal(
+                            "Der Sync-Server meldet eine Bereinigung, liefert aber keinen gültigen Snapshot. Es wird nicht weiter synchronisiert.".into(),
+                        ));
+                    }
+                    // Anti-rollback check: the snapshot must cover everything this device already saw.
+                    let local_seen = all_seen(ctx)?;
+                    for (dev, have) in &local_seen {
+                        let snap_has = if *dev == sender_id {
+                            item.envelope.device_seq().saturating_sub(1).max(batch.seen.get(dev).copied().unwrap_or(0))
+                        } else {
+                            batch.seen.get(dev).copied().unwrap_or(0)
+                        };
+                        if snap_has < *have {
+                            return Err(SyncFail::Fatal(
+                                "Der Sync-Server hat einen veralteten Snapshot geliefert. Es wird nicht weiter synchronisiert.".into(),
+                            ));
+                        }
+                    }
+
+                    // Atomically reset records/history/seen to the verified admin-signed snapshot.
+                    ctx.conn().execute("DELETE FROM records", []).map_err(CoreError::from)?;
+                    ctx.conn().execute("DELETE FROM history", []).map_err(CoreError::from)?;
+                    ctx.conn().execute("DELETE FROM unapplied", []).map_err(CoreError::from)?;
+                    ctx.conn().execute("DELETE FROM seen", []).map_err(CoreError::from)?;
+                    for (&dev, &seq) in &batch.seen {
+                        ctx.conn()
+                            .execute("INSERT INTO seen (device_id, device_seq) VALUES (?1, ?2)", params![dev.to_string(), seq as i64])
+                            .map_err(CoreError::from)?;
+                    }
+                    ctx.conn()
+                        .execute(
+                            "INSERT INTO seen (device_id, device_seq) VALUES (?1, ?2) ON CONFLICT (device_id) DO UPDATE SET device_seq = ?2",
+                            params![sender_id.to_string(), item.envelope.device_seq() as i64],
+                        )
+                        .map_err(CoreError::from)?;
+                    let own_seen = seen_seq(ctx, &own.to_string())?;
+                    if own_seen > 0 {
+                        ctx.conn().execute("DELETE FROM sealed WHERE device_seq <= ?1", [own_seen as i64]).map_err(CoreError::from)?;
+                        if meta_u64(ctx.conn(), "device_seq")? < own_seen {
+                            meta_set(ctx.conn(), "device_seq", &own_seen.to_string())?;
+                        }
+                    }
+                    if sender_id == own {
+                        reconcile_own(ctx, item.envelope.device_seq(), &item.envelope)?;
+                    }
+                    meta_set(ctx.conn(), crate::store::ERASED, "1")?;
+                    meta_set(ctx.conn(), "snapshot_sync", "1")?;
+                    applying_snapshot = true;
+
+                    for (&dev, &seq) in &batch.seen {
+                        let slot = claimed.entry(dev).or_insert(0);
+                        if seq > *slot {
+                            *slot = seq;
+                        }
+                    }
+                    for change in &batch.changes {
+                        if change.hlc.device_id != sender_id {
+                            return Err(SyncFail::Fatal(
+                                "Eine Änderung vom Sync-Server trägt eine andere Geräte-Kennung als der Absender. Es wird nicht weiter synchronisiert.".into(),
+                            ));
+                        }
+                        if sender_id != own && !clock_plausible(&change.hlc, now) {
+                            return Err(SyncFail::Fatal(format!(
+                                "Die Uhr des Geräts „{}“ geht falsch: Eine Änderung von dort trägt eine Zeit, die mehr als 24 Stunden in der Zukunft liegt. Es wird nicht synchronisiert. Bitte auf diesem und auf jenem Gerät Datum und Uhrzeit prüfen.",
+                                device_label(ctx, &sender_id.to_string())
+                            )));
+                        }
+                        ctx.store.observe(&change.hlc)?;
+                        ctx.store.apply(change)?;
+                    }
+                    last = item.seq;
+                    continue;
+                }
+
                 if item.seq != last + 1 {
                     return Err(SyncFail::Fatal(format!(
                         "Der Sync-Server hat Änderungen ausgelassen oder doppelt geliefert (erwartet Nr. {}, erhalten Nr. {}). Es wird nicht weiter synchronisiert.",
@@ -413,6 +593,11 @@ impl Core {
                         )));
                     }
                 };
+                if batch.snapshot && sender.role != easyprax_proto::Role::Admin {
+                    return Err(SyncFail::Fatal(
+                        "Ein Snapshot vom Sync-Server stammt nicht von einem Verwaltungsgerät. Es wird nicht weiter synchronisiert.".into(),
+                    ));
+                }
                 let seen = seen_seq(ctx, &sender_id.to_string())?;
                 if item.envelope.device_seq() != seen + 1 {
                     let what = if item.envelope.device_seq() <= seen { "wiederholt" } else { "ausgelassen" };
@@ -437,20 +622,35 @@ impl Core {
                         *slot = seq;
                     }
                 }
-                for change in &batch.changes {
-                    if change.hlc.device_id != own && !clock_plausible(&change.hlc, now) {
-                        return Err(SyncFail::Fatal(format!(
-                            "Die Uhr des Geräts „{}“ geht falsch: Eine Änderung von dort trägt eine Zeit, die mehr als 24 Stunden in der Zukunft liegt. Es wird nicht synchronisiert. Bitte auf diesem und auf jenem Gerät Datum und Uhrzeit prüfen.",
-                            device_label(ctx, &change.hlc.device_id.to_string())
-                        )));
+                if applying_snapshot && !batch.snapshot {
+                    finish_snapshot_sync(ctx)?;
+                    applying_snapshot = false;
+                }
+                // A caught-up device that did not skip history already holds the state the snapshot encodes.
+                if !batch.snapshot || applying_snapshot {
+                    for change in &batch.changes {
+                        if change.hlc.device_id != sender_id {
+                            return Err(SyncFail::Fatal(
+                                "Eine Änderung vom Sync-Server trägt eine andere Geräte-Kennung als der Absender. Es wird nicht weiter synchronisiert.".into(),
+                            ));
+                        }
+                        if sender_id != own && !clock_plausible(&change.hlc, now) {
+                            return Err(SyncFail::Fatal(format!(
+                                "Die Uhr des Geräts „{}“ geht falsch: Eine Änderung von dort trägt eine Zeit, die mehr als 24 Stunden in der Zukunft liegt. Es wird nicht synchronisiert. Bitte auf diesem und auf jenem Gerät Datum und Uhrzeit prüfen.",
+                                device_label(ctx, &sender_id.to_string())
+                            )));
+                        }
+                        ctx.store.observe(&change.hlc)?;
+                        ctx.store.apply(change)?;
                     }
-                    ctx.store.observe(&change.hlc)?;
-                    ctx.store.apply(change)?;
                 }
                 last = item.seq;
             }
+            if applying_snapshot && !response.has_more {
+                finish_snapshot_sync(ctx)?;
+            }
             meta_set(ctx.conn(), "last_seq", &last.to_string())?;
-            Ok(())
+            Ok(last)
         })
     }
 
@@ -468,8 +668,7 @@ impl Core {
                     response.head_seq
                 )));
             }
-            self.apply_pulled(net, &response, &mut claimed)?;
-            let last = after + response.batches.len() as u64;
+            let last = self.apply_pulled(net, &response, &mut claimed)?;
             if !response.has_more {
                 if response.head_seq > last {
                     return Err(silent());
@@ -586,11 +785,11 @@ impl Core {
                 if !rows.is_empty() {
                     let changes: Vec<Change> =
                         rows.iter().map(|(_, text)| serde_json::from_str(text)).collect::<Result<_, _>>().map_err(CoreError::from)?;
-                    let batches = split_into_batches(changes).map_err(|_| {
+                    let seen_map = all_seen(ctx)?;
+                    let batches = split_into_batches_with_overhead(changes, seen_overhead(&seen_map)).map_err(|_| {
                         SyncFail::Fatal("Eine Änderung ist zu groß für die Synchronisierung (über 1 MB in einem Datensatz).".into())
                     })?;
                     let ring = load_keyring(conn)?;
-                    let seen_map = all_seen(ctx)?;
                     let mut device_seq = meta_u64(conn, "device_seq")?;
                     let mut taken = 0usize;
                     for mut batch in batches.into_iter().take(MAX_PUSH_BATCHES) {
@@ -697,12 +896,23 @@ impl Core {
             Ok(bytes.map(|k| (p.meet_key_pub, k)))
         })?;
         if let Some((pub_str, public_key)) = pending {
-            // An older sync server without /v1/meet-key answers 404: ignore silently so sync still works.
+            // An older sync server without /v1/meet-key answers 404; a server where video meetings are
+            // not enabled for this practice (or a non-admin device) answers 403: ignore so normal sync
+            // never breaks. When video is later enabled on the server, the next sync registers the key.
             match self.authed(net, |token| net.transport.meet_key_put(token, &MeetKey { public_key })) {
                 Ok(_) => {
-                    self.step(net, |ctx| Ok(meta_set(ctx.conn(), "meet_key_registered", &pub_str)?))?;
+                    self.step(net, |ctx| {
+                        meta_set(ctx.conn(), "meet_key_registered", &pub_str)?;
+                        meta_set(ctx.conn(), "meet_key_denied", "")?;
+                        Ok(())
+                    })?;
                 }
                 Err(TransportError::Server(body)) if body.code == ErrorCode::NotFound => {}
+                Err(TransportError::Server(body)) if body.code == ErrorCode::Forbidden => {
+                    if body.message.to_ascii_lowercase().contains("video") {
+                        let _ = self.step(net, |ctx| Ok(meta_set(ctx.conn(), "meet_key_denied", "1")?));
+                    }
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -779,5 +989,95 @@ impl Core {
         }
         let session = state.ready()?;
         in_tx(session, &self.data_dir, |ctx| blobs::store_fetched(ctx.conn(), ctx.data_dir, reference, &stored))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CoreOptions, Host, KdfParams};
+    use easyprax_proto::api::SequencedEnvelope;
+    use easyprax_proto::{ChangeBatch, DeviceKeys, Hlc, Op, RecordId, SCHEMA_VERSION};
+    use serde_json::json;
+
+    struct NoopHost;
+    impl Host for NoopHost {
+        fn clipboard_set(&self, _: &str) -> Result<(), String> { Ok(()) }
+        fn clipboard_get(&self) -> Option<String> { None }
+    }
+
+    struct DummyTransport;
+    impl Transport for DummyTransport {
+        fn create_practice(&self, _: &easyprax_proto::api::CreatePracticeRequest) -> TransportResult<easyprax_proto::api::CreatePracticeResponse> { unimplemented!() }
+        fn challenge(&self, _: &ChallengeRequest) -> TransportResult<easyprax_proto::api::ChallengeResponse> { unimplemented!() }
+        fn login(&self, _: &LoginRequest) -> TransportResult<LoginResponse> { unimplemented!() }
+        fn recovery_login(&self, _: &easyprax_proto::api::RecoveryLoginRequest) -> TransportResult<easyprax_proto::api::RecoveryLoginResponse> { unimplemented!() }
+        fn registry(&self, _: &str) -> TransportResult<easyprax_proto::api::RegistryResponse> { unimplemented!() }
+        fn registry_append(&self, _: &str, _: &easyprax_proto::api::RegistryAppendRequest) -> TransportResult<easyprax_proto::api::RegistryAppendResponse> { unimplemented!() }
+        fn keys(&self, _: &str) -> TransportResult<easyprax_proto::api::KeysResponse> { unimplemented!() }
+        fn pairing_create(&self, _: &str, _: &easyprax_proto::api::PairingCreateRequest) -> TransportResult<easyprax_proto::api::PairingCreateResponse> { unimplemented!() }
+        fn pairing_status(&self, _: &str) -> TransportResult<easyprax_proto::api::PairingStatusResponse> { unimplemented!() }
+        fn pairing_join(&self, _: &str, _: &easyprax_proto::api::PairingJoinRequest) -> TransportResult<easyprax_proto::api::Empty> { unimplemented!() }
+        fn push(&self, _: &str, _: &PushRequest) -> TransportResult<easyprax_proto::api::PushResponse> { unimplemented!() }
+        fn pull(&self, _: &str, _: PullQuery) -> TransportResult<PullResponse> { unimplemented!() }
+        fn compact(&self, _: &str, _: &easyprax_proto::api::CompactRequest) -> TransportResult<easyprax_proto::api::CompactResponse> { unimplemented!() }
+        fn blob_put(&self, _: &str, _: BlobId, _: &[u8]) -> TransportResult<easyprax_proto::api::BlobPutResponse> { unimplemented!() }
+        fn blob_get(&self, _: &str, _: BlobId) -> TransportResult<Vec<u8>> { unimplemented!() }
+        fn meet_key_put(&self, _: &str, _: &MeetKey) -> TransportResult<easyprax_proto::api::Empty> { unimplemented!() }
+    }
+
+    #[test]
+    fn apply_pulled_rejects_mismatched_hlc_device_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CoreOptions { kdf: KdfParams::INSECURE_TEST, ..CoreOptions::default() };
+        let core = Core::with_options(dir.path().to_path_buf(), Arc::new(NoopHost), options).unwrap();
+        let info = core
+            .dispatch("setup_begin", json!({"practice_name": "Praxis", "passphrase": "korrekt pferd batterie 7", "device_label": "Laptop"}))
+            .unwrap();
+        let mut answers = serde_json::Map::new();
+        for index in info["confirm"].as_array().unwrap() {
+            answers.insert(index.to_string(), info["groups"][index.as_u64().unwrap() as usize].clone());
+        }
+        core.dispatch("setup_confirm", json!({ "answers": answers })).unwrap();
+
+        // Add a second device to the local registry and build an envelope signed by it whose change HLC lies about device_id.
+        let other = DeviceKeys::generate();
+        let (net, env) = {
+            let state = core.state();
+            let session = state.ready().unwrap();
+            let ctx = session.ctx(core.data_dir());
+            let mut entries = crate::state::registry_entries(ctx.conn()).unwrap();
+            let mut reg = ctx.registry().unwrap();
+            let add = Registry::add_device(&reg, ctx.keys, other.public(), easyprax_proto::Role::Admin, now_ms()).unwrap();
+            reg.apply(&add).unwrap();
+            entries.push(add);
+            save_registry(ctx.conn(), &entries, &reg).unwrap();
+            let ring = load_keyring(ctx.conn()).unwrap();
+
+            // Spoofed HLC claims own device_id instead of `other.device_id()`.
+            let forged_change = Change {
+                record_type: "client".into(),
+                record_id: RecordId::new(),
+                op: Op::Upsert,
+                fields: BTreeMap::from([("first_name".into(), json!("Spoof")), ("last_name".into(), json!("Test"))]),
+                hlc: Hlc { wall_ms: now_ms(), counter: 0, device_id: session.keys.device_id() },
+                schema: SCHEMA_VERSION,
+            };
+            let batch = ChangeBatch { changes: vec![forged_change], seen: BTreeMap::new(), snapshot: false };
+            let env = envelope::seal(&batch, session.practice_id, &other, 1, ring.current()).unwrap();
+            let net = Net {
+                transport: Arc::new(DummyTransport),
+                practice_id: session.practice_id,
+                device: session.keys.public(),
+                pin: session.pin,
+                generation: state.generation,
+            };
+            (net, env)
+        };
+
+        let response = PullResponse { batches: vec![SequencedEnvelope { seq: 1, envelope: env }], head_seq: 1, has_more: false, compacted_before: None };
+        let mut claimed = BTreeMap::new();
+        let err = core.apply_pulled(&net, &response, &mut claimed).unwrap_err();
+        assert!(matches!(err, SyncFail::Fatal(_)), "expected Fatal, got {err:?}");
     }
 }

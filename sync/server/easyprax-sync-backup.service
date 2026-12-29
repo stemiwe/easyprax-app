@@ -1,0 +1,9 @@
+[Unit]
+Description=easyPrax 2 sync server off-site encrypted backup
+After=network-online.target easyprax-sync.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/easyprax-sync/server/sync-backup
+UMask=0077
