@@ -9,6 +9,7 @@
   import { formatUnits, parseUnits } from "../lib/units";
   import Field from "../lib/components/Field.svelte";
   import Files from "../lib/components/Files.svelte";
+  import Icon from "../lib/components/Icon.svelte";
 
   let { id = "" }: { id?: string } = $props();
 
@@ -86,9 +87,9 @@
     <div class="field"><span class="label">Dateien</span>
       <Files type="training" {id} bind:files addLabel="+ Dateien hinzufügen" /></div>
     <div class="actions">
-      <button class="btn" class:busy disabled={busy}>Speichern</button>
-      <a href={href("/ausbildungen")} class="btn secondary">Abbrechen</a>
-      {#if id}<button type="button" class="btn secondary" disabled={busy} onclick={del}>Löschen</button>{/if}
+      <button class="btn" class:busy disabled={busy}><Icon name="save" size={16} /> Speichern</button>
+      <a href={href("/ausbildungen")} class="btn secondary"><Icon name="x" size={16} /> Abbrechen</a>
+      {#if id}<button type="button" class="btn secondary" disabled={busy} onclick={del}><Icon name="trash" size={16} /> Löschen</button>{/if}
     </div>
   </form>
 {/if}

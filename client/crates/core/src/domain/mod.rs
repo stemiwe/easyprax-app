@@ -174,8 +174,8 @@ pub(crate) fn files_out(stored: &[Value]) -> Value {
     Value::Array(stored.iter().map(crate::blobs::public_ref).filter(|v| !v.is_null()).collect())
 }
 
-/// The file list the UI sends (`[{id, …}]`, from `blob_put`) as stored references: files already attached keep
-/// their reference, new ones must be blobs this device stored.
+/// The file list the UI sends (`[{id, label?, …}]`, from `blob_put`) as stored references: files already attached keep
+/// their reference, new ones must be blobs this device stored. Optional per-file labels are validated and stored.
 pub(crate) fn files_in(ctx: &Ctx, current: &[Value], wanted: &Value) -> Result<Vec<Value>> {
     let Value::Array(items) = wanted else {
         return if wanted.is_null() { Ok(Vec::new()) } else { invalid("Ungültige Datei-Angabe.") };
@@ -189,10 +189,28 @@ pub(crate) fn files_in(ctx: &Ctx, current: &[Value], wanted: &Value) -> Result<V
         if out.iter().any(|f| f.get("id").and_then(Value::as_str) == Some(id)) {
             continue;
         }
-        match current.iter().find(|f| f.get("id").and_then(Value::as_str) == Some(id)) {
-            Some(known) => out.push(known.clone()),
-            None => out.push(crate::blobs::stored_ref(ctx.conn(), id)?),
+        let mut entry = match current.iter().find(|f| f.get("id").and_then(Value::as_str) == Some(id)) {
+            Some(known) => known.clone(),
+            None => crate::blobs::stored_ref(ctx.conn(), id)?,
+        };
+        if let Some(obj) = entry.as_object_mut() {
+            if let Some(raw_label) = item.get("label") {
+                let label = match raw_label {
+                    Value::Null => "",
+                    Value::String(s) => s.trim(),
+                    _ => return invalid("Datei-Label: bitte nur Text angeben."),
+                };
+                if label.chars().count() > 120 {
+                    return invalid("Datei-Label: höchstens 120 Zeichen.");
+                }
+                if label.is_empty() {
+                    obj.remove("label");
+                } else {
+                    obj.insert("label".into(), json!(label));
+                }
+            }
         }
+        out.push(entry);
     }
     Ok(out)
 }

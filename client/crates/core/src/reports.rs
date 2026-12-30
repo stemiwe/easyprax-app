@@ -617,7 +617,7 @@ fn report_filename(client: &Client, report: &Report) -> String {
     let short: String = client.short().chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).collect();
     let base = base.trim_matches('-');
     let base = if base.is_empty() { "Dokument" } else { base };
-    let short = if short.is_empty() { "Akte" } else { &short };
+    let short = if short.is_empty() { "Klient" } else { &short };
     format!("{base}-{short}-{}.pdf", report.date)
 }
 
@@ -705,7 +705,7 @@ fn render_application_bytes(ctx: &Ctx, app: &InsuranceApplication, diagnosis_tit
         other => internal(format!("Antrag-Datenblatt-PDF ({other})")),
     })?;
     let short: String = client.short().chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).collect();
-    let short = if short.is_empty() { "Akte" } else { &short };
+    let short = if short.is_empty() { "Klient" } else { &short };
     let filename = format!("Datenblatt-{}-{short}.pdf", app.kind_short());
     Ok((pdf, filename))
 }

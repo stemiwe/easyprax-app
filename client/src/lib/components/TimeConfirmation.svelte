@@ -49,7 +49,7 @@
 {#if icon}
   <button type="button" class="act" title="Zeitbestätigung erstellen" aria-label="Zeitbestätigung für die Sitzung vom {formatDate(session.date)} erstellen" onclick={show}><Icon name="clock" /></button>
 {:else}
-  <button type="button" class="btn secondary" onclick={show} title="Bestätigung über den Termin (Name, Datum, Uhrzeit) mit Briefkopf und Unterschrift, als PDF bei den Dateien der Sitzung">Zeitbestätigung erstellen</button>
+  <button type="button" class="btn secondary" onclick={show} title="Bestätigung über den Termin (Name, Datum, Uhrzeit) mit Briefkopf und Unterschrift, als PDF bei den Dateien der Sitzung"><Icon name="clock" size={16} /> Zeitbestätigung erstellen</button>
 {/if}
 
 <Dialog bind:open big={!!pdf} title="Zeitbestätigung · {formatDate(session.date)}">

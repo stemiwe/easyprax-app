@@ -4,7 +4,8 @@
   import { ask } from "../confirm.svelte";
   import { deleteDraft } from "../draft-delete";
   import { euro, formatDate, today } from "../format";
-  import { href } from "../router.svelte";
+  import { printPdf } from "../pdf";
+  import { go, href } from "../router.svelte";
   import { sortRows, type SortState } from "../sort";
   import { core, errorText, term, toast } from "../state.svelte";
   import { INVOICE_KINDS, PAYMENT_METHODS } from "../texts";
@@ -75,6 +76,28 @@
       await act(i, () => core("invoice_set_paid", { id: i.id, paid_on: null }), `Rechnung ${i.number} ist wieder offen.`);
     }
   }
+
+  async function editLocked(i: Invoice): Promise<void> {
+    if (await ask("Abgeschlossene Rechnung bearbeiten?", "Bearbeiten", false, [
+      "Nicht erlaubt, wenn die Rechnung schon verschickt oder übergeben wurde.",
+      "Ausgedruckte oder gespeicherte Exemplare bitte vernichten.",
+      "Die Nummer bleibt, es entsteht ein neues PDF.",
+      "Das bisherige PDF bleibt als „Frühere Fassung“ erhalten.",
+    ])) go(`/rechnungen/${i.id}/bearbeiten`);
+  }
+
+  async function printInv(i: Invoice): Promise<void> {
+    if (busy) return;
+    busy = `print-${i.id}`; error = "";
+    try {
+      const p = await core("invoice_pdf", { id: i.id });
+      await printPdf(p.pdf);
+    } catch (e) {
+      error = errorText(e);
+    } finally {
+      busy = "";
+    }
+  }
   let sort = $state<SortState | null>(null);
   let page = $state(1);
   $effect(() => { void invoices; page = 1; });
@@ -100,21 +123,45 @@
     </tr></thead>
     <tbody>
       {#each shown as i (i.id)}
-        <tr>
-          <td>{#if i.locked}<a href={href(`/rechnungen/${i.id}`)}>{i.number}</a>{:else}<a href={href(`/rechnungen/${i.id}`)}>Entwurf</a> <span class="provisional">{i.provisional_number}</span>{/if}</td>
+        {@const isStorno = !!i.cancels_id || i.status === "storno"}
+        {@const isCancelled = !!i.cancelled_by || i.status === "storniert"}
+        <tr class:muted={isCancelled}>
+          <td>{#if i.locked}<a href={href(`/rechnungen/${i.id}`)} title="Rechnung öffnen">{i.number}</a>{:else}<a href={href(`/rechnungen/${i.id}`)} title="Rechnung öffnen">Entwurf</a> <span class="provisional">{i.provisional_number}</span>{/if}</td>
           <td class="num" data-label="Datum">{formatDate(i.date)}</td>
           {#if showClient}<td data-label={term("Klient:in")}>{#if i.anonymized}<span class="muted">{i.client_name}</span>{:else}<a href={href(`/klienten/${i.client_id}`)}>{i.client_name}</a>{/if}</td>{/if}
-          <td data-label="Art">{kindText(i)}</td>
+          <td class="art" data-label="Art">{kindText(i)}</td>
           <td class="iconcell" data-label="Bemerkungen">{#if i.remarks?.trim()}<button type="button" class="noteicon" data-tip={i.remarks} aria-label="Bemerkungen: {i.remarks}"><Icon name="note" /></button>{/if}</td>
           <td class="num" data-label="Betrag">{euro(i.amount)}</td>
           <td data-label="Zahlungsart">{PAYMENT_METHODS[i.payment_method] ?? ""}</td>
-          <td data-label="Status"><StatusBadge invoice={i} /></td>
+          <td data-label="Status">
+            {#if isStorno}
+              <span class="tag warn">Storno</span>{#if i.not_sent} <span class="tag warn">nicht verschickt</span>{/if}
+            {:else if isCancelled}
+              <span class="tag">Storniert</span>{#if i.not_sent} <span class="tag warn">nicht verschickt</span>{/if}
+            {:else}
+              <StatusBadge invoice={i} />
+            {/if}
+          </td>
           <td class="rowacts">
+            <a class="act" href={href(`/rechnungen/${i.id}`)} title="Rechnung öffnen" aria-label="Rechnung {i.number ?? 'Entwurf'} öffnen"><Icon name="search" /></a>
+            {#if !i.anonymized && !isStorno && !isCancelled}
+              {#if !i.locked || i.imported}
+                <a class="act" href={href(`/rechnungen/${i.id}/bearbeiten`)} title="Bearbeiten" aria-label="Rechnung {i.number ?? 'Entwurf'} bearbeiten"><Icon name="edit" /></a>
+              {:else if !i.sent_at}
+                <button type="button" class="act" disabled={!!busy} onclick={() => editLocked(i)} title="Bearbeiten" aria-label="Rechnung {i.number} bearbeiten"><Icon name="edit" /></button>
+              {/if}
+            {/if}
+            {#if !i.anonymized}
+              <button type="button" class="act" class:busy={busy === `print-${i.id}`} disabled={!!busy} onclick={() => printInv(i)} title="Drucken" aria-label="Rechnung {i.number ?? 'Entwurf'} drucken"><Icon name="print" /></button>
+            {/if}
+            {#if i.session_id}
+              <a class="act" href={href(`/sitzungen/${i.session_id}`)} title="Zur Sitzung" aria-label="Zur Sitzung der Rechnung {i.number ?? 'Entwurf'}"><Icon name="sessions" /></a>
+            {/if}
             {#if !i.locked}
               <button type="button" class="act" class:busy={busy === i.id} disabled={!!busy} onclick={() => del(i)} title="Entwurf löschen" aria-label="Entwurf vom {formatDate(i.date)} löschen"><Icon name="trash" /></button>
-            {:else if !i.cash && !i.paid_on}
+            {:else if !isStorno && !isCancelled && !i.cash && !i.paid_on}
               <button type="button" class="act" class:busy={busy === i.id} disabled={!!busy} onclick={() => askPaid(i)} title="Als bezahlt markieren" aria-label="Rechnung {i.number} als bezahlt markieren"><Icon name="paid" /></button>
-            {:else if !i.cash}
+            {:else if !isStorno && !isCancelled && !i.cash}
               <button type="button" class="act" class:busy={busy === i.id} disabled={!!busy} onclick={() => markOpen(i)} title="Als unbezahlt markieren" aria-label="Rechnung {i.number} als unbezahlt markieren"><Icon name="unpaid" /></button>
             {/if}
           </td>

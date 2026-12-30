@@ -110,9 +110,35 @@ impl Client {
         self.closed || self.ended_on.is_some()
     }
 
+    /// Unified file list: `files` plus any legacy `medical_files` (mapped with label "Ärztliche Bestätigung").
+    pub(crate) fn unified_files(&self) -> Vec<Value> {
+        let mut out = self.files.clone();
+        for m in &self.medical_files {
+            let Some(mid) = m.get("id").and_then(Value::as_str) else { continue };
+            if out.iter().any(|f| f.get("id").and_then(Value::as_str) == Some(mid)) {
+                continue;
+            }
+            let mut mapped = m.clone();
+            if let Some(obj) = mapped.as_object_mut() {
+                let has_label = obj.get("label").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+                if !has_label {
+                    obj.insert("label".into(), json!(MEDICAL_FILE_LABEL));
+                }
+            }
+            out.push(mapped);
+        }
+        out
+    }
+
+    /// A medical confirmation file is uploaded (either in legacy `medical_files` or as a labeled file in `files`).
+    pub(crate) fn has_medical_file(&self) -> bool {
+        !self.medical_files.is_empty()
+            || self.files.iter().any(|f| f.get("label").and_then(Value::as_str).is_some_and(is_medical_label))
+    }
+
     /// A medical confirmation is there: uploaded or ticked as seen.
     pub(crate) fn has_medical(&self) -> bool {
-        self.medical_seen || !self.medical_files.is_empty()
+        self.medical_seen || self.has_medical_file()
     }
 
     pub(crate) fn full_name(&self) -> String {
@@ -157,6 +183,14 @@ impl Client {
             _ => format!("Guten Tag {} {}", self.first_name, self.last_name),
         }
     }
+}
+
+/// Default label used for medical confirmation files (and for migrating legacy `medical_files`).
+pub(crate) const MEDICAL_FILE_LABEL: &str = "Ärztliche Bestätigung";
+
+pub(crate) fn is_medical_label(label: &str) -> bool {
+    let l = label.trim().to_lowercase();
+    l.contains("ärztliche bestätigung") || l.contains("aerztliche bestaetigung")
 }
 
 /// "050390" → "1990-03-05" (a two-digit year after the current one is 19xx), also "05031990"; no real date = none.
@@ -387,9 +421,10 @@ impl ClientView {
         map.remove("meet_room");
         map.remove("meet_expires");
         map.insert("closed".into(), json!(client.is_closed()));
-        map.insert("files".into(), super::files_out(&client.files));
+        map.insert("files".into(), super::files_out(&client.unified_files()));
         map.insert("medical_files".into(), super::files_out(&client.medical_files));
         map.insert("medical".into(), json!(client.has_medical()));
+        map.insert("medical_uploaded".into(), json!(client.has_medical_file()));
         let own_template = client.mail_template_id.as_deref().filter(|t| self.templates.iter().any(|(i, _)| i == t));
         map.insert("mail_template_id".into(), json!(own_template));
         map.insert("full_name".into(), json!(client.full_name()));
@@ -504,7 +539,12 @@ pub(crate) fn save(ctx: &Ctx, id: Option<&str>, patch: &Map<String, Value>) -> R
         }
     }
     if let Some(wanted) = patch.get("files") {
-        c.files = super::files_in(ctx, &base.files, wanted)?;
+        let mut known = base.files.clone();
+        known.extend(base.medical_files.iter().cloned());
+        c.files = super::files_in(ctx, &known, wanted)?;
+        if !patch.contains_key("medical_files") {
+            c.medical_files.clear();
+        }
     }
     if let Some(wanted) = patch.get("medical_files") {
         c.medical_files = super::files_in(ctx, &base.medical_files, wanted)?;

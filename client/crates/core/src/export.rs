@@ -2,7 +2,7 @@
 //!
 //! Exports either the entire practice or a single client:
 //! - `LIESMICH.txt`
-//! - `klienten/<Nachname>_<Vorname>_<id>/` (`akte.docx`, `stammdaten.json`, `sitzungen.json`,
+//! - `klienten/<Nachname>_<Vorname>_<id>/` (`klient.docx`, `stammdaten.json`, `sitzungen.json`,
 //!   `sitzungsnotizen.txt`, `rechnungen.json`, `termine.json`, `mails.json`, `dateien/`, `rechnungen/`)
 //! - `tabellen/<name>.csv` (UTF-8 BOM, `;` delimiter) and `tabellen/<name>.json`
 //! - `praxis/` (`praxis.json` without secrets, `logo`, `signature`; whole practice only)
@@ -293,7 +293,7 @@ fn client_docx(
 
     let mut b = vec![
         Block::H1(if full.is_empty() { str_field(client, "last_name") } else { full }),
-        Block::P(format!("Auszug aus der Akte, erstellt am {} · {practice_name}", german_date(&today()))),
+        Block::P(format!("Datenauszug (Klient:in), erstellt am {} · {practice_name}", german_date(&today()))),
         Block::H2("Stammdaten".into()),
         Block::Kv("Anrede".into(), dash(str_field(client, "salutation_text"))),
         Block::Kv("E-Mail".into(), dash(str_field(client, "email"))),
@@ -619,7 +619,7 @@ impl Core {
             let cquo: Vec<Map<String, Value>> = approved_quotas.iter().filter(|q| str_field(q, "client_id") == cid).cloned().collect();
             let cev: Vec<Map<String, Value>> = client_events.iter().filter(|e| str_field(e, "client_id") == cid).cloned().collect();
 
-            archive.add(&format!("{folder}/akte.docx"), &client_docx(&practice_name, c, &client_fields, &cs, &ci, &ca)?)?;
+            archive.add(&format!("{folder}/klient.docx"), &client_docx(&practice_name, c, &client_fields, &cs, &ci, &ca)?)?;
             archive.add(&format!("{folder}/stammdaten.json"), &to_json_bytes(&Value::Object(c.clone()))?)?;
             archive.add(&format!("{folder}/sitzungen.json"), &to_json_bytes(&Value::Array(cs.iter().cloned().map(Value::Object).collect()))?)?;
             archive.add(&format!("{folder}/sitzungsnotizen.txt"), notes_txt(&cs).as_bytes())?;
@@ -647,11 +647,15 @@ impl Core {
                 }
             }
 
-            // Client attachments & medical files
+            // Client attachments (including any legacy medical_files without duplicates)
+            let mut seen_blobs = std::collections::BTreeSet::new();
             for field in ["files", "medical_files"] {
                 if let Some(arr) = c.get(field).and_then(Value::as_array) {
                     for f in arr {
                         if let Some(bid) = f.get("id").and_then(Value::as_str) {
+                            if !seen_blobs.insert(bid.to_string()) {
+                                continue;
+                            }
                             let fname = safe_name(f.get("name").and_then(Value::as_str).unwrap_or("datei"), "datei");
                             match self.try_blob(bid) {
                                 Some((bytes, _)) => {
@@ -787,7 +791,7 @@ impl Core {
              Umfang:    {scope}\n\
              Erstellt:  {}\n\n\
              Inhalt\n------\n\
-             klienten/   Ein Ordner je Person: akte.docx (lesbare Akte), stammdaten.json, sitzungen.json,\n\
+             klienten/   Ein Ordner je Person: klient.docx (lesbare Übersicht), stammdaten.json, sitzungen.json,\n\
                          sitzungsnotizen.txt, rechnungen.json, termine.json, mails.json, dateien/, rechnungen/.\n\
              tabellen/   Jede Tabelle als CSV (UTF-8 mit BOM, Strichpunkt) und JSON (maschinenlesbar).\n\
              praxis/     Praxiseinstellungen (ohne Passwörter/Schlüssel), Logo, Unterschrift (nur Gesamtexport).\n\n\

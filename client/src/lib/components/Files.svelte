@@ -9,13 +9,18 @@
   import { prepareUpload } from "../upload";
   import Icon from "./Icon.svelte";
 
-  // field: which list of the record ("medical_files" = the client's "Ärztliche Bestätigung").
-  // Without an id (a new training being filled in) nothing is saved: the list is only edited and goes with the form.
-  let { type, id, files = $bindable([]), field = "files", addLabel = "+ Dateien hinzufügen" }: {
-    type: "client" | "session" | "training"; id: string; files: BlobRef[]; field?: "files" | "medical_files"; addLabel?: string;
+  // field: which list of the record ("medical_files" = legacy).
+  // Without an id (a new/edited form) nothing is saved immediately: the list is edited in place and goes with "Speichern".
+  let {
+    type, id, files = $bindable([]), field = "files", addLabel = "Dateien hinzufügen",
+    labeled = false, suggestions = [], onchanged,
+  }: {
+    type: "client" | "session" | "training"; id: string; files: BlobRef[]; field?: "files" | "medical_files";
+    addLabel?: string; labeled?: boolean; suggestions?: string[]; onchanged?: () => unknown;
   } = $props();
 
   const MAX = 20 * 1024 * 1024;
+  const listId = `file-labels-${Math.random().toString(36).slice(2, 9)}`;
   let busy = $state("");
   let error = $state("");
   let input: HTMLInputElement | undefined = $state();
@@ -30,6 +35,28 @@
     if (!id) { files = next; return; }
     const saved = (await save(type, { [field]: next }, id)) as unknown as Record<string, BlobRef[]>;
     files = saved[field];
+    await onchanged?.();
+  }
+
+  async function setLabel(f: BlobRef, raw: string): Promise<void> {
+    const label = raw.trim().slice(0, 120);
+    if (label === (f.label ?? "").trim()) return;
+    const next = files.map((x) => {
+      if (x.id !== f.id) return x;
+      const base: BlobRef = { id: x.id, size: x.size, mime: x.mime, name: x.name };
+      return label ? { ...base, label } : base;
+    });
+    if (!id) { files = next; return; }
+    if (busy) return;
+    busy = f.id; error = "";
+    try {
+      await store(next);
+      toast("Label gespeichert.");
+    } catch (e) {
+      error = errorText(e);
+    } finally {
+      busy = "";
+    }
   }
 
   async function add(list: FileList | null | undefined): Promise<void> {
@@ -94,10 +121,22 @@
 
 <div class="card files">
   {#if error}<p class="msg error" role="alert">{error}</p>{/if}
+  {#if labeled && suggestions.length}
+    <datalist id={listId}>{#each suggestions as s (s)}<option value={s}></option>{/each}</datalist>
+  {/if}
   {#if files.length}
     <ul class="filelist">
       {#each files as f (f.id)}
-        <li><Icon name="file" size={16} /><span class="fname">{f.name || "Datei"}</span><span class="fsize">{size(f.size)}</span>
+        <li>
+          <Icon name="file" size={16} />
+          <span class="fname">{f.name || "Datei"}</span>
+          {#if labeled}
+            <input class="flabel" type="text" maxlength="120" list={suggestions.length ? listId : undefined}
+              placeholder="Label (z. B. Ärztliche Bestätigung)" aria-label="Label für {f.name || 'Datei'}"
+              value={f.label ?? ""} disabled={!!busy} onchange={(e) => setLabel(f, e.currentTarget.value)}
+              onkeydown={(e) => { if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur(); } }}>
+          {/if}
+          <span class="fsize">{size(f.size)}</span>
           <span class="rowacts">
             <button type="button" class="act" class:busy={busy === f.id} disabled={!!busy} title="Speichern unter …" aria-label="{f.name} speichern unter" onclick={() => saveAs(f)}><Icon name="download" /></button>
             <button type="button" class="act" disabled={!!busy} title="Entfernen" aria-label="{f.name} entfernen" onclick={() => drop(f)}><Icon name="trash" /></button>
@@ -105,9 +144,10 @@
       {/each}
     </ul>
   {:else}<p class="muted">Noch keine Dateien.</p>{/if}
-  <label class="btn small secondary" class:busy={busy === "add"}>{addLabel}
+  <label class="btn small secondary" class:busy={busy === "add"}><Icon name="plus" size={15} /> {addLabel.replace(/^\+\s*/, "")}
     <input bind:this={input} type="file" multiple class="sr-only" disabled={!!busy} onchange={(e) => add(e.currentTarget.files)}></label>
   <small class="muted fhelp"><ul>
+    {#if labeled}<li>Mit dem Label „Ärztliche Bestätigung“ wird diese automatisch als hochgeladen erkannt.</li>{/if}
     <li>Höchstens 20 MB pro Datei; verschlüsselt gespeichert und mit den anderen Geräten abgeglichen.</li>
     <li>Fotos (JPEG, PNG, WebP) über 500 KB werden verkleinert: höchstens 2400 Pixel, als JPEG. PDF und andere Dateien bleiben unverändert.</li>
   </ul></small>

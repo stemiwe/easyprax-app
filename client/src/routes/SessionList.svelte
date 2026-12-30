@@ -4,6 +4,7 @@
   import { href, route } from "../lib/router.svelte";
   import { sortRows, type SortState } from "../lib/sort";
   import { app, errorText, list, term } from "../lib/state.svelte";
+  import Icon from "../lib/components/Icon.svelte";
   import ListHead from "../lib/components/ListHead.svelte";
   import SessionTable from "../lib/components/SessionTable.svelte";
   import { plainText } from "../lib/richtext";
@@ -82,7 +83,7 @@
   const pageRows = $derived(pageOf(rows, page, size));
 </script>
 
-<ListHead title="Sitzungen" newHref={href(`/sitzungen/neu${clientId ? `?klient=${clientId}` : ""}`)} settings="/einstellungen/sitzungen" />
+<ListHead title="Sitzungen" settings="/einstellungen/sitzungen" />
 {#if error}<p class="msg error" role="alert">{error}</p>{/if}
 <div class="filters wide" role="search">
   <select bind:value={fYear} aria-label="Jahr" class="f-narrow"><option value="">alle Jahre</option>{#each years as y (y)}<option value={y}>{y}</option>{/each}</select>
@@ -101,3 +102,6 @@
   <SessionTable rows={pageRows} {clients} {kinds} {invoices} {fields} bind:sort onchange={loadAll} empty={anyFilter ? "Keine Sitzungen zu diesen Filtern." : "Keine Sitzungen."} />
 {/if}
 {#if !loading}<ListInfo total={rows.length} bind:page {size} noun={["Sitzung", "Sitzungen"]} bottom />{/if}
+<div class="actions pagebar">
+  <a class="btn" href={href(`/sitzungen/neu${clientId ? `?klient=${clientId}` : ""}`)}><Icon name="plus" size={16} /> Neu</a>
+</div>

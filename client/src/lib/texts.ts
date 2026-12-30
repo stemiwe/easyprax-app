@@ -2,7 +2,7 @@
 // ones milestone 1 can fill are listed; the core replaces them, the UI only shows the list and checks names.
 
 export const VARIABLES: [name: string, meaning: string, example: string][] = [
-  ["anrede", "Anrede: der Anrede-Text der Akte, sonst aus Geschlecht und Vorlage (Sie / Du)", "Sehr geehrte Frau Muster"],
+  ["anrede", "Anrede: eigener Anrede-Text (Klient:in), sonst aus Geschlecht und Vorlage (Sie / Du)", "Sehr geehrte Frau Muster"],
   ["name", "voller Name mit Titel", "Mag. Nina Muster"],
   ["vorname", "Vorname", "Nina"],
   ["nachname", "Nachname", "Muster"],

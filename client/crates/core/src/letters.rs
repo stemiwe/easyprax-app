@@ -188,7 +188,7 @@ fn build_statement(ctx: &Ctx, args: &StatementArgs) -> Result<(Vec<u8>, String, 
         other => internal(format!("Leistungsnachweis-PDF ({other})")),
     })?;
     let short: String = client.short().chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
-    let tag = if short.is_empty() { "Akte" } else { &short };
+    let tag = if short.is_empty() { "Klient" } else { &short };
     let filename = if args.insurer {
         format!("Leistungsnachweis-Kasse-{tag}.pdf")
     } else {

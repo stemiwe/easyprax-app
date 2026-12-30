@@ -1,6 +1,6 @@
 <script lang="ts" module>
   // Line icons (drawn after the open Lucide set, ISC licence; inline SVG, nothing loaded).
-  export type IconName = "dashboard" | "users" | "sessions" | "money" | "finance" | "chart" | "gear" | "lock" | "search" | "edit" | "archive" | "unarchive" | "file" | "download" | "trash" | "note" | "help" | "paid" | "unpaid" | "clock" | "mail" | "supervision" | "training" | "calendar";
+  export type IconName = "dashboard" | "users" | "sessions" | "money" | "finance" | "chart" | "gear" | "lock" | "search" | "edit" | "archive" | "unarchive" | "file" | "download" | "trash" | "note" | "help" | "paid" | "unpaid" | "clock" | "mail" | "supervision" | "training" | "calendar" | "plus" | "print" | "save" | "x" | "check" | "ban" | "send" | "statement";
 </script>
 
 <script lang="ts">
@@ -54,6 +54,22 @@
     <rect x="3" y="4" width="18" height="18" rx="2" /><path d="M16 2v4M8 2v4M3 10h18" /><path d="M8 14h.01M12 14h.01M16 14h.01M8 18h.01M12 18h.01" />
   {:else if name === "trash"}
     <path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+  {:else if name === "plus"}
+    <path d="M5 12h14M12 5v14" />
+  {:else if name === "print"}
+    <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" /><path d="M6 9V3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v6" /><rect x="6" y="14" width="12" height="8" rx="1" />
+  {:else if name === "save"}
+    <path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" /><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7" /><path d="M7 3v4a1 1 0 0 0 1 1h7" />
+  {:else if name === "x"}
+    <path d="M18 6 6 18M6 6l12 12" />
+  {:else if name === "check"}
+    <path d="M20 6 9 17l-5-5" />
+  {:else if name === "ban"}
+    <circle cx="12" cy="12" r="10" /><path d="m4.9 4.9 14.2 14.2" />
+  {:else if name === "send"}
+    <path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z" /><path d="m21.854 2.147-10.94 10.939" />
+  {:else if name === "statement"}
+    <rect x="8" y="2" width="8" height="4" rx="1" /><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" /><path d="m9 14 2 2 4-4" />
   {:else}
     <!-- gear: one outline and the hub (simpler than the spoked cog) -->
     <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" /><circle cx="12" cy="12" r="3" />

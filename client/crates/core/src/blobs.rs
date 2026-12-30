@@ -30,12 +30,16 @@ pub(crate) fn public_ref(stored: &Value) -> Value {
     if !stored.is_object() {
         return Value::Null;
     }
-    json!({
+    let mut obj = json!({
         "id": stored.get("id").cloned().unwrap_or(Value::Null),
         "size": stored.get("size").cloned().unwrap_or(json!(0)),
         "mime": stored.get("mime").cloned().unwrap_or(json!("")),
         "name": stored.get("name").cloned().unwrap_or(json!("")),
-    })
+    });
+    if let Some(label) = stored.get("label").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        obj["label"] = json!(label);
+    }
+    obj
 }
 
 /// The reference with its key for a blob this device knows (the value to put into a record field).

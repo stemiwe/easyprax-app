@@ -3,13 +3,16 @@
   import { ask } from "../lib/confirm.svelte";
   import { formatDate, formatMoney, isEmail, parseMoney, today } from "../lib/format";
   import { go, href } from "../lib/router.svelte";
-  import { app, core, errorText, list, load, remove, save, term, toast } from "../lib/state.svelte";
+  import { app, errorText, list, load, remove, save, term, toast } from "../lib/state.svelte";
   import { cleanIcd, derivedKuerzel } from "../lib/texts";
-  import { prepareUpload } from "../lib/upload";
   import Field from "../lib/components/Field.svelte";
+  import Files from "../lib/components/Files.svelte";
+  import Icon from "../lib/components/Icon.svelte";
   import InsurerSelect from "../lib/components/InsurerSelect.svelte";
   import IcdInput from "../lib/components/IcdInput.svelte";
   import DateInput from "../lib/components/DateInput.svelte";
+
+  const CLIENT_FILE_LABELS = ["Ärztliche Bestätigung", "Befund", "Überweisung", "Antrag", "Einverständniserklärung"];
 
   let { id = "" }: { id?: string } = $props();
 
@@ -34,28 +37,8 @@
     medical_seen: false, client_info: "",
   });
   let storedSvnr = $state(""); // an older number that doesn't fit "4 digits + birth date" may stay as it is
-  // "Ärztliche Bestätigung" (Stefan 2026-12-08): uploaded here (stored with the form) or ticked as seen.
-  let medical = $state<BlobRef[]>([]);
-  let medicalBusy = $state(false);
-  let medicalInput: HTMLInputElement | undefined = $state();
-
-  async function addMedical(files: FileList | null | undefined): Promise<void> {
-    if (!files?.length || medicalBusy) return;
-    medicalBusy = true; error = "";
-    try {
-      for (const file of Array.from(files)) {
-        // Photos are shrunk first (lib/upload.ts); the 20 MB limit applies to what is uploaded.
-        const up = await prepareUpload(file);
-        if (up.size > 20 * 1024 * 1024) throw { code: "invalid", message: `„${file.name}“ ist größer als 20 MB.` };
-        medical = [...medical, await core("blob_put", { name: up.name, mime: up.mime, data: up.data, purpose: "file" })];
-      }
-    } catch (e) {
-      error = errorText(e);
-    } finally {
-      medicalBusy = false;
-      if (medicalInput) medicalInput.value = "";
-    }
-  }
+  // Unified client files (Stefan 2026-12-29/30): same list as on ClientDetail, with per-file labels (saved with the form).
+  let files = $state<BlobRef[]>([]);
   const norm = (x: string) => x.trim().toLowerCase();
   const shortNow = $derived(c.kuerzel.trim() || derivedKuerzel(c.first_name, c.last_name));
   const sameShort = $derived(shortNow ? others.filter((o) => o.id !== id && norm(o.kuerzel) === norm(shortNow)) : []);
@@ -85,7 +68,7 @@
           comment: x.comment ?? "", medical_seen: x.medical_seen ?? false, client_info: x.client_info ?? "",
         };
         storedSvnr = x.svnr;
-        medical = x.medical_files ?? [];
+        files = x.files ?? [];
         customFields = { ...initCustom, ...(x.custom_fields ?? {}) };
       } else {
         customFields = initCustom;
@@ -116,7 +99,7 @@
     if (Object.keys(e).length) return null;
     return {
       ...c, kuerzel: c.kuerzel.trim(), comment: c.comment.trim(), first_name: c.first_name.trim(), last_name: c.last_name.trim(), email: c.email.trim(), diagnosis: icd.value, fee: amount,
-      birth_date: c.birth_date || null, mail_template_id: c.mail_template_id || null, medical_files: medical,
+      birth_date: c.birth_date || null, mail_template_id: c.mail_template_id || null, files,
       custom_fields: Object.fromEntries(Object.entries(customFields).filter(([, v]) => v.trim())),
     };
   }
@@ -196,14 +179,9 @@
       <Field label="Abgeschlossen" check help={["Erscheint nur unter „abgeschlossene“ und „alle“ (grau).", "Das Ende ist die letzte Sitzung."]}><input id="c-ended" type="checkbox" bind:checked={c.closed}></Field>
       <Field label="ICD-10 Diagnose(n)" id="c-icd" error={errors.diagnosis}><IcdInput id="c-icd" bind:value={c.diagnosis} /></Field>
     </fieldset>
-    <fieldset><legend>Ärztliche Bestätigung</legend>
-      <div class="field"><span class="label">Ärztliche Bestätigung (Datei)</span>
-        {#if medical.length}<ul class="medlist">{#each medical as f (f.id)}<li>{f.name || "Datei"} <button type="button" class="link quiet" aria-label="{f.name} entfernen"
-          onclick={() => (medical = medical.filter((x) => x.id !== f.id))}>entfernen</button></li>{/each}</ul>{/if}
-        <label class="btn small secondary medbtn" class:busy={medicalBusy}>+ Datei hochladen
-          <input bind:this={medicalInput} type="file" multiple class="sr-only" disabled={medicalBusy} onchange={(e) => addMedical(e.currentTarget.files)}></label>
-        <small class="muted help"><ul><li>Verschlüsselt gespeichert, getrennt von den übrigen Dateien.</li><li>Fotos über 500 KB werden verkleinert (höchstens 2400 Pixel, JPEG).</li></ul></small></div>
-      <Field label="Ärztliche Bestätigung gesehen" check help="Wenn die Bestätigung vorgelegt, aber nicht hochgeladen wurde."><input id="c-medseen" type="checkbox" bind:checked={c.medical_seen}></Field>
+    <fieldset><legend>Dateien</legend>
+      <Files type="client" id="" bind:files labeled suggestions={CLIENT_FILE_LABELS} />
+      <Field label="Ärztliche Bestätigung gesehen" check help="Wenn die Bestätigung vorgelegt, aber nicht als Datei mit dem Label „Ärztliche Bestätigung“ hochgeladen wurde."><input id="c-medseen" type="checkbox" bind:checked={c.medical_seen}></Field>
     </fieldset>
     <fieldset><legend>E-Mail</legend>
       <Field label="E-Mail" id="c-email" error={errors.email}><input id="c-email" type="email" bind:value={c.email} autocomplete="off" autocapitalize="off"></Field>
@@ -248,9 +226,12 @@
       <Field label="Informationen" id="c-info" error={errors.client_info} help={[term("Freier Text für die Klientin / den Klienten (z. B. Absageregeln, Notfallnummern)."), "In der Übersicht als passwortgeschützte ZIP-Datei per E-Mail senden.", "Passwort wie für Rechnungen."]}>
         <textarea id="c-info" rows="6" bind:value={c.client_info} maxlength="20000"></textarea></Field>
     </fieldset>
-    <div class="actions"><button class="btn" class:busy disabled={busy}>Speichern</button> <a href={href(backTo)} class="muted">Abbrechen</a></div>
+    <div class="actions">
+      <button class="btn" class:busy disabled={busy}><Icon name="save" size={16} /> Speichern</button>
+      <a href={href(backTo)} class="btn secondary"><Icon name="x" size={16} /> Abbrechen</a>
+      {#if id}<button type="button" class="btn secondary" disabled={busy} onclick={del}><Icon name="trash" size={16} /> Löschen</button>{/if}
+    </div>
   </form>
-  {#if id}<button type="button" class="link quiet" disabled={busy} onclick={del}>Löschen</button>{/if}
 {/if}
 
 <style>
@@ -258,9 +239,5 @@
   fieldset { border: 1px solid var(--line); border-radius: 10px; padding: 8px 16px 4px; margin: 0 0 16px; min-width: 0; }
   legend { font-weight: 700; color: var(--accent); padding: 0 6px; }
   .readonly { margin: 0; }
-  .medlist { margin: 0 0 6px; padding-left: 1.2em; }
-  .help ul { margin: 0; padding-left: 1.2em; }
-  .medbtn { display: inline-flex; width: auto; align-self: flex-start; }
-  .help { display: block; margin-top: 4px; }
   .label { display: block; font-weight: 600; margin-bottom: 4px; }
 </style>

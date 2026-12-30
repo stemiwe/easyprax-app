@@ -78,7 +78,7 @@ pub(crate) fn build(ctx: &Ctx, args: &NotesArgs) -> Result<(Vec<u8>, String)> {
     let pdf = notes_pdf(&doc).map_err(|e| internal(format!("PDF ({e})")))?;
     let name: String = client.short().chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
     let suffix = if args.public_only { "-oeffentlich" } else { "" };
-    Ok((pdf, format!("Sitzungsprotokolle-{}{suffix}.pdf", if name.is_empty() { "Akte".into() } else { name })))
+    Ok((pdf, format!("Sitzungsprotokolle-{}{suffix}.pdf", if name.is_empty() { "Klient".into() } else { name })))
 }
 
 impl Core {

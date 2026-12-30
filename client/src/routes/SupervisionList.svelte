@@ -60,7 +60,7 @@
   }
 </script>
 
-<ListHead title="Supervisionen" newHref={href("/supervisionen/neu")} settings="/einstellungen/supervisionen" />
+<ListHead title="Supervisionen" settings="/einstellungen/supervisionen" />
 {#if error}<p class="msg error" role="alert">{error}</p>{/if}
 <div class="filters wide" role="search">
   <select bind:value={fYear} aria-label="Jahr" class="f-narrow"><option value="">alle Jahre</option>{#each years as y (y)}<option value={y}>{y}</option>{/each}</select>
@@ -89,3 +89,6 @@
   </div>
 {/if}
 {#if !loading}<ListInfo total={rows.length} bind:page {size} noun={["Supervision", "Supervisionen"]} bottom />{/if}
+<div class="actions pagebar">
+  <a class="btn" href={href("/supervisionen/neu")}><Icon name="plus" size={16} /> Neu</a>
+</div>

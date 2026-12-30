@@ -38,6 +38,7 @@
   const todayAppointments = $derived(calendarActive ? appointments.filter((a) => a.date === todayStr && a.status !== "cancelled" && a.status !== "no_show") : []);
   const pastUndocumented = $derived(calendarActive ? appointments.filter((a) => a.client_id && a.status !== "cancelled" && a.status !== "no_show" && a.date < todayStr && !a.session_id) : []);
   const SHOW = 8;
+  const anyUrgentReminder = $derived(appReminders.slice(0, SHOW).some((r) => r.urgent));
   const sync = $derived(app.sync);
 
   async function loadAll(): Promise<void> {
@@ -133,9 +134,12 @@
     {#if !uninvoiced.length && !overdue.length && !unsent.length && !undocumented.length && !pastUndocumented.length && !appReminders.length}<p class="muted">Nichts zu tun.</p>{/if}
     {#if appReminders.length}
       <h3>Kassenanträge &amp; Kontingente ({appReminders.length})</h3>
-      <ul class="plain">
+      <ul class="plain todo-reminders">
         {#each appReminders.slice(0, SHOW) as r (`${r.kind}-${r.client_id}-${r.application_id ?? ""}`)}
-          <li><a href={href(`/klienten/${r.client_id}`)}>{r.client_name}</a> · {r.text}{#if r.urgent} <span class="tag warn">dringend</span>{/if}</li>
+          <li class:has-badge={anyUrgentReminder}>
+            {#if anyUrgentReminder}<span class="todo-badge">{#if r.urgent}<span class="tag warn">dringend</span>{/if}</span>{/if}
+            <span><a href={href(`/klienten/${r.client_id}`)}>{r.client_name}</a> · {r.text}</span>
+          </li>
         {/each}
       </ul>
     {/if}
@@ -170,14 +174,14 @@
     {/if}
     {#if unsent.length}
       <h3>Noch nicht verschickt ({unsent.length})</h3>
-      <ul class="plain">
-        {#each unsent as i (i.id)}<li><a href={href(`/rechnungen/${i.id}`)}>{i.number}</a> · {i.client_name} · {formatDate(i.date)} <span class="tag warn">E-Mail fehlgeschlagen</span></li>{/each}
+      <ul class="plain todo-reminders">
+        {#each unsent as i (i.id)}<li class="has-badge"><span class="todo-badge wide"><span class="tag warn">E-Mail fehlgeschlagen</span></span><span><a href={href(`/rechnungen/${i.id}`)}>{i.number}</a> · {i.client_name} · {formatDate(i.date)}</span></li>{/each}
       </ul>
     {/if}
   </div>
   <RetentionTodo {clients} />
   <div class="card">
-    <h2>Offen ({open.length}){#if overdue.length}&nbsp;· <a href={href("/rechnungen/ueberfaellig")}>{overdue.length} überfällig</a>{/if}</h2>
+    <h2>Offene Rechnungen ({open.length}){#if overdue.length}&nbsp;· <a href={href("/rechnungen/ueberfaellig")}>{overdue.length} überfällig</a>{/if}</h2>
     <table class="reflow">
       <thead><tr><th>Nr.</th><th>{term("Klient:in")}</th><th class="num">Datum</th><th class="num">Betrag</th></tr></thead>
       <tbody>
@@ -196,3 +200,10 @@
     {#if disk && disk.warnings.length && disk.acknowledged} · <a href={href("/einstellungen/sicherheit")}>Hinweise zur Geräteverschlüsselung ({disk.warnings.length})</a>{/if}
   </p>
 {/if}
+
+<style>
+  .todo-reminders li.has-badge { display: flex; align-items: baseline; gap: 8px; }
+  .todo-reminders .todo-badge { flex: 0 0 70px; }
+  .todo-reminders .todo-badge.wide { flex: 0 0 auto; }
+  .todo-reminders .todo-badge .tag { margin-inline: 0; }
+</style>

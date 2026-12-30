@@ -97,14 +97,21 @@
   });
 
   /** Runs one action; whatever happens, the invoice is read again (a failed send may still have finalised it). */
-  async function act(name: string, fn: () => Promise<unknown>, done = ""): Promise<void> {
+  async function act(name: string, fn: () => Promise<unknown>, done = "", redirect = ""): Promise<void> {
     if (busy) return;
     busy = name; error = "";
+    let ok = false;
     try {
       await fn();
+      ok = true;
       if (done) toast(done);
     } catch (e) {
       error = errorText(e);
+    }
+    if (ok && redirect) {
+      busy = "";
+      go(redirect);
+      return;
     }
     try { await reload(); } catch (e) { error ||= errorText(e); }
     busy = "";
@@ -131,25 +138,27 @@
   // The text as edited in the dialog goes out (this mail only; the template stays as it is).
   const send = () => {
     sendOpen = false;
+    const wasLocked = !!invoice?.locked;
     const again = !!invoice?.sent_at;
-    return act("send", () => core("invoice_send", { id, again, subject: mailSubject, body: mailBody }), "Die Rechnung wurde verschickt.");
+    return act("send", () => core("invoice_send", { id, again, subject: mailSubject, body: mailBody }), "Die Rechnung wurde verschickt.", wasLocked ? "" : "/rechnungen");
   };
 
   /** "Als Mail öffnen": the user's own mail program gets the mail with the encrypted PDF attached. */
   async function openMail(): Promise<void> {
     if (!invoice || busy) return;
     if (!(await askAgain("im Mailprogramm öffnen"))) return;
-    if (!invoice.locked && !(await ask("Die Rechnung wird abgeschlossen und im Mailprogramm geöffnet, wo sie sich vor dem Senden noch bearbeiten lässt. Danach lässt sie sich hier nicht mehr ändern.", "Als Mail öffnen"))) return;
+    const wasLocked = !!invoice.locked;
+    if (!wasLocked && !(await ask("Die Rechnung wird abgeschlossen und im Mailprogramm geöffnet, wo sie sich vor dem Senden noch bearbeiten lässt. Danach lässt sie sich hier nicht mehr ändern.", "Als Mail öffnen"))) return;
     await act("mail", async () => {
       await core("invoice_mail_open", { id, again: !!invoice?.sent_at });
       if (demo) toast("Demo: Im Browser gibt es kein Mailprogramm; die Rechnung gilt als verschickt.");
       else toast("Die Mail ist im Mailprogramm geöffnet, mit dem verschlüsselten PDF im Anhang. Bitte dort Absender prüfen und senden.", "ok", 9000);
-    });
+    }, "", wasLocked ? "" : "/rechnungen");
   }
 
   async function finalize(): Promise<void> {
     if (await ask("Rechnung ohne E-Mail abschließen? Sie bekommt damit ihre Nummer; bearbeiten lässt sie sich dann nur noch, solange sie nicht verschickt ist.", "Abschließen")) {
-      await act("finalize", () => core("invoice_finalize", { id }), "Die Rechnung ist abgeschlossen.");
+      await act("finalize", () => core("invoice_finalize", { id }), "Die Rechnung ist abgeschlossen.", "/rechnungen");
     }
   }
 
@@ -328,15 +337,7 @@
   {@const i = invoice}
   {@const isStorno = !!i.cancels_id || i.status === "storno"}
   {@const isCancelled = !!i.cancelled_by || i.status === "storniert"}
-  <div class="row"><h1>{isStorno ? "Stornorechnung" : "Rechnung"} {#if i.locked}{i.number}{:else}<span class="provisional">{i.provisional_number}</span> <span class="tag">Entwurf</span>{/if}</h1>
-    <span class="acts">
-      {#if session}<a class="btn secondary" href={href(`/sitzungen/${session.id}`)}>Zur Sitzung</a>{/if}
-      <button type="button" class="btn secondary" class:busy={busy === "print"} disabled={!!busy || !pdf} onclick={print}>Drucken</button>
-      {#if i.locked}<button type="button" class="btn secondary" class:busy={busy === "export"} disabled={!!busy} onclick={() => (saveOpen = true)}>PDF speichern unter …</button>{/if}
-      {#if i.locked && !i.imported && !i.sent_at && !isStorno && !isCancelled}<button type="button" class="btn secondary" disabled={!!busy} onclick={edit}>Bearbeiten</button>{/if}
-      {#if i.imported && !isStorno && !isCancelled}<a class="btn secondary" href={href(`/rechnungen/${id}/bearbeiten`)}>Bearbeiten</a>{/if}
-      {#if i.locked && !isStorno && !isCancelled}<button type="button" class="btn secondary" class:busy={busy === "cancel"} disabled={!!busy} onclick={openCancel}>Stornieren / Gutschrift</button>{/if}
-    </span></div>
+  <div class="row"><h1>{isStorno ? "Stornorechnung" : "Rechnung"} {#if i.locked}{i.number}{:else}<span class="provisional">{i.provisional_number}</span> <span class="tag">Entwurf</span>{/if}</h1></div>
   <div class:draftcols={!i.locked}>
   {#if !i.locked}<aside class="draftform"><InvoiceForm {id} embedded onsaved={() => reload()} /></aside>{/if}
   <div class="main">
@@ -399,16 +400,16 @@
         {#if i.sent_at && i.sent_to}
           <h2>Verschickt</h2>
           <p>am {formatDateTime(i.sent_at)} an {i.sent_to}.<br><span class="muted">Die Rechnung ist damit abgeschlossen; nur „bezahlt“ lässt sich noch ändern.</span></p>
-          <div class="acts"><button type="button" class="btn secondary" class:busy={busy === "send" || busy === "preview"} disabled={!!busy || !client.email} onclick={openSend} title="Noch einmal über den E-Mail-Versand von easyPrax (fragt vorher nach)">Direkt senden</button>
-            <button type="button" class="btn secondary" class:busy={busy === "mail"} disabled={!!busy} onclick={openMail} title="Noch einmal im eigenen Mailprogramm öffnen (fragt vorher nach)">Als Mail öffnen</button></div>
+          <div class="acts"><button type="button" class="btn secondary" class:busy={busy === "send" || busy === "preview"} disabled={!!busy || !client.email} onclick={openSend} title="Noch einmal über den E-Mail-Versand von easyPrax (fragt vorher nach)"><Icon name="send" size={16} /> Direkt senden</button>
+            <button type="button" class="btn secondary" class:busy={busy === "mail"} disabled={!!busy} onclick={openMail} title="Noch einmal im eigenen Mailprogramm öffnen (fragt vorher nach)"><Icon name="mail" size={16} /> Als Mail öffnen</button></div>
         {:else}
           <h2>Abgeschlossen</h2>
           <p>am {formatDateTime(i.finalized_at)}{#if i.not_sent}; die <strong>E-Mail wurde nicht verschickt</strong>{:else}, ohne E-Mail (zum Drucken){/if}.<br>
             {#if i.edited_at}Zuletzt bearbeitet am {formatDateTime(i.edited_at)}.<br>{/if}
             {#if !i.imported && !isStorno && !isCancelled}<span class="muted">Bis zum Verschicken lässt sich die Rechnung noch bearbeiten; jede Fassung behält ihr PDF.</span>{/if}</p>
           {#if i.not_sent || !i.imported}
-            <div class="acts"><button type="button" class="btn" class:busy={busy === "send" || busy === "preview"} disabled={!!busy || !client.email} onclick={openSend}>{i.not_sent ? "Erneut senden" : "Direkt senden"}</button>
-              <button type="button" class="btn secondary" class:busy={busy === "mail"} disabled={!!busy} onclick={openMail}>Als Mail öffnen</button></div>
+            <div class="acts"><button type="button" class="btn" class:busy={busy === "send" || busy === "preview"} disabled={!!busy || !client.email} onclick={openSend}><Icon name="send" size={16} /> {i.not_sent ? "Erneut senden" : "Direkt senden"}</button>
+              <button type="button" class="btn secondary" class:busy={busy === "mail"} disabled={!!busy} onclick={openMail}><Icon name="mail" size={16} /> Als Mail öffnen</button></div>
           {/if}
         {/if}
         {#if i.imported}<p class="muted">Importiert: Diese Rechnung kam aus einem Datenimport und hat kein gespeichertes PDF; sie lässt sich weiter bearbeiten, ihre Nummer bleibt.</p>
@@ -419,10 +420,10 @@
         <p>Die Vorschau zeigt die Rechnung, wie sie verschickt wird; die Felder links sind direkt änderbar. Die Nummer <span class="provisional">{i.provisional_number}</span> ist vorläufig und wird beim Abschließen vergeben.</p>
         <p><strong>An:</strong> {client.email || "– keine Adresse –"}</p>
         <div class="acts">
-          <button type="button" class="btn" class:busy={busy === "send" || busy === "preview"} disabled={!!busy || !client.email} onclick={openSend} title="Über den E-Mail-Versand von easyPrax (Einstellungen → E-Mail)">Direkt senden</button>
-          <button type="button" class="btn secondary" class:busy={busy === "mail"} disabled={!!busy} onclick={openMail} title="Im eigenen Mailprogramm öffnen und dort vor dem Senden noch bearbeiten">Als Mail öffnen</button>
-          <button type="button" class="btn secondary" class:busy={busy === "finalize"} disabled={!!busy} onclick={finalize}>Ohne E-Mail abschließen</button>
-          <button type="button" class="btn secondary" disabled={!!busy} onclick={del}>Löschen</button>
+          <button type="button" class="btn" class:busy={busy === "send" || busy === "preview"} disabled={!!busy || !client.email} onclick={openSend} title="Über den E-Mail-Versand von easyPrax (Einstellungen → E-Mail)"><Icon name="send" size={16} /> Direkt senden</button>
+          <button type="button" class="btn secondary" class:busy={busy === "mail"} disabled={!!busy} onclick={openMail} title="Im eigenen Mailprogramm öffnen und dort vor dem Senden noch bearbeiten"><Icon name="mail" size={16} /> Als Mail öffnen</button>
+          <button type="button" class="btn secondary" class:busy={busy === "finalize"} disabled={!!busy} onclick={finalize}><Icon name="check" size={16} /> Ohne E-Mail abschließen</button>
+          <button type="button" class="btn secondary" disabled={!!busy} onclick={del}><Icon name="trash" size={16} /> Löschen</button>
         </div>
         {#if !client.email}<p class="muted">Bei dieser Person ist keine E-Mail-Adresse eingetragen: „Direkt senden“ geht nicht; im Mailprogramm lässt sich die Adresse selbst eintragen.</p>{/if}
         <ul class="explain">
@@ -490,6 +491,14 @@
   <h2>{i.locked ? "PDF" : "Vorschau"}</h2>
   {#if pdf}<PdfViewer data={pdf} />{/if}
   </div>
+  </div>
+  <div class="actions pagebar">
+    {#if session}<a class="btn secondary" href={href(`/sitzungen/${session.id}`)}><Icon name="sessions" size={16} /> Zur Sitzung</a>{/if}
+    <button type="button" class="btn secondary" class:busy={busy === "print"} disabled={!!busy || !pdf} onclick={print}><Icon name="print" size={16} /> Drucken</button>
+    {#if i.locked}<button type="button" class="btn secondary" class:busy={busy === "export"} disabled={!!busy} onclick={() => (saveOpen = true)}><Icon name="download" size={16} /> PDF speichern unter …</button>{/if}
+    {#if i.locked && !i.imported && !i.sent_at && !isStorno && !isCancelled}<button type="button" class="btn secondary" disabled={!!busy} onclick={edit}><Icon name="edit" size={16} /> Bearbeiten</button>{/if}
+    {#if i.imported && !isStorno && !isCancelled}<a class="btn secondary" href={href(`/rechnungen/${id}/bearbeiten`)}><Icon name="edit" size={16} /> Bearbeiten</a>{/if}
+    {#if i.locked && !isStorno && !isCancelled}<button type="button" class="btn secondary" class:busy={busy === "cancel"} disabled={!!busy} onclick={openCancel}><Icon name="ban" size={16} /> Stornieren / Gutschrift</button>{/if}
   </div>
 
   <Dialog bind:open={sendOpen} title={i.locked ? "Rechnung erneut senden" : "Rechnung senden"}>

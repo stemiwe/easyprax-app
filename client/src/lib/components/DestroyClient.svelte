@@ -77,7 +77,7 @@
     {/if}
     <h3>Erreicht easyPrax nicht</h3>
     <ul>
-      <li>Verschickte E-Mails, gespeicherte oder gedruckte Dokumente, eigene Sicherungen und Papierakten: bitte selbst vernichten.</li>
+      <li>Verschickte E-Mails, gespeicherte oder gedruckte Dokumente, eigene Sicherungen und Papierunterlagen: bitte selbst vernichten.</li>
       {#if synced}
         <li>Sync-Server: easyPrax bereinigt alte verschlüsselte Pakete und gelöschte Dateien direkt danach am Server (falls offline, später über Einstellungen → Geräte → „Sync-Server bereinigen“).</li>
         <li>Andere Geräte: Sie vernichten die Daten bei ihrer nächsten Synchronisierung, mit einer Version vor 0.3 erst nach dem Update.</li>

@@ -266,6 +266,9 @@ try {
   const invoice1 = new URL(a.url()).hash.slice(1);
   await A.button("Ohne E-Mail abschließen").click();
   await A.button("Abschließen").click();
+  // closing/finalizing a draft returns to the invoice overview; reopen the finalized invoice to verify number + export
+  await a.getByRole("heading", { name: "Rechnungen" }).waitFor();
+  await A.go(invoice1);
   await a.getByRole("heading", { name: "Abgeschlossen" }).waitFor();
   const number1 = Number((await a.locator("h1").textContent()).replace(/\D/g, ""));
   if (!/^\d{7}$/.test(String(number1))) throw new Error(`no invoice number after finalising: ${number1}`);
@@ -385,10 +388,10 @@ try {
   // ---- B has A's data ----
   await B.sync();
   await B.go("/klienten");
-  await b.getByRole("link", { name: "Details: Vera Versuch" }).click();
+  await b.getByRole("link", { name: "Klient:in öffnen: Vera Versuch" }).first().click();
   await b.getByRole("heading", { name: "Vera Versuch" }).waitFor();
   await B.text("Erstes Gespräch").waitFor();
-  await b.getByRole("link", { name: String(number1) }).click();
+  await b.getByRole("link", { name: String(number1), exact: true }).click();
   await B.pdfDrawn();
   await shot(B, "b-invoice-from-a");
   await B.go("/einstellungen/praxis");
@@ -452,19 +455,25 @@ try {
   await B.go(`/rechnungen/neu?klient=${clientPath.split("/").pop()}`);
   await b.waitForFunction(() => document.querySelector("#i-amount")?.value === "95,50");
   await B.button("Speichern").click();
+  await B.button("Ohne E-Mail abschließen").waitFor();
+  const invoiceB = new URL(b.url()).hash.slice(1);
   await B.button("Ohne E-Mail abschließen").click();
   await B.button("Abschließen").click();
+  await b.getByRole("heading", { name: "Rechnungen" }).waitFor({ timeout: 30000 });
+  await B.go(invoiceB);
   await b.getByRole("heading", { name: "Abgeschlossen" }).waitFor({ timeout: 30000 });
   const numberB = Number((await b.locator("h1").textContent()).replace(/\D/g, ""));
   await A.go(invoice2);
   await A.button("Ohne E-Mail abschließen").click();
   await A.button("Abschließen").click();
+  await a.getByRole("heading", { name: "Rechnungen" }).waitFor({ timeout: 30000 });
+  await A.go(invoice2);
   await a.getByRole("heading", { name: "Abgeschlossen" }).waitFor({ timeout: 30000 });
   const numberA = Number((await a.locator("h1").textContent()).replace(/\D/g, ""));
   if ([number1, numberB, numberA].join() !== [number1, number1 + 1, number1 + 2].join()) throw new Error(`invoice numbers not consecutive: ${number1}, B ${numberB}, A ${numberA}`);
   await A.sync();
   await A.go("/rechnungen");
-  await a.getByRole("link", { name: String(numberB) }).waitFor();
+  await a.getByRole("link", { name: String(numberB), exact: true }).waitFor();
   await shot(A, "a-invoices");
   step(`numbers: ${number1} (A), ${numberB} (B), ${numberA} (A)`);
 
@@ -520,7 +529,7 @@ try {
   await b.getByText("anonymisiert", { exact: true }).first().waitFor();
   await shot(B, "b-anonymous-invoice");
   await A.go("/rechnungen"); // the next step locks and expects to come back to this list
-  await a.getByRole("link", { name: String(numberB) }).waitFor();
+  await a.getByRole("link", { name: String(numberB), exact: true }).waitFor();
   step("client destroyed on A: gone on B too, its invoice stays anonymised");
 
   // ---- A: verify calendar, finance, waitlist, groups, export ----
@@ -536,7 +545,7 @@ try {
     await shot(A, `a-${name}`);
   }
   await A.go("/rechnungen");
-  await a.getByRole("link", { name: String(numberB) }).waitFor();
+  await a.getByRole("link", { name: String(numberB), exact: true }).waitFor();
   step("A: calendar, finance, waitlist, groups, and export pages verified");
 
   // ---- A: lock and unlock ----
@@ -549,13 +558,13 @@ try {
   await expecting("wrong_passphrase", async () => {
     await A.button("Entsperren").click();
     await A.text("Passwort").nth(0).waitFor();
-    await a.locator(".msg.error").waitFor({ timeout: 30000 });
+    await a.locator(".msg.error").first().waitFor({ timeout: 30000 });
   });
   await shot(A, "a-unlock-wrong");
   await a.fill("#unlock-pp", PASS_A);
   await A.button("Entsperren").click();
   await a.locator("nav.main").waitFor({ timeout: 30000 });
-  await a.getByRole("link", { name: String(numberB) }).waitFor();
+  await a.getByRole("link", { name: String(numberB), exact: true }).waitFor();
   step("A: locked, wrong passphrase refused, unlocked again on the same page");
 
   // ---- phone width on A ----
@@ -589,7 +598,7 @@ try {
   await C.go(clientPath);
   await c.getByRole("heading", { name: "Vera Versuch" }).waitFor();
   await C.text("Tischlerin").waitFor();
-  await c.getByRole("link", { name: String(numberA) }).click();
+  await c.getByRole("link", { name: String(numberA), exact: true }).click();
   await C.pdfDrawn();
   await C.go("/einstellungen/geraete");
   await C.text("Ersatzgerät C").waitFor();

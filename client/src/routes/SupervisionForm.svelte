@@ -9,6 +9,7 @@
   import { errorText, list, load, remove, save, toast } from "../lib/state.svelte";
   import { formatUnits, parseUnits } from "../lib/units";
   import Field from "../lib/components/Field.svelte";
+  import Icon from "../lib/components/Icon.svelte";
 
   // sessionId: preset when "+ Supervision hinzufügen" on a session page led here.
   let { id = "", sessionId = "" }: { id?: string; sessionId?: string } = $props();
@@ -105,9 +106,9 @@
       <select id="v-session" bind:value={session}><option value="">– keine –</option>
         {#each sessions as s (s.id)}<option value={s.id}>{sessionLabel(s)}</option>{/each}</select></Field>
     <div class="actions">
-      <button class="btn" class:busy disabled={busy}>Speichern</button>
-      <a href={href(backTo)} class="btn secondary">Abbrechen</a>
-      {#if id}<button type="button" class="btn secondary" disabled={busy} onclick={del}>Löschen</button>{/if}
+      <button class="btn" class:busy disabled={busy}><Icon name="save" size={16} /> Speichern</button>
+      <a href={href(backTo)} class="btn secondary"><Icon name="x" size={16} /> Abbrechen</a>
+      {#if id}<button type="button" class="btn secondary" disabled={busy} onclick={del}><Icon name="trash" size={16} /> Löschen</button>{/if}
     </div>
   </form>
 {/if}

@@ -129,9 +129,6 @@
 
 <div class="row listhead">
   <h1>Paare, Familien &amp; Gruppen</h1>
-  <span class="acts">
-    <button type="button" class="btn" onclick={openNew} disabled={!!busy}>+ Neue Gruppe</button>
-  </span>
 </div>
 <div class="tabs" role="navigation" aria-label={term("Bereiche Klient:innen")}>
   <a href={href("/klienten")}>{term("Klient:innen")}</a>
@@ -190,6 +187,9 @@
   {:else}
     <p class="empty">Noch keine Paare, Familien oder Gruppen angelegt.</p>
   {/if}
+</div>
+<div class="actions pagebar">
+  <button type="button" class="btn" onclick={openNew} disabled={!!busy}><Icon name="plus" size={16} /> Neue Gruppe</button>
 </div>
 
 <Dialog bind:open big title={editId ? "Gruppe bearbeiten" : "Neue Gruppe"}>

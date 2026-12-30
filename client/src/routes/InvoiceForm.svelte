@@ -13,6 +13,7 @@
   import { formatUnits, parseUnits } from "../lib/units";
   import Field from "../lib/components/Field.svelte";
   import ClientSelect from "../lib/components/ClientSelect.svelte";
+  import Icon from "../lib/components/Icon.svelte";
 
   // Number of an imported invoice being edited (it stays final), else null.
   let imported = $state<number | null>(null);
@@ -303,8 +304,8 @@
     <fieldset><legend>Bemerkungen</legend>
       <Field label="Bemerkungen" id="i-remarks" help="Nur intern, nicht auf der Rechnung."><input id="i-remarks" type="text" bind:value={remarks} maxlength="300" autocomplete="off"></Field>
     </fieldset>
-    <div class="actions"><button class="btn" class:busy disabled={busy}>{revising ? "Neue Fassung speichern" : "Speichern"}</button>
-      {#if !embedded}<a href={href(id ? `/rechnungen/${id}` : "/rechnungen")} class="muted">Abbrechen</a>{/if}</div>
+    <div class="actions"><button class="btn" class:busy disabled={busy}><Icon name="save" size={16} /> {revising ? "Neue Fassung speichern" : "Speichern"}</button>
+      {#if !embedded}<a href={href(id ? `/rechnungen/${id}` : "/rechnungen")} class="btn secondary"><Icon name="x" size={16} /> Abbrechen</a>{/if}</div>
   </form>
   {#if embedded}<ul class="explain muted"><li>Änderungen werden gespeichert, die Vorschau aktualisiert sich.</li></ul>
   {:else if revising}<p class="muted">„Bezahlt“ wird auf der Rechnung selbst gesetzt.</p>

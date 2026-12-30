@@ -82,7 +82,7 @@
   }
 </script>
 
-<ListHead title={term("Klient:innen")} newHref={href("/klienten/neu")} settings="/einstellungen/praxis" />
+<ListHead title={term("Klient:innen")} settings="/einstellungen/praxis" />
 <div class="tabs" role="navigation" aria-label={term("Bereiche Klient:innen")}>
   <a href={href("/klienten")} class="active" aria-current="page">{term("Klient:innen")}</a>
   <a href={href("/warteliste")}>Warteliste</a>
@@ -118,7 +118,7 @@
       <tbody>
         {#each pageRows as r (r.c.id)}
           <tr class:closed={r.c.closed}>
-            <td class="fit"><a href={href(`/klienten/${r.c.id}`)} aria-label="Details: {r.c.full_name}">{r.c.kuerzel}</a></td>
+            <td class="fit"><a href={href(`/klienten/${r.c.id}`)} title={term("Klient:in öffnen")} aria-label="{term('Klient:in')} öffnen: {r.c.full_name}">{r.c.kuerzel}</a></td>
             <td data-label="Nachname">{r.c.last_name}{#if r.c.comment}{" "}<button type="button" class="noteicon" data-tip={r.c.comment} aria-label="Kommentar: {r.c.comment}"><Icon name="note" size={16} /></button>{/if}</td>
             <td data-label="Vorname">{r.c.first_name}</td>
             <td data-label="E-Mail">{r.c.email}</td><td data-label="Kasse">{r.c.insurer}</td>
@@ -127,10 +127,11 @@
             <td class="num" data-label="Sitzungen">{r.c.sitting_count ?? 0}</td>
             <td class="num" data-label="Einheiten">{formatUnits(r.c.unit_total ?? 0)}</td>
             <td class="num" data-label="Behandlungen">{r.c.session_count ?? 0}</td>
-            <td class="check" data-label="Ärztliche Bestätigung">{#if r.c.medical}<span class="yes" role="img" aria-label="vorhanden" data-tip={r.c.medical_files?.length ? "Ärztliche Bestätigung hochgeladen" : "Ärztliche Bestätigung gesehen"}>✓</span>
+            <td class="check" data-label="Ärztliche Bestätigung">{#if r.c.medical}<span class="yes" role="img" aria-label="vorhanden" data-tip={r.c.medical_uploaded || r.c.medical_files?.length ? "Ärztliche Bestätigung hochgeladen" : "Ärztliche Bestätigung gesehen"}>✓</span>
               {:else}<span class="nope" role="img" aria-label="fehlt" data-tip="Keine ärztliche Bestätigung">✗</span>{/if}</td>
             <td class="num" data-label="Letzte Sitzung">{formatDate(r.last) || "–"}</td>
             <td class="rowacts">
+              <a class="act" href={href(`/klienten/${r.c.id}`)} title={term("Klient:in öffnen")} aria-label="{term('Klient:in')} öffnen: {r.c.full_name}"><Icon name="search" /></a>
               <a class="act" href={href(`/sitzungen/neu?klient=${r.c.id}`)} title="Neue Sitzung" aria-label="Neue Sitzung: {r.c.full_name}"><span class="plus" aria-hidden="true">+</span><Icon name="sessions" /></a>
               <a class="act" href={href(`/rechnungen/neu?klient=${r.c.id}`)} title="Neue Rechnung" aria-label="Neue Rechnung: {r.c.full_name}"><span class="plus" aria-hidden="true">+</span><Icon name="money" /></a>
               <a class="act" href={href(`/klienten/${r.c.id}/bearbeiten`)} title="Bearbeiten" aria-label="Bearbeiten: {r.c.full_name}"><Icon name="edit" /></a>
@@ -146,6 +147,9 @@
   {/if}
 </div>
 {#if !loading}<ListInfo total={shown.length} bind:page {size} noun={[term("Klient:in"), term("Klient:innen")]} bottom />{/if}
+<div class="actions pagebar">
+  <a class="btn" href={href("/klienten/neu")}><Icon name="plus" size={16} /> Neu</a>
+</div>
 
 <style>
   .check { text-align: center; }

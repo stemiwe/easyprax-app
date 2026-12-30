@@ -1076,6 +1076,25 @@ function svnrFull(c: Client): string {
   return d && /^\d{4}$/.test(c.svnr) ? `${c.svnr} ${d.slice(8, 10)}${d.slice(5, 7)}${d.slice(2, 4)}` : c.svnr;
 }
 
+const MEDICAL_FILE_LABEL = "Ärztliche Bestätigung";
+function isMedicalLabel(label: string | undefined): boolean {
+  const l = (label ?? "").trim().toLowerCase();
+  return l.includes("ärztliche bestätigung") || l.includes("aerztliche bestaetigung");
+}
+function unifiedClientFiles(c: Client): BlobRef[] {
+  const out: BlobRef[] = clone(c.files ?? []);
+  for (const m of c.medical_files ?? []) {
+    if (out.some((f) => f.id === m.id)) continue;
+    const mapped = clone(m);
+    if (!(mapped.label ?? "").trim()) mapped.label = MEDICAL_FILE_LABEL;
+    out.push(mapped);
+  }
+  return out;
+}
+function hasMedicalFile(c: Client): boolean {
+  return !!(c.medical_files?.length) || (c.files ?? []).some((f) => isMedicalLabel(f.label));
+}
+
 function outClient(c: Client): Client {
   const own = [...s.t.session.values()].filter((x) => x.client_id === c.id);
   const counting = own.filter(sessionCounts);
@@ -1096,7 +1115,9 @@ function outClient(c: Client): Client {
     quota_approved, quota_covered, quota_left, quota_over,
     start, kuerzel: short, kuerzel_duplicate: same > 1,
     last_date: lastDate(c.id), retention_over: retentionOver(c.id),
-    medical_files: clone(c.medical_files ?? []), medical_seen: !!c.medical_seen, client_info: c.client_info ?? "", medical: !!c.medical_seen || !!c.medical_files?.length,
+    files: unifiedClientFiles(c),
+    medical_files: clone(c.medical_files ?? []), medical_seen: !!c.medical_seen, client_info: c.client_info ?? "",
+    medical_uploaded: hasMedicalFile(c), medical: !!c.medical_seen || hasMedicalFile(c),
   };
 }
 
@@ -1171,7 +1192,7 @@ function editFinal(id: Id, fields: Record<string, unknown>): Invoice {
   if (cancelledById(id)) invalid("Eine stornierte Rechnung lässt sich nicht bearbeiten.");
   if (cur.sent_at || [...s.t.mail_log.values()].some((m) => m.invoice_id === id && m.ok)) fail("already_sent", "Diese Rechnung wurde schon verschickt und lässt sich nicht mehr bearbeiten.");
   const { session_id: _, ...f } = fields;
-  if ("client_id" in f && f.client_id !== cur.client_id) invalid("Zu welcher Akte die Rechnung gehört, lässt sich nach dem Abschließen nicht mehr ändern.");
+  if ("client_id" in f && f.client_id !== cur.client_id) invalid("Zu welcher Person die Rechnung gehört, lässt sich nach dem Abschließen nicht mehr ändern.");
   if (isDate(f.date) && f.date.slice(0, 4) !== cur.date.slice(0, 4)) invalid("Datum: Das Jahr muss gleich bleiben, weil es in der Rechnungsnummer steckt.");
   const version = (i: Stored<Invoice>, at: string): InvoiceVersion => {
     const blob = uuid7();
@@ -1208,7 +1229,7 @@ function destroyClient(id: Id, confirm: string): DestroyResult {
   practice();
   if (confirm.trim() !== "VERNICHTEN") invalid("Zur Bestätigung bitte „VERNICHTEN“ eingeben.");
   if (multiDeviceOffline()) fail("offline", "Zum Vernichten ist eine Verbindung zum Sync-Server nötig, damit der Stand aller Geräte bekannt ist.");
-  const c = s.t.client.get(id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
+  const c = s.t.client.get(id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).");
   if (!retentionOver(id)) fail("retention", "Die Daten lassen sich erst 10 Jahre nach der letzten Sitzung und der letzten Rechnung vernichten.");
   const out: DestroyResult = { sessions: 0, invoices: 0, drafts: 0, mail_log: 0 };
   const drop = (refs: { id: Id }[] = []) => refs.forEach((r) => { s.blobs.delete(r.id); s.refs.delete(r.id); });
@@ -1303,7 +1324,7 @@ function invoiceKindOfSession(x: Session): InvoiceKind {
 }
 
 function defaults(a: { client_id: Id; session_id?: Id; kind?: InvoiceKind; units?: number }): InvoiceDefaults {
-  const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
+  const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).");
   const p = practice();
   let kind: InvoiceKind = a.kind ?? "T";
   const valid = (u: unknown): u is number => typeof u === "number" && hasTwoPlaces(u) && u >= 0.01 && u <= 999.99;
@@ -1343,13 +1364,23 @@ function checkTexts(fields: Record<string, unknown>, names: string[], known: Set
 
 function changed(): void { if (s.sync.server_url) s.sync.pending += 1; }
 
-/** The UI's file list as stored refs: every file must have been uploaded with `blob_put`. */
+/** The UI's file list as stored refs: every file must have been uploaded with `blob_put`. Preserves optional labels. */
 function filesIn(value: unknown): BlobRef[] {
+  if (value === null) return [];
   if (!Array.isArray(value)) invalid("Ungültige Datei-Angabe.");
   const out: BlobRef[] = [];
-  for (const x of value as { id?: Id }[]) {
+  for (const x of value as { id?: Id; label?: unknown }[]) {
     const ref = s.refs.get(String(x?.id)) ?? fail("not_found", "Diese Datei ist nicht (mehr) vorhanden.");
-    if (!out.some((o) => o.id === ref.id)) out.push(clone(ref));
+    if (out.some((o) => o.id === ref.id)) continue;
+    const entry = clone(ref);
+    if (x && "label" in x) {
+      if (x.label !== null && x.label !== undefined && typeof x.label !== "string") invalid("Datei-Label: bitte nur Text angeben.");
+      const label = typeof x.label === "string" ? x.label.trim() : "";
+      if ([...label].length > 120) invalid("Datei-Label: höchstens 120 Zeichen.");
+      if (label) entry.label = label;
+      else delete entry.label;
+    }
+    out.push(entry);
   }
   return out;
 }
@@ -1536,10 +1567,13 @@ function saveRecord(type: RecordType, id: Id | undefined, fields: Record<string,
       return clone(next);
     }
     case "client": {
-      for (const k of ["full_name", "svnr_full", "unit_fee", "session_count", "sitting_count", "unit_total", "quota_approved", "quota_covered", "quota_left", "quota_over", "salutation_text", "created_at", "start", "kuerzel_duplicate", "ended_on", "medical", "video_links"]) delete f[k];
-      if ("files" in f) f.files = filesIn(f.files);
-      if ("medical_files" in f) f.medical_files = filesIn(f.medical_files);
-      const cur = id ? s.t.client.get(id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).") : null;
+      for (const k of ["full_name", "svnr_full", "unit_fee", "session_count", "sitting_count", "unit_total", "quota_approved", "quota_covered", "quota_left", "quota_over", "salutation_text", "created_at", "start", "kuerzel_duplicate", "ended_on", "medical", "medical_uploaded", "video_links"]) delete f[k];
+      const hasFiles = "files" in f;
+      const hasMedFiles = "medical_files" in f;
+      if (hasFiles) f.files = filesIn(f.files);
+      if (hasMedFiles) f.medical_files = filesIn(f.medical_files);
+      else if (hasFiles) f.medical_files = [];
+      const cur = id ? s.t.client.get(id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).") : null;
       const next: Client = {
         id: cur?.id ?? uuid7(), first_name: "", last_name: "", title_pre: "", title_post: "", gender: "", salutation: "", email: "",
         street: "", zip_code: "", city: "", phone: "", occupation: "", birth_date: null, svnr: "", insurer: "", diagnosis: "",
@@ -1610,7 +1644,7 @@ function saveRecord(type: RecordType, id: Id | undefined, fields: Record<string,
       if ([...next.note].length > 2000) invalid("Notiz: höchstens 2000 Zeichen.");
       if (next.group_id && !s.t.client_group.has(next.group_id)) invalid("Die gewählte Gruppe gibt es nicht (mehr).");
       if (next.client_id) {
-        if (!s.t.client.has(next.client_id)) invalid("Die gewählte Akte gibt es nicht (mehr).");
+        if (!s.t.client.has(next.client_id)) invalid("Die gewählte Person gibt es nicht (mehr).");
       } else if (!next.title && !next.group_id) {
         invalid("Bitte eine Person, eine Gruppe oder einen Titel für den Termin angeben.");
       }
@@ -1627,7 +1661,7 @@ function saveRecord(type: RecordType, id: Id | undefined, fields: Record<string,
       if (next.units !== null && !validUnits(next.units, 99.99)) invalid("Einheiten: bitte eine Zahl von 0,01 bis 99,99 eingeben (oder leer lassen).");
       if (next.units !== null) next.units = unitsHundredths(next.units) / 100;
       if (next.units && !next.minutes) next.minutes = durationOf(next.units)?.minutes ?? Math.max(1, unitsMinutes(next.units, practice().minutes_per_unit));
-      if (cur && next.client_id !== cur.client_id) invalid("Die Sitzung gehört zu einer Akte und lässt sich nicht verschieben.");
+      if (cur && next.client_id !== cur.client_id) invalid("Die Sitzung gehört zu einer anderen Person und lässt sich nicht verschieben.");
       if (!s.t.client.has(next.client_id)) invalid("Bitte eine Klientin / einen Klienten wählen.");
       if (!isDate(next.date)) invalid("Datum: bitte ein Datum eingeben.");
       if (next.kind_id && !s.t.session_kind.has(next.kind_id)) next.kind_id = null;
@@ -1681,7 +1715,7 @@ function saveRecord(type: RecordType, id: Id | undefined, fields: Record<string,
       if (!Number.isInteger(next.vat_rate) || next.vat_rate < 0 || next.vat_rate > 990) invalid("USt-Satz: 0 bis 99 %.");
       if (next.session_id) {
         if (!s.t.session.has(next.session_id)) next.session_id = null;
-        else if (s.t.session.get(next.session_id)!.client_id !== next.client_id) invalid("Die Sitzung gehört zu einer anderen Akte.");
+        else if (s.t.session.get(next.session_id)!.client_id !== next.client_id) invalid("Die Sitzung gehört zu einer anderen Person.");
         else if ([...s.t.invoice.values()].some((i) => i.id !== next.id && i.session_id === next.session_id)) invalid("Zu dieser Sitzung gibt es schon eine Rechnung.");
       }
       // Older drafts (service null) keep the old rule: the kind comes from the linked session; one that loses it goes
@@ -1865,7 +1899,7 @@ function saveRecord(type: RecordType, id: Id | undefined, fields: Record<string,
         id: cur?.id ?? uuid7(), client_id: "", template_id: null, kind: "BR", title: "", date: today(), recipient: "", body: "",
         finalized_at: null, created_at: cur?.created_at ?? at, ...cur, ...f, updated_at: at,
       } as Stored<Report>;
-      if (cur && next.client_id !== cur.client_id) invalid("Das Dokument gehört zu einer Akte und lässt sich nicht verschieben.");
+      if (cur && next.client_id !== cur.client_id) invalid("Das Dokument gehört zu einer anderen Person und lässt sich nicht verschieben.");
       if (!s.t.client.has(next.client_id)) invalid("Bitte eine Klientin / einen Klienten wählen.");
       next.kind = String(next.kind ?? "").trim() as ReportKind;
       next.title = String(next.title ?? "").trim();
@@ -1905,14 +1939,14 @@ function saveRecord(type: RecordType, id: Id | undefined, fields: Record<string,
         id: cur?.id ?? uuid7(), client_id: "", session_id: null, date: today(), selections: {}, text: "",
         created_at: cur?.created_at ?? at, ...cur, ...f, updated_at: at,
       } as StatusFinding;
-      if (cur && next.client_id !== cur.client_id) invalid("Der Befund gehört zu einer Akte und lässt sich nicht verschieben.");
+      if (cur && next.client_id !== cur.client_id) invalid("Der Befund gehört zu einer anderen Person und lässt sich nicht verschieben.");
       if (!s.t.client.has(next.client_id)) invalid("Bitte eine Klientin / einen Klienten wählen.");
       if (!isDate(next.date)) invalid("Datum: bitte ein gültiges Datum eingeben.");
       next.session_id = next.session_id ? String(next.session_id).trim() || null : null;
       if (next.session_id) {
         const sess = s.t.session.get(next.session_id);
         if (!sess) next.session_id = null;
-        else if (sess.client_id !== next.client_id) invalid("Die gewählte Sitzung gehört zu einer anderen Akte.");
+        else if (sess.client_id !== next.client_id) invalid("Die gewählte Sitzung gehört zu einer anderen Person.");
       }
       const cleanSel: Record<string, string[]> = {};
       for (const [k, vals] of Object.entries(next.selections ?? {})) {
@@ -1944,7 +1978,7 @@ function saveRecord(type: RecordType, id: Id | undefined, fields: Record<string,
         id: cur?.id ?? uuid7(), client_id: "", name: "", date: today(), scores: "", interpretation: "",
         created_at: cur?.created_at ?? nowIso(), ...cur, ...f,
       } as TestResult;
-      if (cur && next.client_id !== cur.client_id) invalid("Das Testergebnis gehört zu einer Akte und lässt sich nicht verschieben.");
+      if (cur && next.client_id !== cur.client_id) invalid("Das Testergebnis gehört zu einer anderen Person und lässt sich nicht verschieben.");
       if (!s.t.client.has(next.client_id)) invalid("Bitte eine Klientin / einen Klienten wählen.");
       next.name = String(next.name ?? "").trim();
       if (!next.name) invalid("Bitte ein Testverfahren angeben.");
@@ -1970,7 +2004,7 @@ function saveRecord(type: RecordType, id: Id | undefined, fields: Record<string,
         (next as unknown as Record<string, string>)[k] = String(next[k] ?? "").trim();
       }
       next.note = String(next.note ?? "").replace(/\r\n/g, "\n").trimEnd();
-      if (cur && next.client_id !== cur.client_id) invalid("Der Antrag gehört zu einer Akte und lässt sich nicht verschieben.");
+      if (cur && next.client_id !== cur.client_id) invalid("Der Antrag gehört zu einer anderen Person und lässt sich nicht verschieben.");
       if (!s.t.client.has(next.client_id)) invalid("Bitte eine Klientin / einen Klienten wählen.");
       if (!["OEGK", "SVS", "BVAEB", "KFA", "X"].includes(next.insurer)) invalid("Versicherungsträger: ÖGK, SVS, BVAEB, KFA oder andere.");
       if (next.insurer === "OEGK") {
@@ -2009,7 +2043,7 @@ function saveRecord(type: RecordType, id: Id | undefined, fields: Record<string,
       } as ApprovedQuota;
       next.approved_on = String(next.approved_on ?? "").trim();
       next.note = String(next.note ?? "").trim();
-      if (cur && next.client_id !== cur.client_id) invalid("Das Kontingent gehört zu einer Akte und lässt sich nicht verschieben.");
+      if (cur && next.client_id !== cur.client_id) invalid("Das Kontingent gehört zu einer anderen Person und lässt sich nicht verschieben.");
       if (!s.t.client.has(next.client_id)) invalid("Bitte eine Klientin / einen Klienten wählen.");
       next.sessions = Number(next.sessions);
       if (!Number.isInteger(next.sessions) || next.sessions < 1 || next.sessions > 500) invalid("Bewilligte Sitzungen: 1 bis 500.");
@@ -2101,7 +2135,7 @@ function saveRecord(type: RecordType, id: Id | undefined, fields: Record<string,
         id: cur?.id ?? uuid7(), client_id: "", date: today(), kind: "notiz", title: "", note: "",
         created_at: cur?.created_at ?? nowIso(), ...cur, ...f,
       } as ClientEvent;
-      if (cur && next.client_id !== cur.client_id) invalid("Der Eintrag gehört zu einer Akte und lässt sich nicht verschieben.");
+      if (cur && next.client_id !== cur.client_id) invalid("Der Eintrag gehört zu einer anderen Person und lässt sich nicht verschieben.");
       if (!s.t.client.has(next.client_id)) invalid("Bitte eine Klientin / einen Klienten wählen.");
       next.date = String(next.date ?? "").trim();
       next.kind = String(next.kind ?? "").trim() as ClientEventKind;
@@ -2159,11 +2193,11 @@ function outSupervision(x: Supervision): Supervision {
 function removeRecord(type: RecordType, id: Id): {} {
   switch (type) {
     case "client": {
-      if (!s.t.client.has(id)) fail("not_found", "Diese Akte gibt es nicht (mehr).");
+      if (!s.t.client.has(id)) fail("not_found", "Diese Person gibt es nicht (mehr).");
       const n = [...s.t.invoice.values()].filter((i) => i.client_id === id).length;
-      if (n) fail("has_invoices", `Zu dieser Akte gibt es ${n === 1 ? "eine Rechnung" : `${n} Rechnungen`}: Sie lässt sich wegen der Aufbewahrungspflicht nicht löschen. Die Akte stattdessen abschließen (Häkchen „Abgeschlossen“ beim Bearbeiten).`);
+      if (n) fail("has_invoices", `Zu dieser Person gibt es ${n === 1 ? "eine Rechnung" : `${n} Rechnungen`}: Sie lässt sich wegen der Aufbewahrungspflicht nicht löschen. Stattdessen als abgeschlossen markieren (Häkchen „Abgeschlossen“ beim Bearbeiten).`);
       const reps = [...s.t.report.values()].filter((r) => r.client_id === id);
-      if (reps.some((r) => !!r.finalized_at)) fail("has_reports", "Zu dieser Akte gibt es abgeschlossene Dokumente: Sie lässt sich nicht löschen. Die Akte stattdessen abschließen (Häkchen „Abgeschlossen“ beim Bearbeiten).");
+      if (reps.some((r) => !!r.finalized_at)) fail("has_reports", "Zu dieser Person gibt es abgeschlossene Dokumente: Sie lässt sich nicht löschen. Stattdessen als abgeschlossen markieren (Häkchen „Abgeschlossen“ beim Bearbeiten).");
       for (const r of reps) s.t.report.delete(r.id);
       for (const x of [...s.t.session.values()]) if (x.client_id === id) s.t.session.delete(x.id);
       for (const ap of [...s.t.appointment.values()]) if (ap.client_id === id) s.t.appointment.delete(ap.id);
@@ -2587,9 +2621,9 @@ export function confirmationSentence(c: Client, date: string, start: string, min
 }
 
 function infoReady(c: Client, needEmail: boolean): void {
-  if (!(c.client_info ?? "").trim()) invalid("In der Akte stehen noch keine Informationen (Bearbeiten → Informationen).");
-  if (needEmail && !c.email) fail("no_email", "In der Akte ist keine E-Mail-Adresse eingetragen.");
-  if (!c.invoice_password) invalid("In der Akte fehlt das Passwort für Rechnungen.");
+  if (!(c.client_info ?? "").trim()) invalid("Bei dieser Person stehen noch keine Informationen (Bearbeiten → Informationen).");
+  if (needEmail && !c.email) fail("no_email", "Bei dieser Person ist keine E-Mail-Adresse eingetragen.");
+  if (!c.invoice_password) invalid("Bei dieser Person fehlt das Passwort für Rechnungen.");
 }
 
 function infoSubject(): string {
@@ -2600,7 +2634,7 @@ function infoSubject(): string {
 
 function infoPdf(c: Client): string {
   const text = (c.client_info ?? "").trim();
-  if (!text) invalid("In der Akte stehen noch keine Informationen (Bearbeiten → Informationen).");
+  if (!text) invalid("Bei dieser Person stehen noch keine Informationen (Bearbeiten → Informationen).");
   return mockPdf(letterLines(`Informationen für ${fullName(c)}`, text.split(/\n\n+/), false));
 }
 
@@ -2639,7 +2673,7 @@ function editedMail(a: { subject?: unknown; body?: unknown }): { subject: string
 function send(i: Stored<Invoice>, again = false, edit: { subject: string; body: string } | null = null): Invoice {
   const c = s.t.client.get(i.client_id)!;
   if (i.sent_at && !again) fail("already_sent", "Diese Rechnung wurde schon verschickt.");
-  if (!c.email) fail("no_email", "In der Akte ist keine E-Mail-Adresse eingetragen.");
+  if (!c.email) fail("no_email", "Bei dieser Person ist keine E-Mail-Adresse eingetragen.");
   smtpReady();
   finalize(i);
   const preview = { ...mailPreview(i), ...(edit ?? {}) };
@@ -2804,11 +2838,11 @@ function dueReminders() {
 
 function sendAppointmentMail(a: { id?: Id; kind?: string; subject?: string; body?: string; mode?: string }): { to: string } {
   const ap = outAppointment(s.t.appointment.get(a.id ?? "") ?? fail("not_found", "Termin nicht gefunden."));
-  const c = (ap.client_id ? s.t.client.get(ap.client_id) : undefined) ?? fail("invalid", "Dieser Termin ist keiner Akte zugeordnet.");
+  const c = (ap.client_id ? s.t.client.get(ap.client_id) : undefined) ?? fail("invalid", "Dieser Termin ist keiner Person zugeordnet.");
   const kind = (a.kind || "invite") as "invite" | "remind" | "cancel";
   if (!["invite", "remind", "cancel"].includes(kind)) invalid("Unbekannte E-Mail-Art (invite, remind oder cancel).");
   const viaProgram = a.mode === "program";
-  if (!viaProgram && !c.email) fail("no_email", "In der Akte ist keine E-Mail-Adresse eingetragen.");
+  if (!viaProgram && !c.email) fail("no_email", "Bei dieser Person ist keine E-Mail-Adresse eingetragen.");
   if (!viaProgram) smtpReady();
   const defSubject = `${kind === "cancel" ? "Terminabsage" : kind === "remind" ? "Terminerinnerung" : "Terminbestätigung"}: ${formatDate(ap.date)} um ${ap.start_time} Uhr`;
   const subject = typeof a.subject === "string" && a.subject.trim() ? a.subject.trim() : defSubject;
@@ -3106,7 +3140,7 @@ function buildStatement(a: { client_id: Id; from?: string | null; to?: string | 
   if (from && !isDate(from)) invalid("Von-Datum: bitte ein gültiges Datum eingeben.");
   if (to && !isDate(to)) invalid("Bis-Datum: bitte ein gültiges Datum eingeben.");
   if (from && to && from > to) invalid("Der Zeitraum ist ungültig: „Von“ liegt nach „Bis“.");
-  const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
+  const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).");
   const sessions = [...s.t.session.values()]
     .filter((x) => x.client_id === c.id && (!from || x.date >= from) && (!to || x.date <= to) && (a.all_sessions || sessionCounts(x)))
     .sort((x, y) => x.date.localeCompare(y.date) || x.created_at.localeCompare(y.created_at) || x.id.localeCompare(y.id));
@@ -3115,13 +3149,13 @@ function buildStatement(a: { client_id: Id; from?: string | null; to?: string | 
     { text: `${fullName(c)}${c.svnr ? ` · SVNR ${svnrFull(c)}` : ""}`, gap: 10 },
     ...sessions.map((x) => ({ text: `${formatDate(x.date)} · ${x.minutes ?? practice().minutes_per_unit} Min.` })),
   ];
-  const tag = shortOf(c).replace(/[^A-Za-z0-9_-]/g, "") || "Akte";
+  const tag = shortOf(c).replace(/[^A-Za-z0-9_-]/g, "") || "Klient";
   const filename = a.insurer ? `Leistungsnachweis-Kasse-${tag}.pdf` : `Leistungsnachweis-${tag}.pdf`;
   return { pdf: mockPdf(lines), filename, count: sessions.length };
 }
 
 function buildReportPrefill(a: Record<string, any>): ReportPrefill {
-  const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
+  const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).");
   const p = practice();
   const clean = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : "");
   const dateStr = clean(a.date) || today();
@@ -3307,7 +3341,7 @@ function buildReportsReminders(todayStr: string): ReportsReminders {
 }
 
 function buildClientChronology(clientId: Id): ChronologyResult {
-  if (!s.t.client.has(clientId)) fail("not_found", "Diese Akte gibt es nicht (mehr).");
+  if (!s.t.client.has(clientId)) fail("not_found", "Diese Person gibt es nicht (mehr).");
   const items: ChronologyItem[] = [];
   for (const x of (listRecords({ type: "session", client_id: clientId }) as Session[])) {
     const k = x.kind_id ? s.t.session_kind.get(x.kind_id) : undefined;
@@ -3369,7 +3403,7 @@ function buildClientChronology(clientId: Id): ChronologyResult {
 }
 
 function buildClientNotesText(clientId: Id): string {
-  if (!s.t.client.has(clientId)) fail("not_found", "Diese Akte gibt es nicht (mehr).");
+  if (!s.t.client.has(clientId)) fail("not_found", "Diese Person gibt es nicht (mehr).");
   const sessions = (listRecords({ type: "session", client_id: clientId }) as Session[]).reverse();
   return sessions.map((x) => {
     const k = x.kind_id ? s.t.session_kind.get(x.kind_id) : undefined;
@@ -3578,7 +3612,7 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
       const i = named(a.id);
       const c = s.t.client.get(i.client_id)!;
       if (i.sent_at && !a.again) fail("already_sent", "Diese Rechnung wurde schon verschickt.");
-      if (!c.invoice_password) invalid("In der Akte fehlt das Passwort für Rechnungen.");
+      if (!c.invoice_password) invalid("Bei dieser Person fehlt das Passwort für Rechnungen.");
       finalize(i);
       const preview = mailPreview(i);
       i._send_failed = false;
@@ -3655,10 +3689,10 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
     case "reminder_mail_open": {
       const rem = s.t.reminder.get(a.id) ?? fail("not_found", "Diese Mahnung gibt es nicht (mehr).");
       const inv = named(rem.invoice_id);
-      const c = s.t.client.get(rem.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
+      const c = s.t.client.get(rem.client_id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).");
       const viaProgram = cmd === "reminder_mail_open" || String(a.mode ?? "").trim() === "program";
-      if (!viaProgram && !c.email) fail("no_email", "In der Akte ist keine E-Mail-Adresse eingetragen.");
-      if (!c.invoice_password) invalid("In der Akte fehlt das Passwort für Rechnungen.");
+      if (!viaProgram && !c.email) fail("no_email", "Bei dieser Person ist keine E-Mail-Adresse eingetragen.");
+      if (!c.invoice_password) invalid("Bei dieser Person fehlt das Passwort für Rechnungen.");
       if (!viaProgram) smtpReady();
       const subject = `${reminderTitle(rem.level)} – Rechnung Nr. ${inv.number ?? ""}`;
       if (!viaProgram && c.email.toLowerCase().includes("fehler")) {
@@ -3675,7 +3709,7 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
       if (!s.blobs.has(a.id)) fail("not_found", "Diese Datei ist nicht (mehr) vorhanden.");
       return {}; // no file system in the browser: the UI offers a download instead
     case "client_notes_pdf": {
-      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
+      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).");
       const fields = sorted(s.t.session_field);
       const own = [...s.t.session.values()].filter((x) => x.client_id === c.id).map(outSession).sort((x, y) => (x.nr ?? 0) - (y.nr ?? 0));
       const lines: PdfLine[] = [{ text: "Sitzungsprotokolle", size: 18, bold: true }, { text: `${fullName(c)} · ${a.public_only ? "nur öffentliche Felder" : "alle Felder"}` }];
@@ -3687,7 +3721,7 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
       return { pdf: mockPdf(lines), filename: `Sitzungsprotokolle-${shortOf(c)}${a.public_only ? "-oeffentlich" : ""}.pdf` };
     }
     case "client_notes_export":
-      if (!s.t.client.has(a.client_id)) fail("not_found", "Diese Akte gibt es nicht (mehr).");
+      if (!s.t.client.has(a.client_id)) fail("not_found", "Diese Person gibt es nicht (mehr).");
       return {}; // no file system in the browser: the UI offers the preview PDF as a download
     // letters (letters.rs): Zeitbestätigung of a session, information for the client as an encrypted ZIP
     case "session_time_confirmation": {
@@ -3702,11 +3736,11 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
       return { session, file: clone(ref), pdf };
     }
     case "client_info_pdf": {
-      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
+      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).");
       return { pdf: infoPdf(c), filename: "Informationen.pdf" };
     }
     case "client_info_send": {
-      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
+      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).");
       infoReady(c, true);
       smtpReady();
       const subject = infoSubject();
@@ -3721,7 +3755,7 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
     }
     case "client_info_mail_open": {
       // Simulated: no mail program and no file system in the browser.
-      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
+      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).");
       infoReady(c, false);
       addLog({ client_id: c.id, invoice_id: null, recipient: c.email, kind: "info", subject: infoSubject(), ok: true, error: "", via: "program" });
       changed();
@@ -3790,11 +3824,11 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
     case "report_finalize": {
       const r = s.t.report.get(a.id) ?? fail("not_found", "Dieses Dokument gibt es nicht (mehr).");
       if (r.finalized_at) fail("finalized", "Dieses Dokument ist schon abgeschlossen.");
-      const c = s.t.client.get(r.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
+      const c = s.t.client.get(r.client_id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).");
       const pdf = mockPdf(letterLines(r.title || reportKindLabel(r.kind), r.body.split(/\n\n+/), true));
       const pdfId = uuid7();
       const base = (r.title.trim() || reportKindLabel(r.kind)).replace(/[^A-Za-z0-9_-]/g, "-").replace(/^-+|-+$/g, "") || "Dokument";
-      const short = shortOf(c).replace(/[^A-Za-z0-9_-]/g, "") || "Akte";
+      const short = shortOf(c).replace(/[^A-Za-z0-9_-]/g, "") || "Klient";
       s.blobs.set(pdfId, { data: pdf, mime: "application/pdf", name: `${base}-${short}-${r.date}.pdf` });
       r._pdf_id = pdfId;
       r.finalized_at = nowIso();
@@ -3804,9 +3838,9 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
     }
     case "report_pdf": {
       const r = s.t.report.get(a.id) ?? fail("not_found", "Dieses Dokument gibt es nicht (mehr).");
-      const c = s.t.client.get(r.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
+      const c = s.t.client.get(r.client_id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).");
       const base = (r.title.trim() || reportKindLabel(r.kind)).replace(/[^A-Za-z0-9_-]/g, "-").replace(/^-+|-+$/g, "") || "Dokument";
-      const short = shortOf(c).replace(/[^A-Za-z0-9_-]/g, "") || "Akte";
+      const short = shortOf(c).replace(/[^A-Za-z0-9_-]/g, "") || "Klient";
       const pdf = (r._pdf_id && s.blobs.get(r._pdf_id)?.data) || mockPdf(letterLines(r.title || reportKindLabel(r.kind), r.body.split(/\n\n+/), true));
       return { pdf, filename: `${base}-${short}-${r.date}.pdf` };
     }
@@ -3817,8 +3851,8 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
     case "status_compose": return { text: composeStatusText((a.selections ?? {}) as Record<string, string[]>) };
     case "application_pdf": {
       const app = s.t.insurance_application.get(a.id) ?? fail("not_found", "Dieser Kassenantrag ist nicht (mehr) vorhanden.");
-      const c = s.t.client.get(app.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
-      const short = shortOf(c).replace(/[^A-Za-z0-9_-]/g, "") || "Akte";
+      const c = s.t.client.get(app.client_id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).");
+      const short = shortOf(c).replace(/[^A-Za-z0-9_-]/g, "") || "Klient";
       const pdf = mockPdf(letterLines(`Datenblatt ${appKindShort(app.kind)} (${insurerLabel(app)})`, [`Klient:in: ${fullName(c)}`, `Status: ${appStatus(app)}`, ...(app.note ? [app.note] : [])], true));
       return { pdf, filename: `Datenblatt-${appKindShort(app.kind)}-${short}.pdf` };
     }
@@ -3856,7 +3890,7 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
     case "client_chronology": return buildClientChronology(String(a.client_id ?? ""));
     case "client_notes_text": return { text: buildClientNotesText(String(a.client_id ?? "")) };
     case "copy_invoice_password": {
-      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
+      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).");
       const clip = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
       try { await clip?.writeText(c.invoice_password); } catch { /* no clipboard permission in this browser */ }
       if (s.clipboard_timer) clearTimeout(s.clipboard_timer);
@@ -4024,7 +4058,7 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
     case "calendar_export": return { count: filterIcsAppointments(a).length };
     case "appointment_mail_preview": {
       const ap = outAppointment(s.t.appointment.get(a.id) ?? fail("not_found", "Termin nicht gefunden."));
-      const c = (ap.client_id ? s.t.client.get(ap.client_id) : undefined) ?? fail("invalid", "Dieser Termin ist keiner Akte zugeordnet.");
+      const c = (ap.client_id ? s.t.client.get(ap.client_id) : undefined) ?? fail("invalid", "Dieser Termin ist keiner Person zugeordnet.");
       const kind = a.kind || "invite";
       return {
         to: c.email,
@@ -4052,7 +4086,7 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
     }
     case "video_status": return { enabled: s.meet_enabled, key_registered: s.meet_enabled, server_denied: false, meet_url: "https://meet.easyprax.at" };
     case "video_client_create": {
-      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
+      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).");
       s.meet_enabled = true;
       const exp = new Date(Date.now() + 365 * 86400000).toISOString();
       const room = b32encode(randomBytes(12)).toLowerCase();
@@ -4065,16 +4099,16 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
       return { ...c.video_links, key_registered: true, server_denied: false };
     }
     case "video_client_remove": {
-      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
+      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).");
       c.video_links = null;
       changed();
       return {};
     }
     case "video_client_send": {
-      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Akte gibt es nicht (mehr).");
-      if (!c.video_links) invalid("Für diese Akte gibt es noch keinen gültigen Videolink.");
+      const c = s.t.client.get(a.client_id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).");
+      if (!c.video_links) invalid("Für diese Person gibt es noch keinen gültigen Videolink.");
       const viaProgram = a.mode === "program";
-      if (!viaProgram && !c.email) fail("no_email", "In der Akte ist keine E-Mail-Adresse eingetragen.");
+      if (!viaProgram && !c.email) fail("no_email", "Bei dieser Person ist keine E-Mail-Adresse eingetragen.");
       if (!viaProgram) smtpReady();
       const sender = (practice().sender_name || practice().name).trim();
       const subject = `Videolink für unsere Sitzungen – ${sender}`;
@@ -4528,15 +4562,15 @@ function importCheck(kind: string, text: string, given: (string | null)[] | unde
         ident = `Kürzel „${kz}“`;
         const found = byKuerzel.get(importNorm(kz)) ?? [];
         if (found.length === 1) { target = found[0]; keyField = "kuerzel"; }
-        else if (found.length > 1) { row.errors.push(`Kürzel „${kz}“ haben mehrere Akten (Kürzel in den Akten eindeutig machen): übersprungen`); flag("kuerzel"); }
+        else if (found.length > 1) { row.errors.push(`Kürzel „${kz}“ haben mehrere Klient:innen (Kürzel eindeutig machen): übersprungen`); flag("kuerzel"); }
       }
       const ids = v.last_name && !target && !row.errors.length ? existing.get(key) : undefined;
       if (ids) {
         if (overwrite && ids.length === 1) {
           target = ids[0];
-          if (kz !== undefined) { row.warnings.push(`Kürzel „${kz}“ nicht gefunden: Akte über den Namen erkannt, das Kürzel wird übernommen`); flag("kuerzel"); }
+          if (kz !== undefined) { row.warnings.push(`Kürzel „${kz}“ nicht gefunden: Person über den Namen erkannt, das Kürzel wird übernommen`); flag("kuerzel"); }
         }
-        else { row.errors.push(overwrite ? "mehrere Akten mit diesem Namen: übersprungen" : "gibt es schon (gleicher Vor- und Nachname): übersprungen"); flag("last_name"); }
+        else { row.errors.push(overwrite ? "mehrere Klient:innen mit diesem Namen: übersprungen" : "gibt es schon (gleicher Vor- und Nachname): übersprungen"); flag("last_name"); }
       }
       else if (v.last_name && !target && seen.has(key)) { row.warnings.push("Name kommt in der Liste mehrfach vor"); flag("last_name"); }
       seen.add(key);
@@ -4552,7 +4586,7 @@ function importCheck(kind: string, text: string, given: (string | null)[] | unde
         if (found.length === 1) { patch.client_id = found[0].id; row.values.client = [found[0].first_name, found[0].last_name].join(" "); }
         else {
           row.errors.push(!found.length ? `Klient:in „${v.client}“ nicht gefunden (zuerst die Klient:innen importieren)`
-            : by === "kuerzel" ? `Kürzel „${v.client}“ haben mehrere Klient:innen (Kürzel in den Akten eindeutig machen)` : `Klient:in „${v.client}“ ist mehrdeutig`);
+            : by === "kuerzel" ? `Kürzel „${v.client}“ haben mehrere Klient:innen (Kürzel eindeutig machen)` : `Klient:in „${v.client}“ ist mehrdeutig`);
           flag("client");
         }
       }
@@ -4612,7 +4646,7 @@ function importCheck(kind: string, text: string, given: (string | null)[] | unde
           ident = `Sitzung Nr. ${nr} von ${row.values.client ?? ""}`;
           const id = byNr.get(`${patch.client_id}|${nr}`);
           if (id) { target = id; keyField = "nr"; }
-          else if (patch.date !== undefined) { row.warnings.push(`Nr. ${nr} gibt es bei dieser Akte nicht: Sitzung über das Datum gesucht`); flag("nr"); }
+          else if (patch.date !== undefined) { row.warnings.push(`Nr. ${nr} gibt es bei dieser Person nicht: Sitzung über das Datum gesucht`); flag("nr"); }
         }
         const ids = row.errors.length || target ? undefined : existing.get(`${patch.client_id}|${patch.date}`);
         if (ids) {

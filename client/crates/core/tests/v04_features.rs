@@ -48,7 +48,7 @@ fn export_zip_and_encrypted_backup_restore() {
     let mut z = zip::ZipArchive::new(std::io::Cursor::new(raw_zip)).unwrap();
     let names: Vec<String> = (0..z.len()).map(|i| z.by_index(i).unwrap().name().unwrap().to_string()).collect();
     assert!(names.iter().any(|n| n == "LIESMICH.txt"));
-    assert!(names.iter().any(|n| n.ends_with("/akte.docx")));
+    assert!(names.iter().any(|n| n.ends_with("/klient.docx")));
     assert!(names.iter().any(|n| n == "tabellen/klienten.csv"));
     assert!(names.iter().any(|n| n == "tabellen/termine.json"));
     assert!(names.iter().any(|n| n.contains("/rechnungen/") && n.ends_with(".pdf")));

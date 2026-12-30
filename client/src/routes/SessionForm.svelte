@@ -9,6 +9,7 @@
   import Hint from "../lib/components/Hint.svelte";
   import Field from "../lib/components/Field.svelte";
   import Files from "../lib/components/Files.svelte";
+  import Icon from "../lib/components/Icon.svelte";
   import ClientSelect from "../lib/components/ClientSelect.svelte";
   import Dictation from "../lib/components/Dictation.svelte";
   import RichText from "../lib/components/RichText.svelte";
@@ -152,7 +153,7 @@
         {#if chosen.kuerzel}<span class="muted">({chosen.kuerzel})</span>{/if}
         {#if chosen.insurer}<span class="muted">· {chosen.insurer}</span>{/if}
         {#if chosen.diagnosis}<span class="muted">· {chosen.diagnosis}</span>{/if}
-        <span class="medical" class:ok={chosen.medical} data-testid="medical">{chosen.medical ? "✓ Ärztliche Bestätigung " + (chosen.medical_files?.length ? "hochgeladen" : "gesehen") : "✗ Keine ärztliche Bestätigung"}</span>
+        <span class="medical" class:ok={chosen.medical} data-testid="medical">{chosen.medical ? "✓ Ärztliche Bestätigung " + (chosen.medical_uploaded || chosen.medical_files?.length ? "hochgeladen" : "gesehen") : "✗ Keine ärztliche Bestätigung"}</span>
       </div>
       <div class="cs-stats">
         <span><strong>{sits}</strong> {sits === 1 ? "Sitzung" : "Sitzungen"}</span>
@@ -219,14 +220,14 @@
     </div>
     <div class="actions">
       {#if invoiceId}
-        <button class="btn" class:busy disabled={busy}>Speichern</button>
-        <a href={href(`/rechnungen/${invoiceId}`)} class="btn secondary">Zur Rechnung</a>
+        <button class="btn" class:busy disabled={busy}><Icon name="save" size={16} /> Speichern</button>
+        <a href={href(`/rechnungen/${invoiceId}`)} class="btn secondary"><Icon name="money" size={16} /> Zur Rechnung</a>
       {:else}
         <!-- the first submit button is what Enter presses -->
-        <button class="btn" class:busy disabled={busy} value="invoice">Speichern &amp; Rechnung erstellen</button>
-        <button class="btn secondary" disabled={busy} value="save">Speichern</button>
+        <button class="btn" class:busy disabled={busy} value="invoice"><Icon name="money" size={16} /> Speichern &amp; Rechnung erstellen</button>
+        <button class="btn secondary" disabled={busy} value="save"><Icon name="save" size={16} /> Speichern</button>
       {/if}
-      <a href={href(id ? `/sitzungen/${id}` : client ? `/klienten/${client}` : "/sitzungen")} class="btn secondary">Abbrechen</a></div>
+      <a href={href(id ? `/sitzungen/${id}` : client ? `/klienten/${client}` : "/sitzungen")} class="btn secondary"><Icon name="x" size={16} /> Abbrechen</a></div>
   </form>
   <Hint><ul>
     <li>Überschriften, Felder, Zeilen, Dienstleistungen und Sitzungsdauer: <a href={href("/einstellungen/sitzungen")}>Einstellungen → Sitzungen</a>.</li>

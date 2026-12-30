@@ -105,8 +105,8 @@
         {@const kindKey = s.kind_key ?? kindOf.get(s.kind_id ?? "")?.key ?? "–"}
         <tr>
           {#if showClient}<td class="num" class:non-sitting={nonSitting} data-label="Lfd. Nr.">{s.total_nr ?? (nonSitting ? kindKey : "–")}</td>{/if}
-          <td class="num" class:non-sitting={nonSitting}><a href={href(`/sitzungen/${s.id}`)} data-tip="Sitzung öffnen">{s.nr ?? (nonSitting ? kindKey : "–")}</a></td>
-          <td class="num" data-label="Datum">{formatDate(s.date)}</td>
+          <td class="num" class:non-sitting={nonSitting}><a href={href(`/sitzungen/${s.id}`)} title="Sitzung öffnen">{s.nr ?? (nonSitting ? kindKey : "–")}</a></td>
+          <td class="num" data-label="Datum"><a href={href(`/sitzungen/${s.id}`)} title="Sitzung öffnen">{formatDate(s.date)}</a></td>
           {#if showClient}
             <td class="fit" data-label="Nachname"><a href={href(`/klienten/${s.client_id}`)}>{c?.last_name ?? ""}</a></td>
             <td data-label="Vorname">{c?.first_name ?? ""}</td>
@@ -129,7 +129,7 @@
               <button type="button" class="link" class:busy={busy === s.id} disabled={!!busy} onclick={() => makeInvoice(s)}>+ Rechnung</button>
             {/if}
           </td>
-          <td class="rowacts"><a class="act" href={href(`/sitzungen/${s.id}/bearbeiten`)} title="Bearbeiten" aria-label="Sitzung {s.nr ?? kindKey} bearbeiten"><Icon name="edit" /></a><TimeConfirmation session={s} icon /><button type="button" class="act" class:busy={busy === s.id} disabled={!!busy} onclick={() => del(s)} title="Löschen" aria-label="Sitzung vom {formatDate(s.date)} löschen"><Icon name="trash" /></button></td>
+          <td class="rowacts"><a class="act" href={href(`/sitzungen/${s.id}`)} title="Sitzung öffnen" aria-label="Sitzung vom {formatDate(s.date)} öffnen"><Icon name="search" /></a><a class="act" href={href(`/sitzungen/${s.id}/bearbeiten`)} title="Bearbeiten" aria-label="Sitzung {s.nr ?? kindKey} bearbeiten"><Icon name="edit" /></a><TimeConfirmation session={s} icon /><button type="button" class="act" class:busy={busy === s.id} disabled={!!busy} onclick={() => del(s)} title="Löschen" aria-label="Sitzung vom {formatDate(s.date)} löschen"><Icon name="trash" /></button></td>
         </tr>
       {:else}<tr><td colspan={columns} class="muted">{empty}</td></tr>{/each}
     </tbody>

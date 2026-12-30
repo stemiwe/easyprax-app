@@ -60,7 +60,9 @@ table tr:nth-child(even) td { background: color-mix(in srgb, var(--accent) 5%, t
 tr.bad td { background: var(--err-bg) !important; }
 td.clip { white-space: normal; max-width: 520px; color: var(--muted); }
 td.wrap { white-space: normal; }
-.btn { display: inline-block; background: var(--accent); color: var(--on-accent); border: 2px solid var(--accent); border-radius: 50px; padding: 7px 18px; font: inherit; font-weight: 700; cursor: pointer; text-decoration: none; }
+td.art { white-space: normal; max-width: 220px; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; vertical-align: middle; background: var(--accent); color: var(--on-accent); border: 2px solid var(--accent); border-radius: 50px; padding: 7px 18px; font: inherit; font-weight: 700; cursor: pointer; text-decoration: none; }
+.btn .icon { vertical-align: 0; }
 .btn:hover { background: var(--accent-dark); border-color: var(--accent-dark); }
 .btn.secondary { background: var(--card); color: var(--accent); }
 .btn.secondary:hover { background: var(--soft); color: var(--accent-dark); }
@@ -68,7 +70,9 @@ td.wrap { white-space: normal; }
 .btn.danger { background: var(--err); border-color: var(--err); color: #fff; }
 .btn.danger:hover { background: #8f1d17; border-color: #8f1d17; }
 .btn:disabled { opacity: .4; cursor: default; }
-.btn:disabled:hover { background: var(--accent); border-color: var(--accent); }
+.btn:disabled:hover { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.btn.secondary:disabled:hover { background: var(--card); border-color: var(--accent); color: var(--accent); }
+.btn.danger:disabled:hover { background: var(--err); border-color: var(--err); color: #fff; }
 button.link { background: none; border: 0; padding: 0; color: var(--accent); font: inherit; cursor: pointer; text-decoration: underline; }
 button.link.danger { color: var(--err); }
 button.link.quiet { color: var(--muted); font-size: .8rem; text-decoration: none; margin-left: 6px; }
@@ -173,7 +177,7 @@ th button.sort[data-dir=desc]::after { content: " ▼"; opacity: 1; }
 .card.login.wide { max-width: 640px; }
 .card.login h1 { display: block; border-bottom: 0; text-align: center; }
 .card.login .field input { padding: 8px 10px !important; }
-.card.login .btn.block { display: block; width: 100%; margin-top: 8px; padding: 9px 14px; text-align: center; }
+.card.login .btn.block { display: flex; width: 100%; margin-top: 8px; padding: 9px 14px; text-align: center; }
 .brand-login { text-align: center; font-weight: 700; font-size: 1.1rem; color: var(--accent); margin: 0 0 4px; }
 .brand-login img { width: 56px; height: 56px; }
 .termsbox { max-height: 50vh; overflow-y: auto; margin: 12px 0; padding: 4px 12px; border: 1px solid var(--line); border-radius: 6px; }
@@ -217,7 +221,7 @@ dialog::backdrop { background: rgba(40, 30, 10, .45); }
 dialog h2 { margin-bottom: 12px; }
 dialog.big { max-width: min(900px, calc(100vw - 24px)); }
 .toasts { position: fixed; z-index: 50; left: 50%; bottom: 16px; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; width: min(640px, calc(100vw - 24px)); }
-body:has(form.form > .actions:last-child, form.form > .actions.sticky) .toasts { bottom: 72px; }
+body:has(form.form > .actions:last-child, form.form > .actions.sticky, .actions.pagebar) .toasts { bottom: 72px; }
 .toasts > div { display: flex; gap: 10px; align-items: flex-start; justify-content: space-between; padding: 11px 14px; border-radius: 8px; background: var(--ok-bg); color: var(--ok); border: 1px solid currentColor; border-left-width: 5px; box-shadow: 0 4px 18px rgba(0,0,0,.22); margin-bottom: 0; }
 .toasts > div.error { background: var(--err-bg); color: var(--err); }
 .toasts > div a { color: inherit; font-weight: 700; text-decoration: underline; }
@@ -377,7 +381,7 @@ ul.explain li { margin: 2px 0; }
 /* a column only as wide as its content (Nachname next to Vorname) */
 td.fit { width: 1%; }
 /* Main tab icons; the reserved bold width includes the icon, so tabs never shift */
-.maintabs u.hk { text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 2px; }
+.maintabs u.hk { text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; text-decoration-color: color-mix(in srgb, currentColor 55%, transparent); }
 .maintabs .tablabel { display: inline-flex; align-items: center; gap: 7px; }
 .maintabs a::after { padding-left: 25px; }
 .icon { flex: 0 0 auto; vertical-align: -3px; }
@@ -520,7 +524,7 @@ dialog .actions { justify-content: center; }
 .pager button { min-width: 32px; }
 /* Action icons as the last column of a list */
 td.rowacts { white-space: nowrap; text-align: right; width: 1%; }
-.rowacts .act { display: inline-flex; align-items: center; justify-content: center; gap: 0; width: 32px; height: 32px; border-radius: 50%; color: var(--accent); background: none; border: 0; cursor: pointer; padding: 0; text-decoration: none; vertical-align: middle; }
+.rowacts .act { display: inline-flex; align-items: center; justify-content: center; gap: 0; width: 28px; height: 28px; border-radius: 50%; color: var(--accent); background: none; border: 0; cursor: pointer; padding: 0; text-decoration: none; vertical-align: middle; }
 .rowacts .act:hover, .rowacts .act:focus-visible { background: var(--soft); }
 .rowacts .act .plus { font-weight: 700; font-size: .8rem; margin-right: -2px; }
 .rowacts .act:disabled { opacity: .5; cursor: default; }
@@ -528,8 +532,10 @@ td.rowacts { white-space: nowrap; text-align: right; width: 1%; }
 tr.closed td:not(.rowacts) { color: #8b8b84; }
 /* Attached files */
 .filelist { list-style: none; padding: 0; margin: 0 0 8px; }
-.filelist li { display: flex; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--line); }
-.filelist li .fname { flex: 1; overflow-wrap: anywhere; }
+.filelist li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.filelist li .fname { flex: 1 1 160px; overflow-wrap: anywhere; }
+.filelist li .flabel { flex: 0 1 290px; min-width: 160px; font: inherit; font-size: .9rem; padding: 3px 8px; border: 1.5px solid var(--line); border-radius: 6px; background: var(--card); color: var(--text); }
+.filelist li .flabel:focus { border-color: var(--accent); }
 .filelist li .fsize { color: var(--muted); font-size: .85rem; white-space: nowrap; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .filters.wide > select, .filters.wide > input { min-width: 0; max-width: 100%; }
@@ -574,13 +580,14 @@ dl.wide dt { white-space: nowrap; }
 .totop { position: fixed; z-index: 45; left: 16px; bottom: 16px; width: 44px; height: 44px; border-radius: 50%; border: 2px solid var(--accent); background: var(--accent); color: var(--on-accent); font-size: 1.4rem; line-height: 1; cursor: pointer; box-shadow: 0 3px 10px rgba(0,0,0,.25); }
 .totop:hover { background: var(--accent-dark); border-color: var(--accent-dark); }
 /* never on top of a form's button bar, nor of a button at the end of the page */
-body:has(form.form > .actions:last-child, form.form > .actions.sticky) .totop { bottom: 84px; }
-body:has(.totop):not(:has(form.form > .actions:last-child, form.form > .actions.sticky)) main { padding-bottom: 76px; }
+body:has(form.form > .actions:last-child, form.form > .actions.sticky, .actions.pagebar) .totop { bottom: 84px; }
+body:has(.totop):not(:has(form.form > .actions:last-child, form.form > .actions.sticky, .actions.pagebar)) main { padding-bottom: 76px; }
 
 /* Dark mode: variables come from lib/theme.ts; here only what is hard-coded elsewhere */
 html[data-theme=dark] { color-scheme: dark; }
 html[data-theme=dark] .btn.danger { color: #1a0a08; }
 html[data-theme=dark] .btn.danger:hover { background: #ffb3ad; border-color: #ffb3ad; }
+html[data-theme=dark] .btn.danger:disabled:hover { background: var(--err); border-color: var(--err); color: #1a0a08; }
 html[data-theme=dark] .tag.draft { background: #172a47; border-color: #3e5f95; color: #a9c8f5; }
 html[data-theme=dark] tr.closed td:not(.rowacts) { color: var(--muted); }
 html[data-theme=dark] .meter[data-score="2"] i:nth-child(-n+2) { background: #e0a82e; }
@@ -603,12 +610,11 @@ main:has(.card > table):not(:has(.form)) > .hint, main:has(.card > table):not(:h
   main:has(> .tabs.groups) > .hint, main:has(> .tabs.groups) > ul.explain { max-width: 900px; }
 }
 
-/* Form buttons stay at the bottom of the window while the form is longer than the screen (Stefan 2026-12-08 / 2026-12-29). */
-/* Full-screen-width bar with a clear border-top, while the buttons stay aligned vertically with the form content. */
-form.form > .actions:last-child, form.form > .actions.sticky { position: sticky; bottom: 0; z-index: 20; margin: 12px -16px -16px; padding: 10px 16px; background: transparent; border-top: 0; border-radius: 0; }
-form.form > .actions:last-child::before, form.form > .actions.sticky::before { content: ""; position: absolute; top: 0; bottom: 0; left: -100vw; right: -100vw; background: var(--card); border-top: 1px solid var(--line); box-shadow: 0 -4px 10px -6px color-mix(in srgb, var(--text) 25%, transparent); z-index: -1; pointer-events: none; }
-form.form.embedded > .actions:last-child { background: var(--card); border-top: 1px solid var(--line); }
-form.form.embedded > .actions:last-child::before { display: none; }
-@media (max-width: 700px) { form.form > .actions:last-child { margin: 12px -12px -12px; padding: 10px 12px; } }
-@media print { form.form > .actions:last-child { position: static; } form.form > .actions:last-child::before { display: none; } }
+/* Form and page action bars stay at the bottom of the window (Stefan 2026-12-08 / 2026-12-29 / 2026-12-30). */
+/* Full-screen-width bar via border-image-outset (never expands scrollWidth), buttons stay aligned with content. */
+form.form > .actions:last-child, form.form > .actions.sticky { position: sticky; bottom: 0; z-index: 20; margin: 12px -16px -16px; padding: 10px 16px; background: var(--card); border-top: 1px solid var(--line); border-radius: 0; border-image: linear-gradient(to bottom, var(--line) 0 1px, var(--card) 1px 100%) fill 0 / 0 / 0 100vw; }
+.actions.pagebar { position: sticky; bottom: 0; z-index: 20; margin: 16px 0 -16px; padding: 10px 0; background: var(--card); border-top: 1px solid var(--line); border-image: linear-gradient(to bottom, var(--line) 0 1px, var(--card) 1px 100%) fill 0 / 0 / 0 100vw; }
+form.form.embedded > .actions:last-child { background: var(--card); border-top: 1px solid var(--line); border-image: none; }
+@media (max-width: 700px) { form.form > .actions:last-child { margin: 12px -12px -12px; padding: 10px 12px; } .actions.pagebar { margin: 12px 0 -12px; padding: 10px 0; } }
+@media print { form.form > .actions:last-child, .actions.pagebar { position: static; display: none !important; border-image: none; } }
 .fhelp ul, ul.fhelp { margin: 2px 0 0; padding-left: 1.2em; }

@@ -13,6 +13,7 @@
   import SessionTable from "../lib/components/SessionTable.svelte";
   import { inTauri } from "../lib/env";
   import Files from "../lib/components/Files.svelte";
+  import Icon from "../lib/components/Icon.svelte";
   import InvoiceTable from "../lib/components/InvoiceTable.svelte";
   import ClientInfoCard from "../lib/components/ClientInfoCard.svelte";
   import ClientReports from "../lib/components/ClientReports.svelte";
@@ -29,6 +30,7 @@
     ["antraege", "Anträge & Kontingente"],
     ["chronologie", "Chronologie"],
   ];
+  const CLIENT_FILE_LABELS = ["Ärztliche Bestätigung", "Befund", "Überweisung", "Antrag", "Einverständniserklärung"];
 
   let { id }: { id: string } = $props();
 
@@ -141,15 +143,7 @@
 {#if error}<p class="msg error" role="alert">{error}</p><p><a href={href("/klienten")}>Zurück zur Liste</a></p>{/if}
 {#if loading}<p class="muted busy">Wird geladen</p>
 {:else if client}
-  <div class="row"><h1>{client.full_name}{#if client.closed} <span class="tag">abgeschlossen</span>{/if}</h1>
-    <span class="acts"><a class="btn" href={href(`/sitzungen/neu?klient=${id}`)}>Neue Sitzung</a> <a class="btn" href={href(`/rechnungen/neu?klient=${id}`)}>Neue Rechnung</a>
-      <button type="button" class="btn secondary" onclick={() => (statementOpen = true)} disabled={!sessions.length}
-        title="Leistungsnachweis als PDF (ohne Beträge, optional für Krankenkasse)">Leistungsnachweis</button>
-      <button type="button" class="btn secondary" onclick={openNotes} disabled={!sessions.length}
-        title="Alle Sitzungsnotizen als PDF (alle Felder oder nur die öffentlichen)">Sitzungsprotokolle</button>
-      <button type="button" class="btn secondary" onclick={() => { exportError = ""; exportPass = ""; exportOpen = true; }}
-        title="Alle Daten als ZIP exportieren (DSGVO Art. 15 / 20)">Daten exportieren</button>
-      <a class="btn secondary" href={href(`/klienten/${id}/bearbeiten`)}>Bearbeiten</a></span></div>
+  <div class="row"><h1>{client.full_name}{#if client.closed} <span class="tag">abgeschlossen</span>{/if}</h1></div>
   {#if quotaApproved > 0}
     <p class="quota-line">
       <span class="tag" class:warn={quotaWarn} class:ok={!quotaWarn}>
@@ -194,7 +188,7 @@
           <dt>Honorar</dt><dd>{euro(client.unit_fee)}{#if client.fee === null}{" "}<span class="muted">(Standard)</span>{/if}{#if client.pays_cash} · bar{/if}</dd>
           <dt>Kürzel</dt><dd>{client.kuerzel}{#if client.kuerzel_duplicate}{" "}<span class="tag warn">auch bei einer anderen Person</span>{/if}</dd>
           <dt>Beginn</dt><dd>{client.start ? formatDate(client.start) : "–"}{#if client.closed && sessions.length} – {formatDate(sessions.reduce((m, s) => (s.date > m ? s.date : m), ""))}{/if}{#if !client.start}{" "}<span class="muted">(ab der ersten Behandlungssitzung)</span>{/if}</dd>
-          <dt>Ärztliche Bestätigung</dt><dd>{#if client.medical_files?.length}<span class="yes">✓</span> hochgeladen{:else if client.medical_seen}<span class="yes">✓</span> gesehen{:else}<span class="nope">✗</span> fehlt{/if}</dd>
+          <dt>Ärztliche Bestätigung</dt><dd>{#if client.medical_uploaded || client.medical_files?.length}<span class="yes">✓</span> hochgeladen{:else if client.medical_seen}<span class="yes">✓</span> gesehen{:else}<span class="nope">✗</span> fehlt{/if}</dd>
           <dt>Behandlungen</dt><dd>{client.session_count ?? 0} <span class="muted">gesamt</span></dd>
           <dt>E-Mail-Vorlage</dt><dd>{template?.name ?? "–"}{#if !client.mail_template_id}{" "}<span class="muted">(Standard)</span>{/if}</dd>
           <dt>Rechnungs-Passwort</dt><dd>{#if showPassword}<code class="pw">{client.invoice_password}</code> <button type="button" class="btn small secondary" onclick={() => (showPassword = false)}>Verbergen</button>
@@ -226,10 +220,7 @@
     {/if}
 
     <h2>Dateien</h2>
-    <Files type="client" {id} bind:files={client.files} />
-
-    <h2>Ärztliche Bestätigung</h2>
-    <Files type="client" {id} field="medical_files" bind:files={client.medical_files} addLabel="+ Ärztliche Bestätigung hochladen" />
+    <Files type="client" {id} bind:files={client.files} labeled suggestions={CLIENT_FILE_LABELS} onchanged={loadAll} />
 
     <h2>{term("Informationen für Klient:in")}</h2>
     <ClientInfoCard {client} />
@@ -240,6 +231,17 @@
   {:else}
     <ClientChronology clientId={id} />
   {/if}
+  <div class="actions pagebar">
+    <a class="btn" href={href(`/sitzungen/neu?klient=${id}`)}><Icon name="sessions" size={16} /> Neue Sitzung</a>
+    <a class="btn" href={href(`/rechnungen/neu?klient=${id}`)}><Icon name="money" size={16} /> Neue Rechnung</a>
+    <button type="button" class="btn secondary" onclick={() => (statementOpen = true)} disabled={!sessions.length}
+      title="Leistungsnachweis als PDF (ohne Beträge, optional für Krankenkasse)"><Icon name="statement" size={16} /> Leistungsnachweis</button>
+    <button type="button" class="btn secondary" onclick={openNotes} disabled={!sessions.length}
+      title="Alle Sitzungsnotizen als PDF (alle Felder oder nur die öffentlichen)"><Icon name="note" size={16} /> Sitzungsprotokolle</button>
+    <button type="button" class="btn secondary" onclick={() => { exportError = ""; exportPass = ""; exportOpen = true; }}
+      title="Alle Daten als ZIP exportieren (DSGVO Art. 15 / 20)"><Icon name="download" size={16} /> Daten exportieren</button>
+    <a class="btn secondary" href={href(`/klienten/${id}/bearbeiten`)}><Icon name="edit" size={16} /> Bearbeiten</a>
+  </div>
   <StatementDialog bind:open={statementOpen} clientId={id} clientDiagnosis={client.diagnosis} />
 {/if}
 

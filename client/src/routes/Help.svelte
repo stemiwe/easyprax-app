@@ -93,7 +93,7 @@
   </ul>
   <h3>Aufbau der Anwendung</h3>
   <ul>
-    <li>Die Knöpfe unter einem Formular (z. B. „Speichern“) bleiben am unteren Rand des Fensters sichtbar.</li>
+    <li>Aktionsknöpfe (z. B. „Speichern“, „Neue Sitzung“, „Neue Rechnung“, „Bearbeiten“, „Neu“) bleiben mit Symbolen in einer fixierten Leiste am unteren Rand des Fensters sichtbar.</li>
     <li>Hauptmenü: Dashboard, {term("Klient:innen")}, Sitzungen, Rechnungen, Einstellungen, Hilfe (sowie optional Kalender, Finanzen, Supervisionen und Ausbildungen, wenn in den Einstellungen eingeschaltet). Jeder Punkt hat einen unterstrichenen Buchstaben: Alt + dieser Buchstabe öffnet ihn (auch in einem Eingabefeld); F1 öffnet die Hilfe.</li>
     <li>Die Listen {term("Klient:innen")}, Sitzungen, Rechnungen und Finanzen haben oben rechts ein Zahnrad: Es führt zu den Einstellungen, die zu diesem Bereich gehören.</li>
     <li>Der Punkt neben „Sperren“ zeigt den Stand der Synchronisierung.</li>
@@ -148,7 +148,7 @@
     <li>Die Detailansicht zeigt Sitzungen, Rechnungen und Dateien dieser Person. Die Tabellen der Sitzungen und Rechnungen haben dieselben Spalten und Knöpfe wie die Listen Sitzungen und Rechnungen.</li>
     <li>Rechnungs-Passwort: „Anzeigen“ blendet es ein, „Verbergen“ wieder aus.</li>
     <li>„Sitzungsprotokolle“ erstellt ein PDF mit allen Sitzungsnotizen der Person, älteste zuerst: wahlweise mit allen Feldern oder nur mit den öffentlichen (siehe Sitzungsfelder). Das PDF wird nicht gespeichert, bis Sie „PDF speichern“ wählen; die gespeicherte Datei ist nicht verschlüsselt.</li>
-    <li>Dateien (mehrere auf einmal, je bis 20 MB) werden verschlüsselt gespeichert und mit den anderen Geräten synchronisiert. Zum Öffnen speichern Sie sie unter einem Namen; die gespeicherte Kopie ist dann nicht mehr geschützt.</li>
+    <li>Dateien (mehrere auf einmal, je bis 20 MB) werden verschlüsselt gespeichert und mit den anderen Geräten synchronisiert. Sie erscheinen sowohl in der Übersicht als auch beim Bearbeiten und lassen sich jeweils mit einem eigenen Label versehen (z. B. „Ärztliche Bestätigung“, „Befund“, „Überweisung“). Zum Öffnen speichern Sie sie unter einem Namen; die gespeicherte Kopie ist dann nicht mehr geschützt.</li>
   </ul>
   <h3>Daten vernichten (nach 10 Jahren)</h3>
   <ul>
@@ -164,8 +164,8 @@
   </ul>
   <h3>Ärztliche Bestätigung</h3>
   <ul>
-    <li>Beim Bearbeiten (Abschnitt „Ärztliche Bestätigung“) oder in der Übersicht lässt sie sich als Datei hochladen; sie liegt verschlüsselt und getrennt von den übrigen Dateien.</li>
-    <li>Wurde sie nur vorgelegt, genügt das Häkchen „Ärztliche Bestätigung gesehen“.</li>
+    <li>Im Abschnitt „Dateien“ (in der Übersicht und beim Bearbeiten) hochladen und das Label „Ärztliche Bestätigung“ setzen – dann wird sie automatisch als hochgeladen erkannt.</li>
+    <li>Wurde sie nur vorgelegt, genügt beim Bearbeiten das Häkchen „Ärztliche Bestätigung gesehen“.</li>
     <li>Ob es eine gibt (hochgeladen oder gesehen), zeigen die Übersicht, die Spalte „Ärztl. B.“ der Liste (✓ / ✗) und die Kopfzeile einer neuen Sitzung.</li>
   </ul>
   <h3>{term("Informationen für Klient:in")}</h3>
@@ -176,11 +176,11 @@
   </ul>
   <h3>Liste, Filter und Spalten</h3>
   <ul>
-    <li>Die erste Spalte ist das Kürzel, ein Klick darauf öffnet die Person.</li>
+    <li>Die erste Spalte ist das Kürzel, ein Klick darauf (oder auf die Lupe am Zeilenende) öffnet die Person.</li>
     <li>Suche nach Name, Kürzel oder E-Mail, Filter für aktiv / abgeschlossen / alle, Krankenkasse (auch „ohne Kasse“) und Honorar. „Filter löschen“ setzt alles zurück.</li>
     <li>Spaltenköpfe sortieren, ein zweiter Klick dreht die Richtung. Auf kleinen Fenstern gibt es stattdessen „Sortieren nach“.</li>
     <li>Spalten: Kürzel, Nachname, Vorname, E-Mail, Kasse, Honorar, Rechnungen / offen (überfällige zählen zu den offenen) und die Zählung der Sitzungen. Die Zählung zeigt Sitz. (Sitzungen), Einh. (Einheiten) und Beh. (Behandlungen); ob eine Sitzung als Sitzung und als Behandlung zählt, bestimmt ihre Art (siehe Sitzungen). „Ärztl. B.“ zeigt mit ✓ / ✗, ob eine ärztliche Bestätigung vorliegt.</li>
-    <li>Pro Zeile: neue Sitzung, neue Rechnung, bearbeiten, abgeschlossen ein/aus.</li>
+    <li>Pro Zeile: öffnen (Lupe), neue Sitzung, neue Rechnung, bearbeiten, abgeschlossen ein/aus.</li>
     <li>Wie viele Zeilen pro Seite erscheinen, steht unter Einstellungen → Oberfläche (gilt für die ganze Praxis).</li>
   </ul>
   <h3>Warteliste, Familien &amp; Paare, Zusatzfelder</h3>
@@ -316,7 +316,7 @@
     <li>Die Rechnung ist eigenständig: Beim Anlegen und beim Wählen einer anderen Sitzung (solange sie ein Entwurf ist) übernimmt sie aus der Dienstleistung der Sitzung „Dienstleistung auf Rechnung“, „Zusatztext auf Rechnung“ und die Häkchen unter „Auf der Rechnung angeben“. Danach zählt nur, was auf der Rechnung steht; spätere Änderungen an der Dienstleistung ändern bestehende Rechnungen nicht.</li>
     <li>Auf der Rechnung angeben: Diagnose (ICD-10-Diagnose der Person), SVNR und Adresse (Straße, PLZ und Ort) lassen sich je Rechnung ein- und ausschalten. Der Name steht immer auf der Rechnung.</li>
     <li>Ob die Rechnung als Psychotherapie (mit Einheiten und Minuten), Erstgespräch oder Ausfallhonorar gedruckt wird, legt die Dienstleistung der Sitzung beim Anlegen fest („Abrechnung als“); ohne Sitzung ist es Psychotherapie.</li>
-    <li>Abschnitte im Formular: Sitzung, Leistung (Datum, Einheiten, Betrag), Zahlung (Zahlungsart, Fällig am), Rechnungstext, Auf der Rechnung angeben und Bemerkungen (nur intern). „Zur Sitzung“ oben rechts öffnet die verknüpfte Sitzung.</li>
+    <li>Abschnitte im Formular: Sitzung, Leistung (Datum, Einheiten, Betrag), Zahlung (Zahlungsart, Fällig am), Rechnungstext, Auf der Rechnung angeben und Bemerkungen (nur intern). „Zur Sitzung“ in der unteren Leiste (und als Symbol in der Liste) öffnet die verknüpfte Sitzung.</li>
     <li>Betrag leer = Honorar × Einheiten. Fällig am leer = Datum + Zahlungsziel der Praxis.</li>
     <li>Ein Entwurf hat eine vorläufige Nummer; die endgültige wird beim Abschließen vergeben. Die Vorschau zeigt das PDF genau so, wie es verschickt wird.</li>
     <li>Der Entwurf zeigt links neben der Vorschau alle Felder (der Speichern-Knopf bleibt auf einer weißen Leiste am unteren Rand); Änderungen werden von selbst gespeichert, die Vorschau aktualisiert sich. Ein Knopf „Bearbeiten“ ist nicht nötig. Löschen geht über den Knopf links.</li>
@@ -333,7 +333,8 @@
     <li>Eine schon verschickte Rechnung zeigt weiter „Direkt senden“ und „Als Mail öffnen“. easyPrax fragt vorher nach; jede Sendung steht im E-Mail-Protokoll, „Verschickt“ zeigt die letzte.</li>
     <li>Der Anhang ist ein PDF, verschlüsselt mit dem Rechnungs-Passwort der Person. Das Passwort steht nicht in der E-Mail; geben Sie es der Person auf anderem Weg weiter.</li>
     <li>Ohne E-Mail-Adresse bei der Person geht „Direkt senden“ nicht; „Als Mail öffnen“ (Adresse im Mailprogramm eintragen) und „Ohne E-Mail abschließen“ (zum Drucken) gehen.</li>
-    <li>Abschließen vergibt die feste Nummer und speichert das PDF. Nach dem Verschicken lässt sich nur noch „bezahlt“ ändern.</li>
+    <li>Abschließen vergibt die feste Nummer, speichert das PDF und führt zurück zur Rechnungsübersicht. Nach dem Verschicken lässt sich nur noch „bezahlt“ ändern.</li>
+    <li>In der Rechnungsliste bieten die Symbole am Zeilenende: öffnen (Lupe), bearbeiten (Stift, solange änderbar), drucken, zur Sitzung sowie bezahlt / unbezahlt bzw. Entwurf löschen.</li>
     <li>Scheitert der Versand, bleibt die Rechnung abgeschlossen mit dem Vermerk „E-Mail nicht verschickt“; „Erneut senden“ versucht es nochmal. Das Dashboard erinnert daran.</li>
     <li>„Drucken“ und „PDF speichern unter …“ (verschlüsselt mit dem Passwort oder unverschlüsselt) stehen jederzeit zur Verfügung. Eine gespeicherte Datei liegt außerhalb von easyPrax und ist dort nicht mehr geschützt.</li>
   </ul>
@@ -354,7 +355,7 @@
   </ul>
   <h3>Zahlungen importieren</h3>
   <ul>
-    <li>Rechnungen → Link „Zahlungen aus dem Bankexport importieren“ über der Liste.</li>
+    <li>Rechnungen → „Zahlungen importieren“ in der unteren Leiste.</li>
     <li>Aus dem Bankexport die Spalte „Verwendungszweck“ kopieren und einfügen (eine Zeile je Buchung), oder eine ganze Tabelle bzw. CSV-Datei; Verwendungszweck, Betrag und Buchungsdatum werden an den Überschriften erkannt und lassen sich ändern.</li>
     <li>Gesucht wird die Rechnungsnummer (7 Ziffern, z. B. 2026017) als eigenständige Zahl im Text. Der QR-Code der Rechnung schreibt „Rechnung &lt;Nr&gt;“ in den Verwendungszweck, so passt jede QR-Überweisung.</li>
     <li>Nur abgeschlossene, offene Überweisungsrechnungen werden zugeordnet. Schon bezahlte, doppelte, nicht gefundene und Zeilen mit mehreren Nummern lassen sich nicht übernehmen.</li>

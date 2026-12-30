@@ -159,9 +159,6 @@
 
 <div class="row listhead">
   <h1>Warteliste</h1>
-  <span class="acts">
-    <button type="button" class="btn" onclick={openNew} disabled={!!busy}>+ Neuer Eintrag</button>
-  </span>
 </div>
 <div class="tabs" role="navigation" aria-label={term("Bereiche Klient:innen")}>
   <a href={href("/klienten")}>{term("Klient:innen")}</a>
@@ -226,6 +223,9 @@
   {:else}
     <p class="empty">Die Warteliste ist derzeit leer.</p>
   {/if}
+</div>
+<div class="actions pagebar">
+  <button type="button" class="btn" onclick={openNew} disabled={!!busy}><Icon name="plus" size={16} /> Neuer Eintrag</button>
 </div>
 
 <Dialog bind:open title={editId ? "Wartelisteneintrag bearbeiten" : "Neuer Wartelisteneintrag"}>

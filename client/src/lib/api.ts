@@ -15,7 +15,7 @@ export type Money = string;
 
 // ---------- records (synced, encrypted; saved with `save`, read with `list` / `get`) ----------
 
-export interface BlobRef { id: Id; size: number; mime: string; name: string }
+export interface BlobRef { id: Id; size: number; mime: string; name: string; label?: string }
 
 /** Singleton: `get("practice")` needs no id. */
 export interface Practice {
@@ -181,6 +181,7 @@ export interface Client {
   last_date?: DateStr | null;    // last session of any kind; without sessions the date of the last invoice
   retention_over?: boolean;      // that is at least 10 years ago: the data has to be destroyed (`client_destroy`)
   medical?: boolean;             // a medical confirmation is there: uploaded or ticked as seen
+  medical_uploaded?: boolean;    // a medical confirmation file is uploaded (labeled "Ärztliche Bestätigung" or legacy medical_files)
   video_links?: VideoLinks | null;   // signed meet.easyprax.at v2 links (therapist + client), null if none/expired
 }
 

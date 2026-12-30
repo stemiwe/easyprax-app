@@ -121,7 +121,7 @@ try {
   await shot("clients-all");
   await page.selectOption('select[aria-label="Anzeigen"]', "active");
   step("closed client: grey, box ticked, toggled from the list");
-  await page.getByRole("link", { name: "+ Neu" }).click();
+  await page.getByRole("link", { name: "Neu", exact: true }).click();
   await page.getByRole("button", { name: "Speichern", exact: true }).click();
   await text("Bitte die markierten Felder prüfen").waitFor();
   await page.fill("#c-first", "Vera");
@@ -198,7 +198,11 @@ try {
   await page.getByRole("button", { name: "Senden" }).click();
   await page.locator("dialog[open] #mail-body").waitFor();
   await shot("invoice-send-preview");
+  const sentHash = new URL(page.url()).hash;
   await page.getByRole("button", { name: "Jetzt verschicken" }).click();
+  // closing/sending a draft returns to the invoice overview; reopen the sent invoice to check detail + print
+  await page.getByRole("heading", { name: "Rechnungen" }).waitFor();
+  await page.locator(`a[href="${sentHash}"]`).first().click();
   await page.getByRole("heading", { name: "Verschickt" }).waitFor();
   await page.getByRole("button", { name: "Als bezahlt markieren" }).click();
   await page.getByRole("button", { name: "Zurück auf offen" }).waitFor();

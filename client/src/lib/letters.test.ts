@@ -50,8 +50,12 @@ describe("letters", () => {
     expect((await save("client", { medical_seen: true }, c.id)).medical).toBe(true);
     const f = await call("blob_put", { name: "Befund.pdf", mime: "application/pdf", data: "JVBERi0=", purpose: "file" });
     const both = await save("client", { medical_seen: false, medical_files: [f] }, c.id);
-    expect([both.medical, both.medical_files[0].name, both.files]).toEqual([true, "Befund.pdf", []]);
-    expect((await save("client", { medical_files: [], medical: true } as Partial<Client>, c.id)).medical).toBe(false);
+    expect([both.medical, both.medical_uploaded, both.medical_files[0].name, both.files[0].name, both.files[0].label]).toEqual([true, true, "Befund.pdf", "Befund.pdf", "Ärztliche Bestätigung"]);
+    const relabeled = await save("client", { files: [{ ...f, label: "Befund" }] }, c.id);
+    expect([relabeled.medical, relabeled.medical_uploaded, relabeled.files[0].label]).toEqual([false, false, "Befund"]);
+    const labeledMed = await save("client", { files: [{ ...f, label: "Ärztliche Bestätigung" }] }, c.id);
+    expect([labeledMed.medical, labeledMed.medical_uploaded]).toEqual([true, true]);
+    expect((await save("client", { files: [], medical: true } as Partial<Client>, c.id)).medical).toBe(false);
   });
 
   it("sends the information like an invoice and logs it", async () => {

@@ -80,11 +80,21 @@ fn medical_confirmation_uploaded_or_seen() {
     let file = upload(&d, "Bestätigung.pdf");
     let both = d.save("client", Some(&nina), json!({"medical_seen": false, "medical_files": [{"id": file["id"]}]}));
     assert_eq!(both["medical"], true);
+    assert_eq!(both["medical_uploaded"], true);
     assert_eq!(both["medical_files"][0]["name"], "Bestätigung.pdf");
     assert!(both["medical_files"][0].get("key").is_none(), "the UI never sees the key");
-    assert_eq!(both["files"], json!([]), "kept apart from the other files");
+    assert_eq!(both["files"][0]["name"], "Bestätigung.pdf", "legacy medical_files are mapped into files");
+    assert_eq!(both["files"][0]["label"], "Ärztliche Bestätigung");
+    // Saving unified files migrates and clears legacy medical_files; relabeling toggles medical status
+    let relabeled = d.save("client", Some(&nina), json!({"files": [{"id": file["id"], "label": "Befund"}]}));
+    assert_eq!(relabeled["medical"], false);
+    assert_eq!(relabeled["medical_uploaded"], false);
+    assert_eq!(relabeled["files"][0]["label"], "Befund");
+    let as_med = d.save("client", Some(&nina), json!({"files": [{"id": file["id"], "label": "Ärztliche Bestätigung"}]}));
+    assert_eq!(as_med["medical"], true);
+    assert_eq!(as_med["medical_uploaded"], true);
     // computed: sending it back changes nothing
-    let none = d.save("client", Some(&nina), json!({"medical_files": [], "medical": true}));
+    let none = d.save("client", Some(&nina), json!({"files": [], "medical": true}));
     assert_eq!(none["medical"], false);
     assert_eq!(d.list("client")[0]["medical"], false);
 }
