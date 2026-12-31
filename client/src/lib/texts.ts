@@ -12,8 +12,19 @@ export const VARIABLES: [name: string, meaning: string, example: string][] = [
   ["zahlungsmittel", "Zahlungsart", "Überweisung"],
   ["faellig", "Fälligkeitsdatum (leer bei Bar- und Kartenzahlung)", "19.01.2026"],
   ["praxis", "Name der Praxis", "Praxis Muster"],
+  ["mahngebuehr", "Mahngebühr (bei Zahlungserinnerungen / Mahnungen)", "5,00 €"],
+  ["gesamtbetrag", "Rechnungsbetrag inkl. Mahngebühr (bei Zahlungserinnerungen / Mahnungen)", "85,00 €"],
+  ["neue_frist", "Neue Zahlungsfrist (bei Zahlungserinnerungen / Mahnungen)", "02.02.2026"],
+  ["mahnstufe", "Bezeichnung der Stufe (Zahlungserinnerung, 1. Mahnung, 2. Mahnung)", "Zahlungserinnerung"],
 ];
 export const NAMES = new Set([...VARIABLES.map((v) => v[0]), "nummer"]);
+
+export const MAIL_TEMPLATE_KINDS: Record<string, string> = {
+  invoice: "Rechnung",
+  reminder_1: "Zahlungserinnerung",
+  reminder_2: "1. Mahnung",
+  reminder_3: "2. Mahnung",
+};
 
 export const PASSWORD_VARIABLES: [name: string, meaning: string, example: string][] = [
   ["vorname", "Vorname", "Nina"],

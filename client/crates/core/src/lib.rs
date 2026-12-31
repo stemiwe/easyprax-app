@@ -47,6 +47,7 @@ mod reports;
 mod retention;
 mod setup;
 mod smtp_detect;
+pub mod spellcheck;
 mod state;
 mod store;
 mod sync;

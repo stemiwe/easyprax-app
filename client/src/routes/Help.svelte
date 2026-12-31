@@ -191,7 +191,7 @@
   </ul>
   <h3>Chronologie &amp; Sitzungsnotizen kopieren</h3>
   <ul>
-    <li>Der Reiter „Chronologie“ zeigt alle Sitzungen, Rechnungen, Mahnungen, Termine, Berichte, Kassenanträge, E-Mails und eigenen Ereignisse (Telefonat, Notiz, E-Mail, Sonstiges) gesammelt im zeitlichen Verlauf, filterbar nach Art und Suchbegriff.</li>
+    <li>Der Reiter „Chronologie“ zeigt alle Sitzungen, Rechnungen, Zahlungserinnerungen, Termine, Berichte, Kassenanträge, E-Mails und eigenen Ereignisse (Telefonat, Notiz, E-Mail, Sonstiges) gesammelt im zeitlichen Verlauf, filterbar nach Art und Suchbegriff.</li>
     <li>„Alle Sitzungsnotizen kopieren“ kopiert alle Sitzungsnotizen dieser Person als Klartext in die Zwischenablage.</li>
   </ul>
   <h3>Einstellungen zu den {term("Klient:innen")}</h3>
@@ -363,12 +363,13 @@
     <li>„Bezahlt am“ ist das Buchungsdatum (ohne Datum heute, nie in der Zukunft) und lässt sich pro Zeile ändern.</li>
     <li>Alle angehakten Zeilen werden zusammen übernommen oder keine. Gespeichert wird nur „bezahlt am“ der Rechnungen; der eingefügte Text bleibt nicht erhalten, nichts verlässt das Gerät.</li>
   </ul>
-  <h3>Storno / Gutschrift, USt-Sätze, Mahnungen &amp; Briefpapier</h3>
+  <h3>Storno / Gutschrift, USt-Sätze, Zahlungserinnerungen &amp; Briefpapier</h3>
   <ul>
     <li>Storno / Gutschrift: Jede abgeschlossene Rechnung (auch bereits verschickte) lässt sich stornieren; easyPrax erstellt eine abgeschlossene Stornorechnung mit negativer Summe und eigener Nummer, die Originalrechnung bleibt unverändert erhalten.</li>
     <li>USt-Sätze: je Dienstleistung oder direkt auf der Rechnung einstellbar (0 % steuerfrei bis 99 %); Netto, USt und Brutto werden automatisch ausgewiesen und fließen in die USt-Übersicht ein.</li>
-    <li>Mahnungen (Stufen 1–3): Für überfällige Rechnungen lassen sich Zahlungserinnerung (Stufe 1), 1. Mahnung (Stufe 2) und 2. Mahnung (Stufe 3) mit Mahngebühr und neuem Fälligkeitsdatum als PDF erstellen, speichern, drucken und per E-Mail versenden.</li>
-    <li>Briefpapier: unter Einstellungen → Rechnungen lässt sich ein eigenes PDF-Briefpapier als Hintergrund hinterlegen; oberer/unterer Rand und Ausblenden des eigenen Briefkopfs sind einstellbar.</li>
+    <li>Zahlungserinnerungen (Stufen 1–3): Für offene Rechnungen lassen sich Zahlungserinnerung (Stufe 1), 1. Mahnung (Stufe 2) und 2. Mahnung (Stufe 3) mit Mahngebühr und neuem Fälligkeitsdatum als PDF erstellen, speichern, drucken und per E-Mail versenden.</li>
+    <li>Unter Einstellungen → Rechnungen → Zahlungserinnerungen lassen sich Zahlungsfrist, Mahngebühr, PDF-Standardtexte sowie der Anhang für Zahlungserinnerungen (eigenes PDF oder Originalrechnung noch einmal) einstellen; die E-Mail-Vorlagen (Du &amp; Sie je Typ) stehen unter Einstellungen → Rechnungen → E-Mail-Vorlagen.</li>
+    <li>Briefpapier: unter Einstellungen → Allgemein → Praxis lässt sich ein eigenes Briefpapier als Hintergrund hinterlegen; oberer/unterer Rand und Ausblenden des eigenen Briefkopfs sind einstellbar.</li>
   </ul>
   <h3>Importierte Rechnungen</h3>
   <ul>
@@ -530,6 +531,7 @@
 <section class="card help" id="hilfe-export">
   <h2>Export und Sicherung</h2>
   <ul>
+    <li>Automatische Cloud-Sicherungen (mit Sync): beim ersten Start jedes Tages erstellt easyPrax automatisch eine Ende-zu-Ende-verschlüsselte Sicherungsdatei (.easyprax) und speichert sie verschlüsselt in der Sync-Cloud (Aufbewahrung: 7 täglich, 4 wöchentlich, 12 monatlich).</li>
     <li>Verschlüsselte Sicherung (.easyprax, Einstellungen → Export & Sicherung): enthält die gesamte Praxis samt Dateien; nur das gedruckte Wiederherstellungsblatt kann sie öffnen.</li>
     <li>Das Dashboard erinnert regelmäßig an eine neue Sicherung (Standard: wöchentlich / 7 Tage; Abstand oder „Aus“ einstellbar unter Einstellungen → Export &amp; Sicherung); funktioniert auch ohne Sync-Server.</li>
     <li>Beim Einrichten eines neuen Geräts stellt „Aus Sicherungsdatei wiederherstellen“ alles vollständig offline wieder her.</li>
@@ -543,7 +545,7 @@
     <li>Einstellungen → Oberfläche: Eine Farbe wählen (Farbfeld oder Vorschlag); alle anderen Farben der Anwendung werden daraus abgeleitet.</li>
     <li>Darkmode: dunkle Flächen mit hellem Text.</li>
     <li>Hilfetexte anzeigen: schaltet die blauen Hinweiskästen mit dem „?“ und die kleinen Hinweise unter den Feldern aus oder ein.</li>
-    <li>Rechtschreibprüfung (Deutsch): markiert Tippfehler in Textfeldern direkt auf diesem Gerät (Standard: ein).</li>
+    <li>Rechtschreibprüfung (Deutsch): prüft Tippfehler offline mit eingebautem österreichischem Wörterbuch (inkl. Psychotherapie-Fachbegriffen) direkt auf diesem Gerät (Standard: ein).</li>
     <li>Farbe, Darkmode, Hilfetexte und Rechtschreibprüfung gelten nur für dieses Gerät und werden nicht synchronisiert.</li>
     <li>Zeilen pro Seite ({term("Klient:innen")}, Sitzungen, Rechnungen): ab so vielen Zeilen teilt sich die Liste auf Seiten auf, 0 = alle auf einer Seite. Das gilt für die ganze Praxis.</li>
     <li>Auf jeder Einstellungsseite sind die Teile in Gruppen mit Titel gegliedert; die Knöpfe unten speichern die ganze Seite.</li>

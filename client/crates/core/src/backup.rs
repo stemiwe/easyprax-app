@@ -10,7 +10,8 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-use easyprax_proto::backup::{open_backup, seal_backup};
+use easyprax_proto::api::ErrorCode;
+use easyprax_proto::backup::{is_valid_backup_date, open_backup, prune_backup_dates, seal_backup};
 use easyprax_proto::recovery::RecoveryAuthKey;
 use easyprax_proto::registry::FoundingPin;
 use easyprax_proto::{DeviceKeys, RecoveryKey, Registry};
@@ -23,12 +24,56 @@ use crate::db::{meta_get, meta_set};
 use crate::error::{err, fail, internal, invalid, Result};
 use crate::invoices::{export_target, write_export};
 use crate::state::{in_tx, load_keyring, save_keyring, save_registry, Mode};
-use crate::util::{b64, hex, now_iso, now_ms, random, unb64};
+use crate::sync::registered;
+use crate::util::{b64, hex, now_iso, now_ms, random, today, unb64};
 use crate::vault::{check_passphrase, VaultState};
 use crate::Core;
 
 /// Cap on `.easyprax` backup file size read during restore (512 MiB).
 const MAX_BACKUP_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Subdirectory under `data_dir` where daily Sync auto-backups are stored (0700).
+const AUTO_DIR: &str = "auto-backups";
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct BackupDownloadArgs {
+    pub(crate) date: String,
+    #[serde(default)]
+    pub(crate) path: String,
+}
+
+fn auto_dir(data_dir: &Path) -> std::path::PathBuf {
+    data_dir.join(AUTO_DIR)
+}
+
+fn local_auto_backups(data_dir: &Path) -> Vec<(String, u64)> {
+    let Ok(entries) = fs::read_dir(auto_dir(data_dir)) else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Some(date) = s.strip_prefix("auto-").and_then(|x| x.strip_suffix(".easyprax")) else { continue };
+        if !is_valid_backup_date(date) {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                out.push((date.to_string(), meta.len()));
+            }
+        }
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out
+}
+
+fn prune_local_auto_backups(data_dir: &Path) -> Vec<String> {
+    let all = local_auto_backups(data_dir);
+    let dates: Vec<String> = all.into_iter().map(|(d, _)| d).collect();
+    let pruned = prune_backup_dates(&dates);
+    for d in &pruned {
+        let _ = fs::remove_file(auto_dir(data_dir).join(format!("auto-{d}.easyprax")));
+    }
+    pruned
+}
 
 fn wrap_rk_matches_epoch(wrap_rk: &[u8], expected_epoch: u32) -> bool {
     wrap_rk.len() == easyprax_proto::recovery::WRAP_RK_LEN
@@ -104,24 +149,31 @@ fn is_due(last_backup: Option<&str>, warn_days: u32) -> bool {
 }
 
 impl Core {
-    /// When the last encrypted backup was made and whether a local backup reminder is due.
+    /// When the last encrypted backup was made, whether a local backup reminder is due, and Sync auto-backup status.
     pub(crate) fn backup_status(&self) -> Result<Value> {
         self.read(|ctx| {
             let last = meta_get(ctx.conn(), "last_backup")?;
+            let last_auto = meta_get(ctx.conn(), "last_auto_backup_at")?;
+            let last_cloud = meta_get(ctx.conn(), "last_cloud_backup_date")?;
+            let sync_active = registered(ctx)?;
             let warn_days = crate::domain::practice::load_practice(ctx)?.backup_warn_days;
+            let local_count = local_auto_backups(&self.data_dir).len();
             Ok(json!({
                 "last_backup": last,
                 "due": is_due(last.as_deref(), warn_days),
                 "warn_days": warn_days,
+                "sync_active": sync_active,
+                "auto_backup_enabled": sync_active,
+                "last_auto_backup": last_auto,
+                "last_cloud_backup": last_cloud,
+                "local_count": local_count,
+                "retention": "7 täglich · 4 wöchentlich · 12 monatlich",
             }))
         })
     }
 
-    /// Creates an encrypted `.easyprax` backup file that only the printed recovery key can open.
-    pub(crate) fn backup_create(&self, args: &BackupCreateArgs) -> Result<Value> {
-        let _op = self.op_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let target = export_target(&self.data_dir, &args.path)?;
-
+    /// Seals the current vault into an encrypted `.easyprax` snapshot (caller holds `op_lock`).
+    fn seal_snapshot_locked(&self) -> Result<(Vec<u8>, String, usize, usize, usize)> {
         // Ensure we have the up-to-date `wrap_rk` (a paired device from before 0.4 can fetch it from the server).
         let need_wrap = self.read(|ctx| {
             let ring = load_keyring(ctx.conn())?;
@@ -198,6 +250,14 @@ impl Core {
         let now = now_iso();
         let sealed = seal_backup(practice_id, now.clone(), &ring, wrap_rk, &raw_payload)
             .map_err(|e| internal(format!("Sicherung ({e})")))?;
+        Ok((sealed, now, record_count, blob_count, missing_blobs))
+    }
+
+    /// Creates an encrypted `.easyprax` backup file that only the printed recovery key can open.
+    pub(crate) fn backup_create(&self, args: &BackupCreateArgs) -> Result<Value> {
+        let _op = self.op_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let target = export_target(&self.data_dir, &args.path)?;
+        let (sealed, now, record_count, blob_count, missing_blobs) = self.seal_snapshot_locked()?;
         write_export(&target, &sealed).map_err(|e| err("invalid", format!("Die Sicherung lässt sich dort nicht speichern ({e}).")))?;
         self.write(|ctx| meta_set(ctx.conn(), "last_backup", &now))?;
         Ok(json!({
@@ -207,6 +267,129 @@ impl Core {
             "missing_blobs": missing_blobs,
             "last_backup": now,
         }))
+    }
+
+    /// Runs the daily automatic encrypted backup for Sync subscribers (caller holds `op_lock`).
+    /// Writes locally into `<data_dir>/auto-backups/`, prunes via GFS (7d/4w/12m), and uploads to Sync cloud
+    /// (gracefully ignoring 404 if the server has not yet been updated with `/v1/backups`).
+    pub(crate) fn run_auto_backup_locked(&self, force: bool) -> Result<Option<Value>> {
+        let date = today();
+        let (sync_active, already_done) = self.read(|ctx| {
+            let reg = registered(ctx)?;
+            let last_date = meta_get(ctx.conn(), "last_auto_backup_date")?;
+            Ok((reg, last_date.as_deref() == Some(date.as_str())))
+        })?;
+        if !sync_active || (!force && already_done) {
+            return Ok(None);
+        }
+        let (sealed, now, record_count, blob_count, missing_blobs) = self.seal_snapshot_locked()?;
+        let dir = auto_dir(&self.data_dir);
+        crate::util::create_private_dir(&dir)?;
+        let final_path = dir.join(format!("auto-{date}.easyprax"));
+        let tmp_path = dir.join(format!("auto-{date}.tmp"));
+        crate::util::write_private_file(&tmp_path, &sealed)?;
+        fs::rename(&tmp_path, &final_path)?;
+        let local_pruned = prune_local_auto_backups(&self.data_dir);
+
+        let mut cloud_uploaded = false;
+        let mut cloud_pruned = Vec::new();
+        if sealed.len() <= easyprax_proto::backup::MAX_AUTO_BACKUP_BYTES {
+            if let Ok(net) = self.net() {
+                match self.authed(&net, |token| net.transport.backup_put(token, &date, &sealed)) {
+                    Ok(resp) => {
+                        cloud_uploaded = true;
+                        cloud_pruned = resp.pruned;
+                    }
+                    Err(e) if e.code() == Some(ErrorCode::NotFound) => {
+                        // Older sync server without `/v1/backups`: keep local auto-backup silently.
+                    }
+                    Err(_) => {
+                        // Offline or transient failure: local auto-backup is saved; next sync/day retries cloud.
+                    }
+                }
+            }
+        }
+        self.write(|ctx| {
+            meta_set(ctx.conn(), "last_backup", &now)?;
+            meta_set(ctx.conn(), "last_auto_backup_date", &date)?;
+            meta_set(ctx.conn(), "last_auto_backup_at", &now)?;
+            if cloud_uploaded {
+                meta_set(ctx.conn(), "last_cloud_backup_date", &date)?;
+            }
+            Ok(())
+        })?;
+        Ok(Some(json!({
+            "date": date,
+            "size": sealed.len(),
+            "records": record_count,
+            "blobs": blob_count,
+            "missing_blobs": missing_blobs,
+            "last_backup": now,
+            "cloud_uploaded": cloud_uploaded,
+            "local_pruned": local_pruned,
+            "cloud_pruned": cloud_pruned,
+        })))
+    }
+
+    /// Manually triggers an immediate daily auto-backup + cloud upload + GFS prune (for Sync practices).
+    pub(crate) fn backup_auto_run(&self) -> Result<Value> {
+        let _op = self.op_lock.lock().unwrap_or_else(|p| p.into_inner());
+        match self.run_auto_backup_locked(true)? {
+            Some(v) => Ok(v),
+            None => fail("sync_required", "Automatische Cloud-Sicherungen sind nur mit aktivierter Synchronisierung verfügbar."),
+        }
+    }
+
+    /// Lists available encrypted auto-backup snapshots (local + Sync cloud merged by date, newest first).
+    pub(crate) fn backup_list(&self) -> Result<Value> {
+        let sync_active = self.read(registered)?;
+        let mut by_date: std::collections::BTreeMap<String, (u64, bool, bool)> = std::collections::BTreeMap::new();
+        for (date, size) in local_auto_backups(&self.data_dir) {
+            by_date.insert(date, (size, true, false));
+        }
+        let mut cloud_available = false;
+        if sync_active {
+            if let Ok(net) = self.net() {
+                if let Ok(resp) = self.authed(&net, |token| net.transport.backup_list(token)) {
+                    cloud_available = true;
+                    for b in resp.backups {
+                        by_date
+                            .entry(b.date)
+                            .and_modify(|e| {
+                                e.2 = true;
+                                if e.0 == 0 {
+                                    e.0 = b.size;
+                                }
+                            })
+                            .or_insert((b.size, false, true));
+                    }
+                }
+            }
+        }
+        let backups: Vec<Value> = by_date
+            .into_iter()
+            .rev()
+            .map(|(date, (size, local, cloud))| json!({ "date": date, "size": size, "local": local, "cloud": cloud }))
+            .collect();
+        Ok(json!({ "backups": backups, "sync_active": sync_active, "cloud_available": cloud_available }))
+    }
+
+    /// Exports one historical encrypted auto-backup (from local cache or Sync cloud) to a user-chosen path.
+    pub(crate) fn backup_download(&self, args: &BackupDownloadArgs) -> Result<Value> {
+        if !is_valid_backup_date(&args.date) {
+            return invalid("Ungültiges Sicherungsdatum.");
+        }
+        let target = export_target(&self.data_dir, &args.path)?;
+        let local_path = auto_dir(&self.data_dir).join(format!("auto-{}.easyprax", args.date));
+        let bytes = if local_path.is_file() {
+            fs::read(&local_path).map_err(|e| internal(format!("Sicherung lesen ({e})")))?
+        } else {
+            let net = self.net().map_err(|e| e.into_error())?;
+            self.authed(&net, |token| net.transport.backup_get(token, &args.date))
+                .map_err(|_| err("not_found", "Diese Sicherung konnte nicht vom Sync-Server geladen werden."))?
+        };
+        write_export(&target, &bytes).map_err(|e| err("invalid", format!("Die Sicherung lässt sich dort nicht speichern ({e}).")))?;
+        Ok(json!({ "date": args.date, "size": bytes.len() }))
     }
 
     /// Restores a practice completely offline from an encrypted `.easyprax` backup file and the recovery key.

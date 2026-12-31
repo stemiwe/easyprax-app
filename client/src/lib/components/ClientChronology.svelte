@@ -22,7 +22,7 @@
   const KIND_LABELS: Record<string, string> = {
     session: "Sitzung",
     invoice: "Rechnung",
-    reminder: "Mahnung",
+    reminder: "Zahlungserinnerung",
     appointment: "Termin",
     report: "Bericht",
     status_finding: "Status",
@@ -185,7 +185,7 @@
       <option value="all">Alle Einträge ({items.length})</option>
       <option value="session">Sitzungen</option>
       <option value="invoice">Rechnungen</option>
-      <option value="reminder">Mahnungen</option>
+      <option value="reminder">Zahlungserinnerungen</option>
       <option value="appointment">Termine</option>
       <option value="report">Berichte</option>
       <option value="insurance_application">Kassenanträge</option>

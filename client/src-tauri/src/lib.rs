@@ -229,7 +229,7 @@ async fn core(
             "file_export" => file_target(&app, args)?,
             "import_word_folder" => word_folder(&app, args)?,
             "export_data" => save_dialog(&app, args, "Datenexport speichern unter", "easyPrax-Export.zip", "ZIP-Archiv", &["zip"])?,
-            "backup_create" => save_dialog(&app, args, "Verschlüsselte Sicherung speichern unter", "easyPrax-Sicherung.easyprax", "easyPrax-Sicherung", &["easyprax"])?,
+            "backup_create" | "backup_download" => save_dialog(&app, args, "Verschlüsselte Sicherung speichern unter", "easyPrax-Sicherung.easyprax", "easyPrax-Sicherung", &["easyprax"])?,
             "backup_restore" => backup_open_target(&app, args)?,
             "calendar_export" => save_dialog(&app, args, "Kalender exportieren (.ics)", "easyPrax-Kalender.ics", "iCalendar", &["ics"])?,
             _ => args,
@@ -263,8 +263,36 @@ fn enable_linux_spellcheck() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn prepare_linux_hunspell() {
+    use std::path::PathBuf;
+    let base = std::env::var_os("EASYPRAX_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+                .map(|d| d.join("at.easyprax.app"))
+        });
+    let Some(data_dir) = base else { return };
+    if let Ok(hunspell_dir) = easyprax_core::spellcheck::extract_hunspell_dict(&data_dir) {
+        let dir_str = hunspell_dir.to_string_lossy();
+        for var in ["DICPATH", "HUNSPELL_PATH"] {
+            let next = match std::env::var(var) {
+                Ok(cur) if !cur.is_empty() => format!("{dir_str}:{cur}"),
+                _ => dir_str.to_string(),
+            };
+            // SAFETY: called once at startup before any threads or GTK/WebKit are initialized.
+            unsafe { std::env::set_var(var, next); }
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    prepare_linux_hunspell();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())

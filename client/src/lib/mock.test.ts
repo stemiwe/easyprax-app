@@ -318,13 +318,14 @@ describe("records", () => {
     expect((await failure(save("session", { counts: "ja" as unknown as boolean }, own.id))).code).toBe("invalid");
   });
 
-  it("has exactly one default mail template and a write-only SMTP password", async () => {
-    const created = await save("mail_template", { name: "Förmlich", subject: "Rechnung ${nummer}", body: "${anrede}", body_cash: "${anrede}", is_default: true });
+  it("has exactly one default mail template per kind and a write-only SMTP password", async () => {
+    const created = await save("mail_template", { name: "Förmlich", kind: "invoice", subject: "Rechnung ${nummer}", body: "${anrede}", body_cash: "${anrede}", is_default: true });
     const all = await list("mail_template");
-    expect(all.filter((t) => t.is_default).map((t) => t.id)).toEqual([created.id]);
+    expect(all.filter((t) => (t.kind ?? "invoice") === "invoice" && t.is_default).map((t) => t.id)).toEqual([created.id]);
+    expect(all.filter((t) => t.kind === "reminder_1")).toHaveLength(2);
     expect((await failure(save("mail_template", { name: "Kaputt", subject: "x", body: "${gibtsnicht}", body_cash: "x" }))).code).toBe("invalid");
     await remove("mail_template", created.id);
-    expect((await list("mail_template")).filter((t) => t.is_default)).toHaveLength(1);
+    expect((await list("mail_template")).filter((t) => (t.kind ?? "invoice") === "invoice" && t.is_default)).toHaveLength(1);
 
     const p = await save("practice", { smtp_password: "geheim", smtp_host: "mail.example.at" });
     expect(p).toMatchObject({ smtp_password: "", smtp_password_set: true });
@@ -836,11 +837,13 @@ describe("0.5.0 Stage 2A finance, VAT, Storno, Mahnungen & Leistungsnachweis (mo
     const fin = await call("invoice_finalize", { id: draft.id });
     expect([fin.status, fin.is_open]).toEqual(["offen", true]);
 
-    // Mahnungen levels 1..3, PDF, export, SMTP & program mail
+    // Zahlungserinnerungen levels 1..3, PDF, export, preview, SMTP & program mail
     const r1 = await call("reminder_create", { invoice_id: fin.id, fee: "5.00" });
     expect([r1.level, r1.title, r1.total, r1.invoice_number]).toEqual([1, "Zahlungserinnerung", "125.00", fin.number]);
     const rPdf = await call("reminder_pdf", { id: r1.id });
-    expect(rPdf.filename).toBe(`Mahnung-${fin.number}-M1.pdf`);
+    expect(rPdf.filename).toBe(`Zahlungserinnerung-${fin.number}.pdf`);
+    const rPrev = await call("reminder_mail_preview", { id: r1.id });
+    expect(rPrev.attachment).toBe(`Zahlungserinnerung-${fin.number}.pdf`);
     expect(new TextDecoder("latin1").decode(base64ToBytes(rPdf.pdf)).startsWith("%PDF-1.")).toBe(true);
     await call("reminder_export", { id: r1.id, filename: rPdf.filename });
     const r1Sent = await call("reminder_send", { id: r1.id, mode: "smtp" });

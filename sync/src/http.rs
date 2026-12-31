@@ -47,6 +47,8 @@ pub fn app(state: State) -> Router {
         .route(paths::BLOB_ROUTE, get(blob_get).put(blob_put))
         .route(paths::MEET_KEY, put(meet_key_put))
         .route(paths::MEET_KEY_GET_ROUTE, get(meet_key_get))
+        .route(paths::BACKUPS, get(backup_list))
+        .route(paths::BACKUP_ROUTE, get(backup_get).put(backup_put).delete(backup_delete))
         .fallback(|| async { ApiError::new(ErrorCode::NotFound, "no such endpoint") })
         .method_not_allowed_fallback(|| async {
             (StatusCode::METHOD_NOT_ALLOWED, Json(ErrorBody::new(ErrorCode::BadRequest, "method not allowed")))
@@ -166,6 +168,16 @@ fn ticket_of(req: &Request) -> Result<String, ApiError> {
 fn blob_id_of(req: &Request) -> Result<BlobId, ApiError> {
     let id = req.uri().path().rsplit('/').next().unwrap_or_default();
     id.parse().map_err(|_| ApiError::bad("malformed blob id"))
+}
+
+/// The date in `/v1/backups/{date}`.
+fn backup_date_of(req: &Request) -> Result<String, ApiError> {
+    let date = req.uri().path().rsplit('/').next().unwrap_or_default();
+    if easyprax_proto::backup::is_valid_backup_date(date) {
+        Ok(date.to_owned())
+    } else {
+        Err(ApiError::bad("malformed backup date"))
+    }
 }
 
 /// The practice id in `/v1/meet-key/{practice_id}`.
@@ -301,4 +313,28 @@ async fn meet_key_get(Shared(state): Shared<State>, req: Request) -> Answer<easy
     }
     let id = practice_id_of(&req)?;
     state.db(move |store, _| store.meet_key_get(id)).await.map(Json)
+}
+
+async fn backup_list(Shared(state): Shared<State>, req: Request) -> Answer<easyprax_proto::api::BackupListResponse> {
+    state.authed(state.meta(&req), true, |store, auth, _| store.backup_list(auth)).await.map(Json)
+}
+
+async fn backup_put(Shared(state): Shared<State>, req: Request) -> Answer<easyprax_proto::api::BackupPutResponse> {
+    let meta = state.meta(&req);
+    let again = Meta { ip: meta.ip, bearer: meta.bearer.clone(), schema: meta.schema };
+    let date = backup_date_of(&req)?;
+    state.authed(meta, true, |_, _, _| Ok(())).await?;
+    let body = read_body(req, easyprax_proto::backup::MAX_AUTO_BACKUP_BYTES).await?;
+    state.authed(again, false, move |store, auth, now| store.backup_put(auth, date, body.into(), now)).await.map(Json)
+}
+
+async fn backup_get(Shared(state): Shared<State>, req: Request) -> Result<Response, ApiError> {
+    let date = backup_date_of(&req)?;
+    let bytes = state.authed(state.meta(&req), true, move |store, auth, _| store.backup_get(auth, &date)).await?;
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
+}
+
+async fn backup_delete(Shared(state): Shared<State>, req: Request) -> Answer<easyprax_proto::api::Empty> {
+    let date = backup_date_of(&req)?;
+    state.authed(state.meta(&req), true, move |store, auth, _| store.backup_delete(auth, &date)).await.map(Json)
 }

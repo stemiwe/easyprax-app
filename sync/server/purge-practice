@@ -8,7 +8,7 @@ import shutil, sqlite3, subprocess, sys, uuid
 from pathlib import Path
 
 DATA = Path("/var/lib/easyprax-sync")
-TABLES = ["registry", "wrapped_keys", "tokens", "challenges", "pairings", "changes", "device_seqs", "blobs", "practice_schema", "meet_keys"]
+TABLES = ["registry", "wrapped_keys", "tokens", "challenges", "pairings", "changes", "device_seqs", "blobs", "practice_schema", "meet_keys", "backups"]
 
 pid = uuid.UUID(sys.argv[1]).bytes if len(sys.argv) == 2 else sys.exit(__doc__)
 subprocess.run(["systemctl", "stop", "easyprax-sync"], check=True)
@@ -24,6 +24,7 @@ try:
     db.execute("VACUUM")
     db.close()
     shutil.rmtree(DATA / "blobs" / pid.hex(), ignore_errors=True)
+    shutil.rmtree(DATA / "backups" / pid.hex(), ignore_errors=True)
     print("deleted practice", sys.argv[1])
 finally:
     # files sqlite made as root (journal) must stay the service's

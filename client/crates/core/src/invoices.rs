@@ -61,6 +61,11 @@ pub(crate) struct ReminderSendArgs {
     /// `"smtp"` (default) or `"program"` (mail program handover).
     #[serde(default)]
     pub(crate) mode: String,
+    /// Optional edited subject/body from the send preview dialog (this mail only; template stays unchanged).
+    #[serde(default)]
+    pub(crate) subject: Option<String>,
+    #[serde(default)]
+    pub(crate) body: Option<String>,
 }
 
 /// `reminder_export`.
@@ -332,6 +337,54 @@ fn mail_texts(ctx: &Ctx, invoice: &Invoice, client: &Client, practice: &Practice
         None => ("Rechnung ${nummer} vom ${datum}", ""),
     };
     Ok((tidy(&fill(subject, &vals, true)), practice.signed(&tidy(&fill(body, &vals, true))), format!("{number}.pdf")))
+}
+
+/// PDF file name for a payment reminder: level 1 uses "Zahlungserinnerung", levels 2/3 use "Mahnung-1"/"Mahnung-2".
+pub(crate) fn reminder_filename(number: &str, level: u8) -> String {
+    match level {
+        1 => format!("Zahlungserinnerung-{number}.pdf"),
+        2 => format!("Mahnung-1-{number}.pdf"),
+        3 => format!("Mahnung-2-{number}.pdf"),
+        other => format!("Mahnung-{other}-{number}.pdf"),
+    }
+}
+
+/// Subject, body, attachment filename, and whether the original invoice PDF is attached for a payment reminder.
+fn reminder_mail_texts(
+    ctx: &Ctx,
+    rem: &Reminder,
+    invoice: &Invoice,
+    client: &Client,
+    practice: &Practice,
+) -> Result<(String, String, String, bool)> {
+    let number = invoice.number.unwrap_or(0);
+    let num_str = if number > 0 { number.to_string() } else { "Rechnung".into() };
+    let all = settings::templates(ctx)?;
+    let inv_tpl = settings::template_for(&all, client.mail_template_id.as_deref());
+    let informal = inv_tpl.is_some_and(|t| t.informal);
+    let rem_tpl = settings::reminder_template_for(&all, rem.level, informal);
+    let mut vals = values(invoice, number, client, practice, rem_tpl.or(inv_tpl));
+    let title = reminder_title(rem.level);
+    let total = Money(invoice.amount.0 + rem.fee.0);
+    vals.insert("mahngebuehr".into(), rem.fee.german());
+    vals.insert("gesamtbetrag".into(), total.german());
+    vals.insert("neue_frist".into(), german_date(&rem.due_on));
+    vals.insert("mahnstufe".into(), title.to_string());
+    let (subject, body) = match rem_tpl {
+        Some(t) => (tidy(&fill(&t.subject, &vals, true)), practice.signed(&tidy(&fill(&t.body, &vals, true)))),
+        None => (
+            format!("{title} – Rechnung Nr. {num_str}"),
+            practice.signed(&format!(
+                "{},\n\nim Anhang erhalten Sie eine {title} zu Rechnung Nr. {num_str} vom {} (neue Zahlungsfrist: {}).",
+                client.anrede(inv_tpl),
+                german_date(&invoice.date),
+                german_date(&rem.due_on),
+            )),
+        ),
+    };
+    let uses_invoice_pdf = rem.level == 1 && practice.reminder_attachment == "invoice_pdf";
+    let attachment = if uses_invoice_pdf { format!("{num_str}.pdf") } else { reminder_filename(&num_str, rem.level) };
+    Ok((subject, body, attachment, uses_invoice_pdf))
 }
 
 pub(crate) fn smtp_config(practice: &Practice) -> Result<SmtpConfig> {
@@ -761,7 +814,14 @@ impl Core {
                     }
                     b.to_string()
                 }
-                None => reminder::default_body(level).to_string(),
+                None => {
+                    let configured = match level {
+                        1 => practice.reminder_text_1.trim(),
+                        2 => practice.reminder_text_2.trim(),
+                        _ => practice.reminder_text_3.trim(),
+                    };
+                    if configured.is_empty() { reminder::default_body(level).to_string() } else { configured.to_string() }
+                }
             };
             let data = ReminderData {
                 header: practice_header(ctx, &practice, true)?,
@@ -789,7 +849,7 @@ impl Core {
                 easyprax_docs::DocError::Image(_) => err("invalid", "Logo, Unterschrift oder Briefpapier lassen sich nicht einfügen."),
                 other => internal(format!("Mahnungs-PDF ({other})")),
             })?;
-            let filename = format!("Mahnung-{number}-M{level}.pdf");
+            let filename = reminder_filename(&number.to_string(), level);
             let pdf_ref = blobs::put(ctx.conn(), ctx.data_dir, &filename, "application/pdf", &pdf)?;
             let rem_id = new_id();
             let rem = Reminder {
@@ -817,9 +877,29 @@ impl Core {
             let inv = load_invoice(ctx, &rem.invoice_id).ok();
             let num = inv.and_then(|i| i.number).map(|n| n.to_string()).unwrap_or_else(|| "Rechnung".into());
             let blob = rem.pdf.get("id").and_then(Value::as_str).ok_or_else(|| internal("Mahnungs-PDF fehlt"))?.to_string();
-            Ok((blob, format!("Mahnung-{num}-M{}.pdf", rem.level)))
+            Ok((blob, reminder_filename(&num, rem.level)))
         })?;
         Ok((self.blob_bytes(&blob_id)?.0, filename))
+    }
+
+    /// Attachment for sending a payment reminder: when `practice.reminder_attachment == "invoice_pdf"` and
+    /// `rem.level == 1`, re-attaches the original invoice PDF; otherwise attaches the reminder PDF.
+    fn reminder_attachment_bytes(&self, id: &str) -> Result<(Vec<u8>, String, bool)> {
+        let (use_invoice, invoice_id, inv_num) = self.read(|ctx| {
+            let rem = load_reminder(ctx, id)?;
+            let practice = load_practice(ctx)?;
+            let inv = load_invoice(ctx, &rem.invoice_id)?;
+            let use_invoice = rem.level == 1 && practice.reminder_attachment == "invoice_pdf";
+            let num = inv.number.map(|n| n.to_string()).unwrap_or_else(|| "Rechnung".into());
+            Ok((use_invoice, rem.invoice_id, num))
+        })?;
+        if use_invoice {
+            let (pdf, _) = self.stored_pdf(&invoice_id)?;
+            Ok((pdf, format!("{inv_num}.pdf"), true))
+        } else {
+            let (pdf, filename) = self.reminder_pdf_bytes(id)?;
+            Ok((pdf, filename, false))
+        }
     }
 
     pub(crate) fn reminder_pdf(&self, id: &str) -> Result<Value> {
@@ -834,11 +914,41 @@ impl Core {
         Ok(json!({}))
     }
 
+    pub(crate) fn reminder_mail_preview(&self, id: &str) -> Result<Value> {
+        self.read(|ctx| {
+            let rem = load_reminder(ctx, id)?;
+            let invoice = load_named(ctx, &rem.invoice_id)?;
+            let client = load_client(ctx, &rem.client_id)?;
+            let practice = load_practice(ctx)?;
+            let (subject, body, attachment, uses_invoice_pdf) = reminder_mail_texts(ctx, &rem, &invoice, &client, &practice)?;
+            Ok(json!({
+                "to": client.email,
+                "subject": subject,
+                "body": body,
+                "attachment": attachment,
+                "uses_invoice_pdf": uses_invoice_pdf,
+            }))
+        })
+    }
+
     pub(crate) fn reminder_send(&self, args: &ReminderSendArgs) -> Result<Value> {
         if args.mode.trim() == "program" {
             return self.reminder_mail_open(&args.id);
         }
-        let (pdf, filename) = self.reminder_pdf_bytes(&args.id)?;
+        let edit = match (&args.subject, &args.body) {
+            (Some(s), Some(b)) => {
+                let s = s.split(['\r', '\n']).map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+                if s.is_empty() {
+                    return invalid("Der Betreff fehlt.");
+                }
+                if s.chars().count() > 300 || b.chars().count() > 20_000 {
+                    return invalid("Betreff oder Text sind zu lang.");
+                }
+                Some((s, b.replace("\r\n", "\n").trim_end().to_string()))
+            }
+            _ => None,
+        };
+        let (pdf, filename, _) = self.reminder_attachment_bytes(&args.id)?;
         let (config, mail, client_id, invoice_id, copy, generation) = {
             let mut state = self.state();
             state.last_touch = std::time::Instant::now();
@@ -854,16 +964,10 @@ impl Core {
                 return invalid("Bei dieser Person fehlt das Passwort für Rechnungen.");
             }
             let practice = load_practice(&ctx)?;
-            let template = template_of(&ctx, &client)?;
-            let number = invoice.number.map(|n| n.to_string()).unwrap_or_default();
-            let title = reminder_title(rem.level);
-            let subject = format!("{title} – Rechnung Nr. {number}");
-            let body = practice.signed(&format!(
-                "{},\n\nim Anhang erhalten Sie eine {title} zu Rechnung Nr. {number} vom {} (neue Zahlungsfrist: {}).",
-                client.anrede(template.as_ref()),
-                german_date(&invoice.date),
-                german_date(&rem.due_on),
-            ));
+            let (mut subject, mut body, _, _) = reminder_mail_texts(&ctx, &rem, &invoice, &client, &practice)?;
+            if let Some((s, b)) = &edit {
+                (subject, body) = (s.clone(), b.clone());
+            }
             let encrypted = encrypt_pdf(&pdf, &client.invoice_password)
                 .map_err(|_| err("invalid", "Das Passwort für Rechnungen enthält Zeichen, mit denen sich ein PDF nicht schützen lässt."))?;
             let copy = practice.mail_copy && !practice.sender_email.is_empty();
@@ -899,14 +1003,14 @@ impl Core {
         })?;
         match sent {
             Ok(()) => self.read(|ctx| Ok(Value::Object(reminder::get(ctx, &args.id)?))),
-            Err(e) => Err(mail_failure("Die Mahnung wurde nicht verschickt:", &e)),
+            Err(e) => Err(mail_failure("Die Zahlungserinnerung wurde nicht verschickt:", &e)),
         }
     }
 
     /// Hands a payment reminder's encrypted PDF to the user's own mail program ("Als Mail öffnen").
     pub(crate) fn reminder_mail_open(&self, id: &str) -> Result<Value> {
         self.host.mail_program().map_err(|message| err("unsupported", message))?;
-        let (pdf, filename) = self.reminder_pdf_bytes(id)?;
+        let (pdf, filename, _) = self.reminder_attachment_bytes(id)?;
         let (draft, client_id, invoice_id, generation) = {
             let mut state = self.state();
             state.last_touch = std::time::Instant::now();
@@ -919,16 +1023,7 @@ impl Core {
                 return invalid("Bei dieser Person fehlt das Passwort für Rechnungen.");
             }
             let practice = load_practice(&ctx)?;
-            let template = template_of(&ctx, &client)?;
-            let number = invoice.number.map(|n| n.to_string()).unwrap_or_default();
-            let title = reminder_title(rem.level);
-            let subject = format!("{title} – Rechnung Nr. {number}");
-            let body = practice.signed(&format!(
-                "{},\n\nim Anhang erhalten Sie eine {title} zu Rechnung Nr. {number} vom {} (neue Zahlungsfrist: {}).",
-                client.anrede(template.as_ref()),
-                german_date(&invoice.date),
-                german_date(&rem.due_on),
-            ));
+            let (subject, body, _, _) = reminder_mail_texts(&ctx, &rem, &invoice, &client, &practice)?;
             let encrypted = encrypt_pdf(&pdf, &client.invoice_password)
                 .map_err(|_| err("invalid", "Das Passwort für Rechnungen enthält Zeichen, mit denen sich ein PDF nicht schützen lässt."))?;
             let draft = crate::MailDraft {

@@ -121,8 +121,10 @@ fn the_whole_ui_story_through_dispatch() {
     assert_eq!((practice["smtp_password"].clone(), practice["smtp_password_set"].clone()), (json!(""), json!(false)));
     assert_eq!(d.list("practice").len(), 1);
     let templates = d.list("mail_template");
-    assert_eq!(templates.iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(), ["Sie", "Du"]);
-    assert_eq!(templates.iter().map(|t| t["is_default"].as_bool().unwrap()).collect::<Vec<_>>(), [true, false]);
+    let inv_templates: Vec<_> = templates.iter().filter(|t| t["kind"] == "invoice").collect();
+    assert_eq!(inv_templates.iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(), ["Sie", "Du"]);
+    assert_eq!(inv_templates.iter().map(|t| t["is_default"].as_bool().unwrap()).collect::<Vec<_>>(), [true, false]);
+    assert_eq!(templates.len(), 8);
     assert!(templates[0]["body"].as_str().unwrap().starts_with("{anrede},\n\nanbei erhalten Sie die Honorarnote"));
     templates.iter().for_each(|t| assert_shape("MailTemplate", t));
     let fields = d.list("session_field");
@@ -151,8 +153,13 @@ fn the_whole_ui_story_through_dispatch() {
     let du = templates[1]["id"].as_str().unwrap().to_string();
     let saved = d.save("mail_template", Some(&du), json!({"is_default": true}));
     assert_eq!(saved["is_default"], true);
-    let defaults: Vec<bool> = d.list("mail_template").iter().map(|t| t["is_default"].as_bool().unwrap()).collect();
-    assert_eq!(defaults, [true, false], "exactly one default, listed first");
+    let defaults: Vec<bool> = d
+        .list("mail_template")
+        .iter()
+        .filter(|t| t["kind"] == "invoice")
+        .map(|t| t["is_default"].as_bool().unwrap())
+        .collect();
+    assert_eq!(defaults, [true, false], "exactly one default per kind, listed first");
     assert_eq!(d.list("mail_template")[0]["name"], "Du");
     d.save("mail_template", Some(templates[0]["id"].as_str().unwrap()), json!({"is_default": true}));
     assert_eq!(d.code("save", json!({"type": "mail_template", "fields": {"name": "sie", "body": "x", "body_cash": "y"}})), "invalid");

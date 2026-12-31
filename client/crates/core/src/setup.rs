@@ -278,6 +278,7 @@ impl Core {
         if session.mode == Mode::Ready {
             crate::state::in_tx(&session, &self.data_dir, |ctx| {
                 ctx.store.apply_parked()?;
+                crate::domain::settings::ensure_reminder_templates(ctx)?;
                 crate::domain::finance::ensure_seeded(ctx)?;
                 crate::domain::reports::ensure_seeded(ctx)
             })?;

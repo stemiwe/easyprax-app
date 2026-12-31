@@ -97,6 +97,9 @@ export function applyLook(look: Look): void {
     document.body.spellcheck = look.spellcheck;
     document.body.setAttribute("spellcheck", look.spellcheck ? "true" : "false");
   }
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("easyprax-look", { detail: look }));
+  }
   // The default light look is the plain stylesheet; anything else sets the derived variables inline.
   if (!look.dark && look.color === DEFAULT_COLOR) {
     for (const v of VARS) root.style.removeProperty(v);

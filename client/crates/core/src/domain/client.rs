@@ -56,6 +56,8 @@ pub(crate) struct Client {
     pub(crate) medical_files: Vec<Value>,
     /// "Ärztliche Bestätigung gesehen": ticked when it was shown but not uploaded.
     pub(crate) medical_seen: bool,
+    /// Optional note for when/where the medical confirmation was seen (shown when `medical_seen` is ticked).
+    pub(crate) medical_seen_note: String,
     /// "Informationen für Klient:in": free text that can be mailed as a password-protected ZIP (`client_info`).
     pub(crate) client_info: String,
     /// Personal video room id (meet.easyprax.at v2) and its ISO expiry; managed via `video_client_*`.
@@ -571,6 +573,13 @@ pub(crate) fn save(ctx: &Ctx, id: Option<&str>, patch: &Map<String, Value>) -> R
     c.comment = c.comment.trim().to_string();
     if c.comment.chars().count() > 2000 {
         return invalid("Kommentar: höchstens 2000 Zeichen.");
+    }
+    c.medical_seen_note = c.medical_seen_note.trim().to_string();
+    if c.medical_seen_note.chars().count() > 500 {
+        return invalid("Notiz zur ärztlichen Bestätigung: höchstens 500 Zeichen.");
+    }
+    if !c.medical_seen {
+        c.medical_seen_note.clear();
     }
     if c.kuerzel.chars().count() > 20 {
         return invalid("Kürzel: höchstens 20 Zeichen.");

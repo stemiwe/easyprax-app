@@ -34,7 +34,7 @@
     first_name: "", last_name: "", title_pre: "", title_post: "", gender: "" as Client["gender"], salutation: "", email: "", street: "",
     zip_code: "", city: "", phone: "", occupation: "", birth_date: "", svnr: "", insurer: "", diagnosis: "",
     invoice_diagnosis: "" as Client["invoice_diagnosis"], pays_cash: false, mail_template_id: "", started_on: "" as Client["started_on"], closed: false, invoice_password: "", comment: "",
-    medical_seen: false, client_info: "",
+    medical_seen: false, medical_seen_note: "", client_info: "",
   });
   let storedSvnr = $state(""); // an older number that doesn't fit "4 digits + birth date" may stay as it is
   // Unified client files (Stefan 2026-12-29/30): same list as on ClientDetail, with per-file labels (saved with the form).
@@ -50,7 +50,7 @@
   async function loadAll(): Promise<void> {
     try {
       const [tpls, allClients, cFields] = await Promise.all([list("mail_template"), list("client"), list("client_field")]);
-      templates = tpls;
+      templates = tpls.filter((t) => (t.kind ?? "invoice") === "invoice");
       clientFields = cFields;
       others = allClients.map((x) => ({ id: x.id, kuerzel: x.kuerzel, name: x.full_name ?? `${x.first_name} ${x.last_name}` }));
       const initCustom: Record<string, string> = Object.fromEntries(cFields.map((f) => [f.id, ""]));
@@ -65,7 +65,7 @@
           email: x.email, street: x.street, zip_code: x.zip_code, city: x.city, phone: x.phone, occupation: x.occupation, birth_date: x.birth_date ?? "",
           svnr: x.svnr, insurer: x.insurer, diagnosis: x.diagnosis, invoice_diagnosis: x.invoice_diagnosis, pays_cash: x.pays_cash,
           mail_template_id: x.mail_template_id ?? "", started_on: x.started_on, closed: x.closed, invoice_password: x.invoice_password,
-          comment: x.comment ?? "", medical_seen: x.medical_seen ?? false, client_info: x.client_info ?? "",
+          comment: x.comment ?? "", medical_seen: x.medical_seen ?? false, medical_seen_note: x.medical_seen_note ?? "", client_info: x.client_info ?? "",
         };
         storedSvnr = x.svnr;
         files = x.files ?? [];
@@ -87,6 +87,7 @@
     if (!c.last_name.trim()) e.last_name = "Dieses Feld ist zwingend erforderlich.";
     if ([...c.kuerzel.trim()].length > 20) e.kuerzel = "Höchstens 20 Zeichen.";
     if ([...c.comment.trim()].length > 2000) e.comment = "Höchstens 2000 Zeichen.";
+    if ([...c.medical_seen_note.trim()].length > 500) e.medical_seen_note = "Höchstens 500 Zeichen.";
     if ([...c.client_info].length > 20000) e.client_info = "Höchstens 20000 Zeichen.";
     if (c.email.trim() && !isEmail(c.email.trim())) e.email = "Bitte eine gültige E-Mail-Adresse eingeben.";
     if (birthInvalid) e.birth_date = "Bitte ein Datum wie 05.03.1983 eingeben.";
@@ -98,7 +99,7 @@
     errors = e;
     if (Object.keys(e).length) return null;
     return {
-      ...c, kuerzel: c.kuerzel.trim(), comment: c.comment.trim(), first_name: c.first_name.trim(), last_name: c.last_name.trim(), email: c.email.trim(), diagnosis: icd.value, fee: amount,
+      ...c, kuerzel: c.kuerzel.trim(), comment: c.comment.trim(), medical_seen_note: c.medical_seen ? c.medical_seen_note.trim() : "", first_name: c.first_name.trim(), last_name: c.last_name.trim(), email: c.email.trim(), diagnosis: icd.value, fee: amount,
       birth_date: c.birth_date || null, mail_template_id: c.mail_template_id || null, files,
       custom_fields: Object.fromEntries(Object.entries(customFields).filter(([, v]) => v.trim())),
     };
@@ -143,7 +144,7 @@
   <form class="card form wide" onsubmit={submit} novalidate>
     <fieldset><legend>Stammdaten</legend>
       <Field label="Kürzel" id="c-short" error={errors.kuerzel} help={["Für anonymisierte Listen und den Datenimport.", `Leer = aus dem Namen (${derivedKuerzel(c.first_name, c.last_name) || "z. B. NiMu"}).`]}>
-        <input id="c-short" class="short" type="text" bind:value={c.kuerzel} maxlength="20" autocomplete="off" autocapitalize="off" placeholder={derivedKuerzel(c.first_name, c.last_name)}>
+        <input id="c-short" class="short" type="text" bind:value={c.kuerzel} maxlength="20" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder={derivedKuerzel(c.first_name, c.last_name)}>
         {#if sameShort.length}<p class="msg warning" role="status">Dieses Kürzel hat schon: {sameShort.map((o) => o.name).join(", ")}. Für den Import sollte es eindeutig sein.</p>{/if}
       </Field>
       <div class="inline-fields">
@@ -168,7 +169,7 @@
       </div>
       <div class="inline-fields">
         <Field label="Geburtsdatum" id="c-birth" error={errors.birth_date}><DateInput id="c-birth" bind:value={c.birth_date} bind:invalid={birthInvalid} openAt="1983-01-01" max={today()} /></Field>
-        <Field label="SVNR (4 Stellen)" id="c-svnr" error={errors.svnr} help="Das Geburtsdatum wird automatisch ergänzt."><input id="c-svnr" type="text" inputmode="numeric" value={c.svnr} autocomplete="off"
+        <Field label="SVNR (4 Stellen)" id="c-svnr" error={errors.svnr} help="Das Geburtsdatum wird automatisch ergänzt."><input id="c-svnr" type="text" inputmode="numeric" spellcheck="false" value={c.svnr} autocomplete="off"
           oninput={(e) => { c.svnr = e.currentTarget.value.replace(/\D/g, "").slice(0, 4); if (e.currentTarget.value !== c.svnr) e.currentTarget.value = c.svnr; }}></Field>
       </div>
       <Field label="Krankenkasse" id="c-ins"><InsurerSelect id="c-ins" bind:value={c.insurer} /></Field>
@@ -182,9 +183,14 @@
     <fieldset><legend>Dateien</legend>
       <Files type="client" id="" bind:files labeled suggestions={CLIENT_FILE_LABELS} />
       <Field label="Ärztliche Bestätigung gesehen" check help="Wenn die Bestätigung vorgelegt, aber nicht als Datei mit dem Label „Ärztliche Bestätigung“ hochgeladen wurde."><input id="c-medseen" type="checkbox" bind:checked={c.medical_seen}></Field>
+      {#if c.medical_seen}
+        <Field label="Notiz (wann / wo gesehen)" id="c-mednote" error={errors.medical_seen_note} help="Optional, z. B. Datum und Ort der Vorlage.">
+          <input id="c-mednote" type="text" bind:value={c.medical_seen_note} maxlength="500" autocomplete="off" placeholder="z. B. 15.01.2026 in der Praxis vorgelegt">
+        </Field>
+      {/if}
     </fieldset>
     <fieldset><legend>E-Mail</legend>
-      <Field label="E-Mail" id="c-email" error={errors.email}><input id="c-email" type="email" bind:value={c.email} autocomplete="off" autocapitalize="off"></Field>
+      <Field label="E-Mail" id="c-email" error={errors.email}><input id="c-email" type="email" bind:value={c.email} autocomplete="off" autocapitalize="off" spellcheck="false"></Field>
       <Field label="Eigener Anrede-Text" id="c-sal" help={["z. B. „Liebe Frau Muster“.", "Leer = automatisch aus Anrede und Vorlage (Sie / Du)."]}>
         <input id="c-sal" type="text" bind:value={c.salutation} maxlength="200" autocomplete="off"></Field>
       <Field label="E-Mail-Vorlage" id="c-tpl" help="Leer = Standardvorlage der Praxis">
@@ -203,7 +209,7 @@
         <select id="c-idiag" bind:value={c.invoice_diagnosis}><option value="">Standard der Praxis ({practice.show_diagnosis ? "angeben" : "nicht angeben"})</option><option value="J">angeben</option><option value="N">nicht angeben</option></select>
       </Field>
       <Field label="Passwort für Rechnungen" id="c-pw" help={["Leer = aus der Vorlage (Rechnungseinstellungen), sonst zufällig.", term("Der Klientin / dem Klienten persönlich mitteilen.")]}>
-        <input id="c-pw" type="text" bind:value={c.invoice_password} maxlength="100" autocomplete="off" autocapitalize="off"></Field>
+        <input id="c-pw" type="text" bind:value={c.invoice_password} maxlength="100" autocomplete="off" autocapitalize="off" spellcheck="false"></Field>
     </fieldset>
     {#if clientFields.length}
       <fieldset><legend>Zusatzfelder</legend>

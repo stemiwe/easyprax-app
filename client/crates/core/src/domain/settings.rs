@@ -401,10 +401,37 @@ pub(crate) fn remove_kind(ctx: &Ctx, id: &str) -> Result<()> {
 
 // ---- mail templates ------------------------------------------------------------------------------------------
 
+pub(crate) fn default_template_kind() -> String {
+    "invoice".into()
+}
+
+pub(crate) const TEMPLATE_KINDS: [&str; 4] = ["invoice", "reminder_1", "reminder_2", "reminder_3"];
+
+fn template_kind_order(kind: &str) -> u8 {
+    match kind {
+        "invoice" => 0,
+        "reminder_1" => 1,
+        "reminder_2" => 2,
+        "reminder_3" => 3,
+        _ => 4,
+    }
+}
+
+pub(crate) fn reminder_kind_for_level(level: u8) -> &'static str {
+    match level {
+        1 => "reminder_1",
+        2 => "reminder_2",
+        _ => "reminder_3",
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct MailTemplate {
     pub(crate) name: String,
+    /// `"invoice"` (Rechnung, default), `"reminder_1"` (Zahlungserinnerung), `"reminder_2"` (1. Mahnung), `"reminder_3"` (2. Mahnung).
+    #[serde(default = "default_template_kind")]
+    pub(crate) kind: String,
     pub(crate) subject: String,
     pub(crate) body: String,
     pub(crate) body_cash: String,
@@ -416,6 +443,7 @@ impl Default for MailTemplate {
     fn default() -> Self {
         Self {
             name: String::new(),
+            kind: default_template_kind(),
             subject: "Rechnung {nummer} vom {datum}".into(),
             body: String::new(),
             body_cash: String::new(),
@@ -425,28 +453,55 @@ impl Default for MailTemplate {
     }
 }
 
-/// All templates, the default first, then by name. Exactly one is the default in what this returns, also when
-/// two devices made different ones the default at the same time (then: the first by name and id) or none is.
+/// All templates grouped by `kind` (Rechnung first, then Zahlungserinnerung, 1. Mahnung, 2. Mahnung), default first
+/// within each kind, then by name. Within each kind that has at least one template, exactly one is the default.
 pub(crate) fn templates(ctx: &Ctx) -> Result<Vec<(String, MailTemplate)>> {
     let mut all = Vec::new();
     for (id, f) in ctx.store.list(MAIL_TEMPLATE)? {
-        all.push((id, load::<MailTemplate>(f)?));
+        let mut t = load::<MailTemplate>(f)?;
+        if !TEMPLATE_KINDS.contains(&t.kind.as_str()) {
+            t.kind = default_template_kind();
+        }
+        all.push((id, t));
     }
-    all.sort_by(|a, b| (sort_key(&a.1.name), &a.0).cmp(&(sort_key(&b.1.name), &b.0)));
-    let default = all.iter().position(|(_, t)| t.is_default).unwrap_or(0);
-    for (i, (_, t)) in all.iter_mut().enumerate() {
-        t.is_default = i == default;
+    all.sort_by(|a, b| {
+        (template_kind_order(&a.1.kind), sort_key(&a.1.name), &a.0)
+            .cmp(&(template_kind_order(&b.1.kind), sort_key(&b.1.name), &b.0))
+    });
+    // Guarantee exactly one default per kind (default moves to the front of its kind's group).
+    let mut result = Vec::with_capacity(all.len());
+    for kind in TEMPLATE_KINDS {
+        let mut group: Vec<(String, MailTemplate)> = all.iter().filter(|(_, t)| t.kind == kind).cloned().collect();
+        if group.is_empty() {
+            continue;
+        }
+        let default = group.iter().position(|(_, t)| t.is_default).unwrap_or(0);
+        for (i, (_, t)) in group.iter_mut().enumerate() {
+            t.is_default = i == default;
+        }
+        let first = group.remove(default);
+        group.insert(0, first);
+        result.extend(group);
     }
-    if default < all.len() {
-        let first = all.remove(default);
-        all.insert(0, first);
-    }
-    Ok(all)
+    Ok(result)
 }
 
-/// The template a client gets: their own, else the default.
+/// The invoice template a client gets: their own (if still an invoice template), else the default invoice template.
 pub(crate) fn template_for<'a>(all: &'a [(String, MailTemplate)], own: Option<&str>) -> Option<&'a MailTemplate> {
-    own.and_then(|id| all.iter().find(|(i, _)| i == id)).or_else(|| all.first()).map(|(_, t)| t)
+    own.and_then(|id| all.iter().find(|(i, t)| i == id && t.kind == "invoice"))
+        .or_else(|| all.iter().find(|(_, t)| t.kind == "invoice"))
+        .map(|(_, t)| t)
+}
+
+/// The reminder template for `level` (1..=3), matching the client's `informal` (Du/Sie) preference when available.
+pub(crate) fn reminder_template_for<'a>(all: &'a [(String, MailTemplate)], level: u8, informal: bool) -> Option<&'a MailTemplate> {
+    let kind = reminder_kind_for_level(level);
+    all.iter()
+        .find(|(_, t)| t.kind == kind && t.informal == informal && t.is_default)
+        .or_else(|| all.iter().find(|(_, t)| t.kind == kind && t.informal == informal))
+        .or_else(|| all.iter().find(|(_, t)| t.kind == kind && t.is_default))
+        .or_else(|| all.iter().find(|(_, t)| t.kind == kind))
+        .map(|(_, t)| t)
 }
 
 pub(crate) fn list_templates(ctx: &Ctx) -> Result<Vec<Map<String, Value>>> {
@@ -459,34 +514,55 @@ pub(crate) fn save_template(ctx: &Ctx, id: Option<&str>, patch: &Map<String, Val
         None => None,
     };
     let all = templates(ctx)?;
-    // Start from the effective state (one default), not from the raw flag.
+    // Start from the effective state (one default per kind), not from the raw flag.
     let base = match id.and_then(|id| all.iter().find(|(i, _)| i == id)) {
         Some((_, t)) => t.clone(),
         None => MailTemplate::default(),
     };
     let mut next: MailTemplate = patched(&base, patch, &[])?;
     next.name = next.name.trim().to_string();
+    if next.kind.trim().is_empty() {
+        next.kind = default_template_kind();
+    }
+    if !TEMPLATE_KINDS.contains(&next.kind.as_str()) {
+        return invalid("Typ: Rechnung, Zahlungserinnerung, 1. Mahnung oder 2. Mahnung.");
+    }
     if next.name.is_empty() {
         return invalid("Der Name der Vorlage fehlt.");
     }
-    if next.subject.trim().is_empty() || next.body.trim().is_empty() || next.body_cash.trim().is_empty() {
+    if next.subject.trim().is_empty() || next.body.trim().is_empty() {
+        return invalid("Betreff und E-Mail-Text werden gebraucht.");
+    }
+    if next.kind == "invoice" && next.body_cash.trim().is_empty() {
         return invalid("Betreff und beide E-Mail-Texte werden gebraucht.");
     }
     let id = id.map(str::to_string).unwrap_or_else(new_id);
-    if all.iter().any(|(i, t)| *i != id && t.name.to_lowercase() == next.name.to_lowercase()) {
-        return invalid("Jede Vorlage braucht einen eigenen Namen.");
+    if all
+        .iter()
+        .any(|(i, t)| *i != id && t.kind == next.kind && t.name.to_lowercase() == next.name.to_lowercase())
+    {
+        return invalid("Jede Vorlage dieses Typs braucht einen eigenen Namen.");
     }
     check_variables(&[&next.subject, &next.body, &next.body_cash], &NAMES, true)?;
 
-    let others: Vec<&(String, MailTemplate)> = all.iter().filter(|(i, _)| *i != id).collect();
+    // Keep at least one invoice template when changing a template's kind away from invoice.
+    if base.kind == "invoice" && next.kind != "invoice" && !all.iter().any(|(i, t)| *i != id && t.kind == "invoice") {
+        return invalid("Mindestens eine Rechnungsvorlage wird gebraucht.");
+    }
+
+    let same_kind_others: Vec<&(String, MailTemplate)> = all.iter().filter(|(i, t)| *i != id && t.kind == next.kind).collect();
     if next.is_default {
-        for (other, _) in &others {
+        for (other, _) in &same_kind_others {
             ctx.store.write(MAIL_TEMPLATE, other, [("is_default".to_string(), json!(false))].into())?;
         }
-    } else if base.is_default || others.is_empty() {
-        // There is always exactly one default: taking the flag away from the default is not possible,
-        // another template has to be made the default instead.
+    } else if (base.is_default && base.kind == next.kind) || same_kind_others.is_empty() {
         next.is_default = true;
+    }
+    // If this template used to be the default of another kind, promote another template in that old kind.
+    if base.kind != next.kind && base.is_default {
+        if let Some((other, _)) = all.iter().find(|(i, t)| *i != id && t.kind == base.kind) {
+            ctx.store.write(MAIL_TEMPLATE, other, [("is_default".to_string(), json!(true))].into())?;
+        }
     }
     store_diff(ctx, MAIL_TEMPLATE, &id, stored.as_ref(), &next)?;
     out(&id, &next)
@@ -497,12 +573,12 @@ pub(crate) fn remove_template(ctx: &Ctx, id: &str) -> Result<()> {
     let Some((_, template)) = all.iter().find(|(i, _)| i == id) else {
         return Err(not_found("Diese Vorlage gibt es nicht (mehr)."));
     };
-    if all.len() <= 1 {
-        return invalid("Mindestens eine Vorlage wird gebraucht.");
+    if template.kind == "invoice" && all.iter().filter(|(_, t)| t.kind == "invoice").count() <= 1 {
+        return invalid("Mindestens eine Rechnungsvorlage wird gebraucht.");
     }
     ctx.store.delete(MAIL_TEMPLATE, id)?;
     if template.is_default {
-        if let Some((next, _)) = all.iter().find(|(i, _)| i != id) {
+        if let Some((next, _)) = all.iter().find(|(i, t)| *i != id && t.kind == template.kind) {
             ctx.store.write(MAIL_TEMPLATE, next, [("is_default".to_string(), json!(true))].into())?;
         }
     }
@@ -578,10 +654,102 @@ const DEFAULT_SESSION_KINDS: [(&str, &str, bool, bool, &str); 4] = [
 /// (units, minutes) of a new practice; the fee follows the practice's fee per unit until set.
 const DEFAULT_DURATIONS: [(u32, u32); 2] = [(1, 50), (2, 100)];
 
+/// (uuid, kind, name, informal, is_default, subject, body) for the built-in payment reminder templates (Du & Sie).
+const DEFAULT_REMINDER_TEMPLATES: [(&str, &str, &str, bool, bool, &str, &str); 6] = [
+    (
+        "01940000-0000-7000-8000-000000000531",
+        "reminder_1",
+        "Sie",
+        false,
+        true,
+        "Zahlungserinnerung – Rechnung ${rechnungsnummer} vom ${datum}",
+        "${anrede},\n\nbei der Durchsicht meiner Buchhaltung ist mir aufgefallen, dass die Rechnung Nr. ${rechnungsnummer} vom ${datum} über ${betrag} noch offen ist.\n\nIch darf Sie freundlich daran erinnern, den Betrag bis zum ${neue_frist} zu überweisen. Sollte sich Ihre Zahlung mit dieser Nachricht gekreuzt haben, betrachten Sie dieses Schreiben bitte als gegenstandslos.\n\nVielen Dank und freundliche Grüße",
+    ),
+    (
+        "01940000-0000-7000-8000-000000000532",
+        "reminder_1",
+        "Du",
+        true,
+        false,
+        "Zahlungserinnerung – Rechnung ${rechnungsnummer} vom ${datum}",
+        "${anrede},\n\nmir ist aufgefallen, dass die Rechnung Nr. ${rechnungsnummer} vom ${datum} über ${betrag} noch offen ist.\n\nBitte überweise den Betrag bis zum ${neue_frist}. Falls du schon überwiesen hast, betrachte diese Erinnerung bitte einfach als gegenstandslos.\n\nDanke und liebe Grüße",
+    ),
+    (
+        "01940000-0000-7000-8000-000000000533",
+        "reminder_2",
+        "Sie",
+        false,
+        true,
+        "1. Mahnung – Rechnung ${rechnungsnummer} vom ${datum}",
+        "${anrede},\n\nleider konnte ich bislang keinen Zahlungseingang für die Rechnung Nr. ${rechnungsnummer} vom ${datum} (offener Gesamtbetrag: ${gesamtbetrag}) feststellen.\n\nIch ersuche Sie höflich, den offenen Betrag bis spätestens ${neue_frist} unter Angabe der Rechnungsnummer zu überweisen.\n\nFreundliche Grüße",
+    ),
+    (
+        "01940000-0000-7000-8000-000000000534",
+        "reminder_2",
+        "Du",
+        true,
+        false,
+        "1. Mahnung – Rechnung ${rechnungsnummer} vom ${datum}",
+        "${anrede},\n\nleider ist für die Rechnung Nr. ${rechnungsnummer} vom ${datum} (offener Gesamtbetrag: ${gesamtbetrag}) bisher noch kein Zahlungseingang eingetroffen.\n\nBitte überweise den Betrag bis spätestens ${neue_frist} unter Angabe der Rechnungsnummer.\n\nLiebe Grüße",
+    ),
+    (
+        "01940000-0000-7000-8000-000000000535",
+        "reminder_3",
+        "Sie",
+        false,
+        true,
+        "2. Mahnung – Rechnung ${rechnungsnummer} vom ${datum}",
+        "${anrede},\n\ntrotz meiner bisherigen Erinnerungen ist die Rechnung Nr. ${rechnungsnummer} vom ${datum} (offener Gesamtbetrag: ${gesamtbetrag}) weiterhin unbeglichen.\n\nIch ersuche Sie dringend, den offenen Betrag bis spätestens ${neue_frist} unter Angabe der Rechnungsnummer zu überweisen.\n\nFreundliche Grüße",
+    ),
+    (
+        "01940000-0000-7000-8000-000000000536",
+        "reminder_3",
+        "Du",
+        true,
+        false,
+        "2. Mahnung – Rechnung ${rechnungsnummer} vom ${datum}",
+        "${anrede},\n\ntrotz meiner bisherigen Erinnerungen ist die Rechnung Nr. ${rechnungsnummer} vom ${datum} (offener Gesamtbetrag: ${gesamtbetrag}) noch immer offen.\n\nIch bitte dich dringend, den offenen Betrag bis spätestens ${neue_frist} unter Angabe der Rechnungsnummer zu überweisen.\n\nLiebe Grüße",
+    ),
+];
+
+/// Seeds the default Du/Sie payment reminder templates.
+/// - `force = false` (unlock migration): skips IDs that already exist (alive or deleted tombstone) so user deletions stay deleted.
+/// - `force = true` (new practice or full settings reset): writes/restores all 6 default reminder templates.
+fn seed_reminder_templates(ctx: &Ctx, force: bool) -> Result<()> {
+    for (id, kind, name, informal, is_default, subject, body) in DEFAULT_REMINDER_TEMPLATES {
+        let exists: bool = ctx
+            .conn()
+            .query_row("SELECT 1 FROM records WHERE type = ?1 AND id = ?2", [MAIL_TEMPLATE, id], |_| Ok(true))
+            .unwrap_or(false);
+        if exists && !force {
+            continue;
+        }
+        let target_id = if exists { new_id() } else { id.to_string() };
+        let template = MailTemplate {
+            name: name.into(),
+            kind: kind.into(),
+            subject: subject.into(),
+            body: body.into(),
+            body_cash: String::new(),
+            informal,
+            is_default,
+        };
+        store_diff(ctx, MAIL_TEMPLATE, &target_id, None, &template)?;
+    }
+    Ok(())
+}
+
+/// Seeds the default Du/Sie payment reminder templates once per practice (idempotent via deterministic IDs so
+/// existing practices upgrading to 0.5.3 get them without duplicates on sync, and user-deleted ones stay deleted).
+pub(crate) fn ensure_reminder_templates(ctx: &Ctx) -> Result<()> {
+    seed_reminder_templates(ctx, false)
+}
+
 pub(crate) fn seed(ctx: &Ctx) -> Result<()> {
     for (i, (name, body, body_cash)) in DEFAULT_TEMPLATES.iter().enumerate() {
         let template = MailTemplate {
             name: (*name).into(),
+            kind: default_template_kind(),
             body: (*body).into(),
             body_cash: (*body_cash).into(),
             informal: *name == "Du",
@@ -590,6 +758,7 @@ pub(crate) fn seed(ctx: &Ctx) -> Result<()> {
         };
         store_diff(ctx, MAIL_TEMPLATE, &new_id(), None, &template)?;
     }
+    seed_reminder_templates(ctx, true)?;
     for (i, label) in DEFAULT_SESSION_FIELDS.iter().enumerate() {
         store_diff(ctx, SESSION_FIELD, &new_id(), None, &SessionField { label: (*label).into(), position: i as u32 + 1, ..SessionField::default() })?;
     }

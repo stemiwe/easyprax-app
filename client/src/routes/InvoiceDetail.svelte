@@ -42,7 +42,7 @@
   let cancelOpen = $state(false);
   let cancelReason = $state("");
 
-  // Reminder create dialog & PDF preview dialog
+  // Reminder create dialog, PDF preview dialog & mail send preview dialog
   let remOpen = $state(false);
   let remFee = $state("0,00");
   let remDueOn = $state("");
@@ -50,9 +50,15 @@
   let remError = $state("");
   let remPdfOpen = $state(false);
   let remPdfId = $state("");
-  let remPdfTitle = $state("Mahnung");
+  let remPdfTitle = $state("Zahlungserinnerung");
   let remPdfData = $state("");
-  let remPdfFilename = $state("Mahnung.pdf");
+  let remPdfFilename = $state("Zahlungserinnerung.pdf");
+  let remSendOpen = $state(false);
+  let remSendTarget = $state<Reminder | null>(null);
+  let remMailPreview = $state<MailPreview | null>(null);
+  let remMailSubject = $state("");
+  let remMailBody = $state("");
+  let remShowPassword = $state(false);
 
   const REMINDER_TITLES: Record<number, string> = {
     1: "Zahlungserinnerung",
@@ -210,9 +216,12 @@
 
   function openReminderCreate(): void {
     const level = Math.min(3, nextReminderLevel);
+    const configured = level === 1 ? app.practice?.reminder_text_1
+      : level === 2 ? app.practice?.reminder_text_2
+      : app.practice?.reminder_text_3;
     remFee = formatMoney(app.practice?.reminder_fee ?? "0.00");
     remDueOn = addDays(today(), app.practice?.reminder_term_days ?? 14);
-    remBody = REMINDER_DEFAULT_BODIES[level] ?? REMINDER_DEFAULT_BODIES[3];
+    remBody = (configured && configured.trim()) || REMINDER_DEFAULT_BODIES[level] || REMINDER_DEFAULT_BODIES[3];
     remError = "";
     remOpen = true;
   }
@@ -223,6 +232,7 @@
     const fee = parseMoney(remFee || "0");
     if (fee === null || fee.startsWith("-")) { remError = "Mahngebühr: bitte einen Betrag ab 0,00 € eingeben."; return; }
     if (!remDueOn) { remError = "Bitte ein Fälligkeitsdatum eingeben."; return; }
+    const label = REMINDER_TITLES[Math.min(3, nextReminderLevel)] ?? "Zahlungserinnerung";
     remError = "";
     remOpen = false;
     await act("rem-create", () => core("reminder_create", {
@@ -230,7 +240,7 @@
       fee,
       due_on: remDueOn,
       body: remBody.trim() || null,
-    }), "Mahnung erstellt.");
+    }), `${label} erstellt.`);
   }
 
   async function openReminderPdf(r: Reminder): Promise<void> {
@@ -239,7 +249,7 @@
     try {
       const res = await core("reminder_pdf", { id: r.id });
       remPdfId = r.id;
-      remPdfTitle = r.title || REMINDER_TITLES[r.level] || `Mahnung Stufe ${r.level}`;
+      remPdfTitle = r.title || REMINDER_TITLES[r.level] || `Stufe ${r.level}`;
       remPdfData = res.pdf;
       remPdfFilename = res.filename;
       remPdfOpen = true;
@@ -257,12 +267,12 @@
       if (demo) {
         await core("reminder_export", { id: remPdfId, filename: remPdfFilename });
         downloadPdf(remPdfData, remPdfFilename);
-        toast("Demo: Das Mahnungs-PDF wird als Download angeboten.");
+        toast("Demo: Das PDF wird als Download angeboten.");
       } else {
         const args: Commands["reminder_export"]["args"] & { path?: string } = { id: remPdfId, filename: remPdfFilename };
         if (import.meta.env.VITE_CORE_BRIDGE) args.path = `${import.meta.env.VITE_CORE_BRIDGE_EXPORT_DIR ?? "."}/${remPdfFilename}`;
         await core("reminder_export", args);
-        toast("Mahnungs-PDF gespeichert.");
+        toast("PDF gespeichert.");
       }
     } catch (e) {
       if (errorCode(e) !== "cancelled") error = errorText(e);
@@ -277,25 +287,48 @@
     try { await printPdf(remPdfData); } catch { error = "Das Drucken hat nicht geklappt."; } finally { busy = ""; }
   }
 
-  async function sendReminder(r: Reminder): Promise<void> {
+  async function openReminderSend(r: Reminder): Promise<void> {
     if (busy) return;
-    if (r.sent_at && !(await ask(`Diese Mahnung wurde am ${formatDateTime(r.sent_at)} schon verschickt. Noch einmal direkt senden?`, "Erneut senden"))) return;
-    await act(`rem-send-${r.id}`, () => core("reminder_send", { id: r.id, mode: "smtp" }), "Mahnung verschickt.");
+    const label = r.title || REMINDER_TITLES[r.level] || "Zahlungserinnerung";
+    if (r.sent_at && !(await ask(`${label} wurde am ${formatDateTime(r.sent_at)} schon verschickt. Noch einmal direkt senden?`, "Erneut senden"))) return;
+    busy = `rem-preview-${r.id}`; error = "";
+    try {
+      remMailPreview = await core("reminder_mail_preview", { id: r.id });
+      remSendTarget = r;
+      remMailSubject = remMailPreview.subject;
+      remMailBody = remMailPreview.body;
+      remShowPassword = false;
+      remSendOpen = true;
+    } catch (e) {
+      error = errorText(e);
+    } finally {
+      busy = "";
+    }
+  }
+
+  function confirmReminderSend(): void {
+    const r = remSendTarget;
+    if (!r) return;
+    remSendOpen = false;
+    const label = r.title || REMINDER_TITLES[r.level] || "Zahlungserinnerung";
+    void act(`rem-send-${r.id}`, () => core("reminder_send", { id: r.id, mode: "smtp", subject: remMailSubject, body: remMailBody }), `${label} verschickt.`);
   }
 
   async function openReminderMail(r: Reminder): Promise<void> {
     if (busy) return;
-    if (r.sent_at && !(await ask(`Diese Mahnung wurde am ${formatDateTime(r.sent_at)} schon verschickt. Noch einmal im Mailprogramm öffnen?`, "Erneut öffnen"))) return;
+    const label = r.title || REMINDER_TITLES[r.level] || "Zahlungserinnerung";
+    if (r.sent_at && !(await ask(`${label} wurde am ${formatDateTime(r.sent_at)} schon verschickt. Noch einmal im Mailprogramm öffnen?`, "Erneut öffnen"))) return;
     await act(`rem-mail-${r.id}`, async () => {
       await core("reminder_mail_open", { id: r.id });
-      if (demo) toast("Demo: Im Browser gibt es kein Mailprogramm; die Mahnung gilt als verschickt.");
-      else toast("Die Mahnung ist im Mailprogramm geöffnet, mit dem verschlüsselten PDF im Anhang.", "ok", 9000);
+      if (demo) toast(`Demo: Im Browser gibt es kein Mailprogramm; ${label} gilt als verschickt.`);
+      else toast(`${label} ist im Mailprogramm geöffnet, mit dem verschlüsselten PDF im Anhang.`, "ok", 9000);
     });
   }
 
   async function deleteReminder(r: Reminder): Promise<void> {
-    if (busy || !(await ask(`${r.title || `Mahnung Stufe ${r.level}`} wirklich löschen?`, "Löschen", true))) return;
-    await act(`rem-del-${r.id}`, () => remove("reminder", r.id), "Mahnung gelöscht.");
+    const label = r.title || REMINDER_TITLES[r.level] || `Stufe ${r.level}`;
+    if (busy || !(await ask(`${label} wirklich löschen?`, "Löschen", true))) return;
+    await act(`rem-del-${r.id}`, () => remove("reminder", r.id), `${label} gelöscht.`);
   }
 
   async function saveAs(): Promise<void> {
@@ -439,10 +472,10 @@
 
   {#if i.locked && !isStorno && !isCancelled && (i.is_open || reminders.length > 0)}
     <div class="card scroll">
-      <div class="row">
-        <h2>Mahnungen</h2>
+      <div class="row cardhead">
+        <h2>Zahlungserinnerungen</h2>
         {#if i.is_open && reminders.length < 3}
-          <button type="button" class="btn small" class:busy={busy === "rem-create"} disabled={!!busy} onclick={openReminderCreate}>Mahnung erstellen</button>
+          <button type="button" class="btn small" class:busy={busy === "rem-create"} disabled={!!busy} onclick={openReminderCreate}>{REMINDER_TITLES[Math.min(3, nextReminderLevel)] ?? "Zahlungserinnerung"} erstellen</button>
         {/if}
       </div>
       {#if reminders.length}
@@ -471,10 +504,10 @@
                 <td class="rowacts" data-label="Aktionen">
                   <span class="acts rem-acts">
                     <button type="button" class="btn small secondary" class:busy={busy === `rem-pdf-${r.id}`} disabled={!!busy} onclick={() => openReminderPdf(r)}>PDF</button>
-                    <button type="button" class="btn small secondary" class:busy={busy === `rem-send-${r.id}`} disabled={!!busy || !client.email} onclick={() => sendReminder(r)}>Direkt senden</button>
+                    <button type="button" class="btn small secondary" class:busy={busy === `rem-send-${r.id}` || busy === `rem-preview-${r.id}`} disabled={!!busy || !client.email} onclick={() => openReminderSend(r)}>Direkt senden</button>
                     <button type="button" class="btn small secondary" class:busy={busy === `rem-mail-${r.id}`} disabled={!!busy} onclick={() => openReminderMail(r)}>Als Mail öffnen</button>
                     {#if !r.sent_at}
-                      <button type="button" class="act" disabled={!!busy} title="Mahnung löschen" aria-label="{r.title || `Mahnung Stufe ${r.level}`} löschen" onclick={() => deleteReminder(r)}><Icon name="trash" /></button>
+                      <button type="button" class="act" disabled={!!busy} title="Löschen" aria-label="{r.title || `Stufe ${r.level}`} löschen" onclick={() => deleteReminder(r)}><Icon name="trash" /></button>
                     {/if}
                   </span>
                 </td>
@@ -483,7 +516,7 @@
           </tbody>
         </table>
       {:else}
-        <p class="muted">Noch keine Mahnung erstellt. Es sind bis zu 3 Stufen möglich (Zahlungserinnerung, 1. Mahnung, 2. Mahnung).</p>
+        <p class="muted">Noch keine Zahlungserinnerung erstellt. Es sind bis zu 3 Stufen möglich (Zahlungserinnerung, 1. Mahnung, 2. Mahnung).</p>
       {/if}
     </div>
   {/if}
@@ -550,7 +583,7 @@
     </form>
   </Dialog>
 
-  <Dialog bind:open={remOpen} title="{REMINDER_TITLES[Math.min(3, nextReminderLevel)] ?? 'Mahnung'} erstellen">
+  <Dialog bind:open={remOpen} title="{REMINDER_TITLES[Math.min(3, nextReminderLevel)] ?? 'Zahlungserinnerung'} erstellen">
     <form onsubmit={createReminder}>
       {#if remError}<p class="msg error" role="alert">{remError}</p>{/if}
       <p class="muted">Stufe {Math.min(3, nextReminderLevel)} von 3 für Rechnung {i.number} ({euro(i.amount)}).</p>
@@ -566,15 +599,32 @@
         </div>
       </div>
       <div class="field">
-        <label for="rem-body">Text der Mahnung</label>
+        <label for="rem-body">Text im PDF</label>
         <textarea id="rem-body" rows="6" bind:value={remBody} maxlength="10000"></textarea>
         <small class="fhelp">Die Anrede wird automatisch vorangestellt; Rechnungsdaten und Bankverbindung erscheinen darunter.</small>
       </div>
       <div class="actions">
-        <button class="btn" class:busy={busy === "rem-create"} disabled={!!busy || !remDueOn}>Mahnung erstellen</button>
+        <button class="btn" class:busy={busy === "rem-create"} disabled={!!busy || !remDueOn}>{REMINDER_TITLES[Math.min(3, nextReminderLevel)] ?? "Zahlungserinnerung"} erstellen</button>
         <button type="button" class="btn secondary" onclick={() => (remOpen = false)}>Abbrechen</button>
       </div>
     </form>
+  </Dialog>
+
+  <Dialog bind:open={remSendOpen} title="{remSendTarget?.title || REMINDER_TITLES[remSendTarget?.level ?? 1] || 'Zahlungserinnerung'} senden">
+    {#if remMailPreview}
+      <p><strong>An:</strong> {remMailPreview.to || "– keine Adresse –"}</p>
+      <div class="field"><label for="rem-mail-subject">Betreff</label><input id="rem-mail-subject" type="text" bind:value={remMailSubject} maxlength="300"></div>
+      <div class="field"><label for="rem-mail-body">Text</label><textarea id="rem-mail-body" rows="10" bind:value={remMailBody}></textarea></div>
+      <p class="muted">Änderungen gelten nur für diese Mail; die E-Mail-Vorlage bleibt unverändert.</p>
+      <p class="muted">Anhang: {remMailPreview.attachment} ({remMailPreview.uses_invoice_pdf ? "Originalrechnung" : "Zahlungserinnerung"}, {term("geschützt mit dem Passwort der Klientin / des Klienten.")})</p>
+      <p class="muted">Rechnungs-Passwort:
+        {#if remShowPassword}<code class="secret">{client.invoice_password}</code> <button type="button" class="btn small secondary" onclick={() => (remShowPassword = false)}>Verbergen</button>
+        {:else}<button type="button" class="btn small secondary" onclick={() => (remShowPassword = true)}>Anzeigen</button>{/if}</p>
+      <div class="actions">
+        <button type="button" class="btn" disabled={!remMailPreview.to || !remMailSubject.trim()} onclick={confirmReminderSend}>Jetzt verschicken</button>
+        <button type="button" class="btn secondary" onclick={() => (remSendOpen = false)}>Abbrechen</button>
+      </div>
+    {/if}
   </Dialog>
 
   <Dialog bind:open={remPdfOpen} title={remPdfTitle} big>

@@ -228,10 +228,11 @@ pub(crate) fn dispatch(core: &Core, cmd: &str, a: Value) -> Result<Value> {
             let a: Export = args(a)?;
             core.invoice_export(&a.id, &a.path, a.encrypted)
         }
-        // ---- reminders (Mahnungen) ----
+        // ---- reminders (Zahlungserinnerungen) ----
         "reminder_create" => core.reminder_create(&args(a)?),
         "reminder_pdf" => core.reminder_pdf(&args::<Id>(a)?.id),
         "reminder_export" => core.reminder_export(&args(a)?),
+        "reminder_mail_preview" => core.reminder_mail_preview(&args::<Id>(a)?.id),
         "reminder_send" => core.reminder_send(&args(a)?),
         "reminder_mail_open" => core.reminder_mail_open(&args::<Id>(a)?.id),
         "file_export" => {
@@ -251,6 +252,7 @@ pub(crate) fn dispatch(core: &Core, cmd: &str, a: Value) -> Result<Value> {
         "copy_invoice_password" => core.copy_invoice_password(&args::<ClientId>(a)?.client_id),
         "smtp_test" => core.smtp_test(&args::<To>(a)?.to),
         "smtp_detect" => core.smtp_detect(&args::<EmailArg>(a)?.email),
+        "spellcheck_check" => core.spellcheck_check(&args(a)?),
 
         // ---- finance ----
         "finance_summary" => core.finance_summary(&args(a)?),
@@ -309,6 +311,9 @@ pub(crate) fn dispatch(core: &Core, cmd: &str, a: Value) -> Result<Value> {
         "export_data" => core.export_data(&args(a)?),
         "backup_status" => core.backup_status(),
         "backup_create" => core.backup_create(&args(a)?),
+        "backup_list" => core.backup_list(),
+        "backup_download" => core.backup_download(&args(a)?),
+        "backup_auto_run" => core.backup_auto_run(),
         "backup_restore" => core.backup_restore(&args(a)?),
 
         // ---- calendar ----

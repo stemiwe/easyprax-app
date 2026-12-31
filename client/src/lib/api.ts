@@ -84,6 +84,10 @@ export interface Practice {
   per_diem_parts: number;        // parts per 24h (default 12, range 1..24)
   reminder_term_days: number;    // default 14 (1..90)
   reminder_fee: Money;           // default "0.00"
+  reminder_attachment?: "reminder_pdf" | "invoice_pdf"; // level-1 attachment mode (default "reminder_pdf")
+  reminder_text_1?: string;      // editable default PDF text for Zahlungserinnerung (empty = built-in)
+  reminder_text_2?: string;      // editable default PDF text for 1. Mahnung (empty = built-in)
+  reminder_text_3?: string;      // editable default PDF text for 2. Mahnung (empty = built-in)
   letterhead_file: BlobRef | null;
   letterhead_hide_head: boolean;
   letterhead_top_mm: number;     // default 20 (5..100)
@@ -121,14 +125,17 @@ export type Units = number;
 /** A session length to choose in the session form; fee null = fee per unit × units. Units (0.01–99.99) are unique. */
 export interface SessionDuration { id: Id; units: Units; minutes: number; fee: Money | null; position: number }
 
+export type MailTemplateKind = "invoice" | "reminder_1" | "reminder_2" | "reminder_3";
+
 export interface MailTemplate {
   id: Id;
   name: string;
+  kind?: MailTemplateKind;       // "invoice" (default) | "reminder_1" | "reminder_2" | "reminder_3"
   subject: string;
   body: string;
   body_cash: string;
   informal: boolean;
-  is_default: boolean;           // exactly one; saving one as default clears the others
+  is_default: boolean;           // exactly one per kind; saving one as default clears the others of the same kind
 }
 
 export interface Client {
@@ -161,6 +168,7 @@ export interface Client {
   comment: string;               // "Kommentar" (max 2000 chars), list shows it as an icon with hover text
   medical_files: BlobRef[];      // "Ärztliche Bestätigung" as uploaded files (`blob_put` with purpose "file"); [] in older records
   medical_seen: boolean;         // "Ärztliche Bestätigung gesehen" (not uploaded); false in older records
+  medical_seen_note?: string;    // optional note when/where the confirmation was seen (max 500 chars)
   client_info: string;           // "Informationen für Klient:in": free text, mailed as an AES-encrypted ZIP (`client_info_send`), max 20000 chars
   custom_fields: Record<Id, string>;
   created_at: string;
@@ -623,7 +631,20 @@ export interface SmtpDetection {
   hint: string;
 }
 
-export interface BackupStatus { last_backup: string | null; due: boolean; warn_days?: number }
+export interface BackupStatus {
+  last_backup: string | null;
+  due: boolean;
+  warn_days?: number;
+  sync_active?: boolean;
+  auto_backup_enabled?: boolean;
+  last_auto_backup?: string | null;
+  last_cloud_backup?: string | null;
+  local_count?: number;
+  retention?: string;
+}
+export interface AutoBackupEntry { date: DateStr; size: number; local: boolean; cloud: boolean }
+export interface BackupListResult { backups: AutoBackupEntry[]; sync_active: boolean; cloud_available: boolean }
+export interface AutoBackupRunResult { date: DateStr; size: number; records: number; blobs: number; missing_blobs: number; last_backup: string; cloud_uploaded: boolean; local_pruned: string[]; cloud_pruned: string[] }
 export interface BackupResult { size: number; records: number; blobs: number; missing_blobs: number; last_backup: string }
 export interface ExportResult { files: number; missing: string[] }
 export interface ReminderDue { id: Id; client_id: Id; client_name: string; email: string; date: DateStr; start_time: string; minutes: number }
@@ -952,7 +973,7 @@ export interface InvoiceDefaults {
   service: string; extra_text: string; print_diagnosis: boolean; print_svnr: boolean; print_address: boolean;
 }
 
-export interface MailPreview { to: string; subject: string; body: string; attachment: string }
+export interface MailPreview { to: string; subject: string; body: string; attachment: string; uses_invoice_pdf?: boolean }
 
 // ---------- self-update (handled by the Tauri shell, src-tauri/src/update.rs, not by the core) ----------
 
@@ -1051,11 +1072,12 @@ export interface Commands {
   /** Saves the PDF where the user chooses: the shell opens the save dialog itself (the UI never passes a path);
    *  `filename` is only the suggested name. Error code "cancelled" = dialog closed, show nothing. */
   invoice_export: { args: { id: Id; filename: string; encrypted: boolean }; result: {} };
-  // reminders (Mahnungen)
+  // reminders (Zahlungserinnerungen)
   reminder_create: { args: { invoice_id: Id; fee?: Money | null; due_on?: DateStr | null; body?: string | null }; result: Reminder };
   reminder_pdf: { args: { id: Id }; result: { pdf: string; filename: string } };
   reminder_export: { args: { id: Id; filename?: string }; result: {} };
-  reminder_send: { args: { id: Id; mode?: "smtp" | "program" }; result: Reminder };
+  reminder_mail_preview: { args: { id: Id }; result: MailPreview };
+  reminder_send: { args: { id: Id; mode?: "smtp" | "program"; subject?: string; body?: string }; result: Reminder };
   reminder_mail_open: { args: { id: Id }; result: Reminder };
   /** Saves an attached file where the user chooses (the shell's save dialog; `filename` only a suggestion). */
   file_export: { args: { id: Id; filename: string }; result: {} };
@@ -1080,6 +1102,7 @@ export interface Commands {
   copy_invoice_password: { args: { client_id: Id }; result: {} };   // clipboard, cleared after 60 s
   smtp_test: { args: { to: string }; result: {} };
   smtp_detect: { args: { email: string }; result: SmtpDetection };
+  spellcheck_check: { args: { text: string }; result: { errors: { word: string; start: number; end: number; suggestions: string[] }[] } };
 
   // finance
   finance_summary: { args: { year?: number }; result: FinanceSummary };
@@ -1125,6 +1148,12 @@ export interface Commands {
   backup_status: { args: {}; result: BackupStatus };
   /** Creates an encrypted `.easyprax` backup file; shell picks path. */
   backup_create: { args: { filename?: string }; result: BackupResult };
+  /** Lists daily auto-backup snapshots (local + Sync cloud). */
+  backup_list: { args: {}; result: BackupListResult };
+  /** Saves a historical auto-backup snapshot (local or Sync cloud) to disk; shell picks path. */
+  backup_download: { args: { date: DateStr; filename?: string }; result: { date: DateStr; size: number } };
+  /** Runs a daily auto-backup + cloud upload + GFS prune immediately (Sync practices). */
+  backup_auto_run: { args: {}; result: AutoBackupRunResult };
   /** Restores a practice offline from `.easyprax` + recovery key; shell picks path (or browser passes base64 `data`). */
   backup_restore: { args: { path?: string; data?: string; recovery_key: string; passphrase: string; device_label: string }; result: AppState };
   /** Creates/updates single appointment or recurring series (`scope`: "one" | "following"). */

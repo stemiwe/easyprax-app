@@ -390,7 +390,7 @@ function seed(practiceName: string): void {
     finance_active: false, calendar_active: false,
     address: "Musterstraße 1/2, 1020 Wien",
     per_diem_rate: "30.00", per_diem_min_hours: 30, per_diem_parts: 12,
-    reminder_term_days: 14, reminder_fee: "0.00",
+    reminder_term_days: 14, reminder_fee: "0.00", reminder_attachment: "reminder_pdf", reminder_text_1: "", reminder_text_2: "", reminder_text_3: "",
     letterhead_file: null, letterhead_hide_head: false, letterhead_top_mm: 20, letterhead_bottom_mm: 18,
     approval_warn_sessions: 2, approval_warn_days: 30, application_first_sessions: 7, free_sessions: 10, application_open_days: 28,
     backup_warn_days: 7,
@@ -415,8 +415,8 @@ function seed(practiceName: string): void {
     s.t.session_duration.set(d.id, d);
   }
 
-  const template = (name: string, informal: boolean, is_default: boolean, body: string, body_cash: string) => {
-    const m: MailTemplate = { id: uuid7(), name, subject: "Rechnung {nummer} vom {datum}", body, body_cash, informal, is_default };
+  const template = (name: string, informal: boolean, is_default: boolean, body: string, body_cash: string, kind: MailTemplate["kind"] = "invoice", subject = "Rechnung {nummer} vom {datum}") => {
+    const m: MailTemplate = { id: uuid7(), name, kind, subject, body, body_cash, informal, is_default };
     s.t.mail_template.set(m.id, m);
     return m;
   };
@@ -426,13 +426,31 @@ function seed(practiceName: string): void {
   const du = template("Du", true, false,
     "{anrede},\n\nanbei die Honorarnote für unsere Einheit vom {datum}.\nBitte überweise den Betrag nach Erhalt und gib die Rechnungsnummer an, damit ich die Zahlung zuordnen kann.\n\nDanke und liebe Grüße",
     "{anrede},\n\nim Anhang die Rechnung für unsere Einheit vom {datum}.\n\nBetrag dankend erhalten.\n\nLiebe Grüße");
+  template("Sie", false, true,
+    "${anrede},\n\nbei der Durchsicht meiner Buchhaltung ist mir aufgefallen, dass die Rechnung Nr. ${rechnungsnummer} vom ${datum} über ${betrag} noch offen ist.\n\nIch darf Sie freundlich daran erinnern, den Betrag bis zum ${neue_frist} zu überweisen. Sollte sich Ihre Zahlung mit dieser Nachricht gekreuzt haben, betrachten Sie dieses Schreiben bitte als gegenstandslos.\n\nVielen Dank und freundliche Grüße",
+    "", "reminder_1", "Zahlungserinnerung – Rechnung ${rechnungsnummer} vom ${datum}");
+  template("Du", true, false,
+    "${anrede},\n\nmir ist aufgefallen, dass die Rechnung Nr. ${rechnungsnummer} vom ${datum} über ${betrag} noch offen ist.\n\nBitte überweise den Betrag bis zum ${neue_frist}. Falls du schon überwiesen hast, betrachte diese Erinnerung bitte einfach als gegenstandslos.\n\nDanke und liebe Grüße",
+    "", "reminder_1", "Zahlungserinnerung – Rechnung ${rechnungsnummer} vom ${datum}");
+  template("Sie", false, true,
+    "${anrede},\n\nleider konnte ich bislang keinen Zahlungseingang für die Rechnung Nr. ${rechnungsnummer} vom ${datum} (offener Gesamtbetrag: ${gesamtbetrag}) feststellen.\n\nIch ersuche Sie höflich, den offenen Betrag bis spätestens ${neue_frist} unter Angabe der Rechnungsnummer zu überweisen.\n\nFreundliche Grüße",
+    "", "reminder_2", "1. Mahnung – Rechnung ${rechnungsnummer} vom ${datum}");
+  template("Du", true, false,
+    "${anrede},\n\nleider ist für die Rechnung Nr. ${rechnungsnummer} vom ${datum} (offener Gesamtbetrag: ${gesamtbetrag}) bisher noch kein Zahlungseingang eingetroffen.\n\nBitte überweise den Betrag bis spätestens ${neue_frist} unter Angabe der Rechnungsnummer.\n\nLiebe Grüße",
+    "", "reminder_2", "1. Mahnung – Rechnung ${rechnungsnummer} vom ${datum}");
+  template("Sie", false, true,
+    "${anrede},\n\ntrotz meiner bisherigen Erinnerungen ist die Rechnung Nr. ${rechnungsnummer} vom ${datum} (offener Gesamtbetrag: ${gesamtbetrag}) weiterhin unbeglichen.\n\nIch ersuche Sie dringend, den offenen Betrag bis spätestens ${neue_frist} unter Angabe der Rechnungsnummer zu überweisen.\n\nFreundliche Grüße",
+    "", "reminder_3", "2. Mahnung – Rechnung ${rechnungsnummer} vom ${datum}");
+  template("Du", true, false,
+    "${anrede},\n\ntrotz meiner bisherigen Erinnerungen ist die Rechnung Nr. ${rechnungsnummer} vom ${datum} (offener Gesamtbetrag: ${gesamtbetrag}) noch immer offen.\n\nIch bitte dich dringend, den offenen Betrag bis spätestens ${neue_frist} unter Angabe der Rechnungsnummer zu überweisen.\n\nLiebe Grüße",
+    "", "reminder_3", "2. Mahnung – Rechnung ${rechnungsnummer} vom ${datum}");
 
   const client = (c: Partial<Client>) => {
     const full: Client = {
       id: uuid7(), first_name: "", last_name: "", title_pre: "", title_post: "", gender: "", salutation: "", email: "",
       street: "", zip_code: "", city: "", phone: "", occupation: "", birth_date: null, svnr: "", insurer: "", diagnosis: "",
       invoice_diagnosis: "", fee: null, pays_cash: false, mail_template_id: null, started_on: addDays(t, -200), closed: false, files: [],
-      invoice_password: randomPassword(), created_at: nowIso(), kuerzel: "", comment: "", medical_files: [], medical_seen: false, client_info: "",
+      invoice_password: randomPassword(), created_at: nowIso(), kuerzel: "", comment: "", medical_files: [], medical_seen: false, medical_seen_note: "", client_info: "",
       custom_fields: {}, ...c,
     };
     if (!full.kuerzel) full.kuerzel = derivedKuerzel(full.first_name, full.last_name);
@@ -644,18 +662,39 @@ function fullName(c: Client): string {
   return [c.title_pre, c.first_name, c.last_name, c.title_post].filter(Boolean).join(" ");
 }
 
-function templateOf(c: Client): MailTemplate | null {
-  const all = [...s.t.mail_template.values()];
-  return (c.mail_template_id && s.t.mail_template.get(c.mail_template_id)) || all.find((m) => m.is_default) || all[0] || null;
+function templateKindOf(m: MailTemplate): NonNullable<MailTemplate["kind"]> {
+  return m.kind === "reminder_1" || m.kind === "reminder_2" || m.kind === "reminder_3" ? m.kind : "invoice";
 }
 
-function anrede(c: Client): string {
+const TEMPLATE_KIND_ORDER: Record<string, number> = { invoice: 0, reminder_1: 1, reminder_2: 2, reminder_3: 3 };
+
+function templateOf(c: Client): MailTemplate | null {
+  const all = [...s.t.mail_template.values()].filter((m) => templateKindOf(m) === "invoice");
+  const own = c.mail_template_id ? s.t.mail_template.get(c.mail_template_id) : undefined;
+  return (own && templateKindOf(own) === "invoice" ? own : null) || all.find((m) => m.is_default) || all[0] || null;
+}
+
+function reminderTemplateOf(level: number, informal: boolean): MailTemplate | null {
+  const kind = level === 1 ? "reminder_1" : level === 2 ? "reminder_2" : "reminder_3";
+  const all = [...s.t.mail_template.values()].filter((m) => templateKindOf(m) === kind);
+  return all.find((m) => m.informal === informal && m.is_default)
+    || all.find((m) => m.informal === informal)
+    || all.find((m) => m.is_default)
+    || all[0]
+    || null;
+}
+
+function anredeFor(c: Client, tpl: MailTemplate | null): string {
   if (c.salutation) return c.salutation;
-  if (templateOf(c)?.informal) return `${c.gender === "F" ? "Liebe" : c.gender === "M" ? "Lieber" : "Hallo"} ${c.first_name}`;
+  if (tpl?.informal) return `${c.gender === "F" ? "Liebe" : c.gender === "M" ? "Lieber" : "Hallo"} ${c.first_name}`;
   const last = [c.title_pre, c.last_name].filter(Boolean).join(" ");
   if (c.gender === "F") return `Sehr geehrte Frau ${last}`;
   if (c.gender === "M") return `Sehr geehrter Herr ${last}`;
   return `Guten Tag ${c.first_name} ${c.last_name}`;
+}
+
+function anrede(c: Client): string {
+  return anredeFor(c, templateOf(c));
 }
 
 /** "zählt als Behandlung": the session's own value, else its kind's (older sessions); a session without kind counts. */
@@ -761,6 +800,49 @@ function kmMoney(kmTenths: number, rateStr: string): string {
 
 function reminderTitle(level: number): string {
   return level === 1 ? "Zahlungserinnerung" : level === 2 ? "1. Mahnung" : "2. Mahnung";
+}
+
+function reminderFilename(num: string | number, level: number): string {
+  if (level === 1) return `Zahlungserinnerung-${num}.pdf`;
+  if (level === 2) return `Mahnung-1-${num}.pdf`;
+  if (level === 3) return `Mahnung-2-${num}.pdf`;
+  return `Mahnung-${level}-${num}.pdf`;
+}
+
+function reminderMailTexts(rem: Stored<Reminder>, inv: Stored<Invoice>, c: Client): { subject: string; body: string; attachment: string; uses_invoice_pdf: boolean } {
+  const p = practice();
+  const numStr = String(inv.number ?? "Rechnung");
+  const invTpl = templateOf(c);
+  const informal = !!invTpl?.informal;
+  const remTpl = reminderTemplateOf(rem.level, informal);
+  const total = centsToMoney(centsOf(inv.amount) + centsOf(rem.fee));
+  const title = reminderTitle(rem.level);
+  const vals: Record<string, string> = {
+    anrede: anredeFor(c, remTpl ?? invTpl),
+    name: fullName(c),
+    vorname: c.first_name,
+    nachname: c.last_name,
+    rechnungsnummer: numStr,
+    nummer: numStr,
+    datum: formatDate(inv.date),
+    betrag: `${formatMoney(inv.amount)} €`,
+    zahlungsmittel: PAYMENT_METHODS[inv.payment_method] ?? "Überweisung",
+    faellig: inv.due_on ? formatDate(inv.due_on) : "",
+    praxis: p.name,
+    mahngebuehr: `${formatMoney(rem.fee)} €`,
+    gesamtbetrag: `${formatMoney(total)} €`,
+    neue_frist: formatDate(rem.due_on),
+    mahnstufe: title,
+  };
+  const subject = remTpl ? fill(remTpl.subject, vals, true).trim() : `${title} – Rechnung Nr. ${numStr}`;
+  const rawBody = remTpl
+    ? fill(remTpl.body, vals, true).trim()
+    : `${vals.anrede},\n\nim Anhang erhalten Sie eine ${title} zu Rechnung Nr. ${numStr} vom ${vals.datum} (neue Zahlungsfrist: ${vals.neue_frist}).`;
+  const sig = p.mail_signature?.trim();
+  const body = sig ? `${rawBody}\n\n-- \n${sig}` : rawBody;
+  const uses_invoice_pdf = rem.level === 1 && p.reminder_attachment === "invoice_pdf";
+  const attachment = uses_invoice_pdf ? `${numStr}.pdf` : reminderFilename(numStr, rem.level);
+  return { subject, body, attachment, uses_invoice_pdf };
 }
 
 function reminderDefaultBody(level: number): string {
@@ -1116,7 +1198,7 @@ function outClient(c: Client): Client {
     start, kuerzel: short, kuerzel_duplicate: same > 1,
     last_date: lastDate(c.id), retention_over: retentionOver(c.id),
     files: unifiedClientFiles(c),
-    medical_files: clone(c.medical_files ?? []), medical_seen: !!c.medical_seen, client_info: c.client_info ?? "",
+    medical_files: clone(c.medical_files ?? []), medical_seen: !!c.medical_seen, medical_seen_note: c.medical_seen_note ?? "", client_info: c.client_info ?? "",
     medical_uploaded: hasMedicalFile(c), medical: !!c.medical_seen || hasMedicalFile(c),
   };
 }
@@ -1554,15 +1636,28 @@ function saveRecord(type: RecordType, id: Id | undefined, fields: Record<string,
     }
     case "mail_template": {
       const cur = id ? s.t.mail_template.get(id) ?? fail("not_found", "Diese Vorlage gibt es nicht (mehr).") : null;
-      const next: MailTemplate = { id: cur?.id ?? uuid7(), name: "", subject: "Rechnung {nummer} vom {datum}", body: "", body_cash: "", informal: false, is_default: false, ...cur, ...f } as MailTemplate;
+      const next: MailTemplate = { id: cur?.id ?? uuid7(), name: "", kind: "invoice", subject: "Rechnung {nummer} vom {datum}", body: "", body_cash: "", informal: false, is_default: false, ...cur, ...f } as MailTemplate;
       next.name = String(next.name).trim();
+      const kind = templateKindOf(next);
+      next.kind = kind;
       if (!next.name) invalid("Der Name der Vorlage fehlt.");
-      if (!next.subject.trim() || !next.body.trim() || !next.body_cash.trim()) invalid("Betreff und beide E-Mail-Texte werden gebraucht.");
-      if ([...s.t.mail_template.values()].some((m) => m.id !== next.id && m.name.toLowerCase() === next.name.toLowerCase())) invalid("Jede Vorlage braucht einen eigenen Namen.");
+      if (!next.subject.trim() || !next.body.trim()) invalid("Betreff und E-Mail-Text werden gebraucht.");
+      if (kind === "invoice" && !next.body_cash.trim()) invalid("Betreff und beide E-Mail-Texte werden gebraucht.");
+      if ([...s.t.mail_template.values()].some((m) => m.id !== next.id && templateKindOf(m) === kind && m.name.toLowerCase() === next.name.toLowerCase())) invalid("Jede Vorlage dieses Typs braucht einen eigenen Namen.");
       checkTexts(next as unknown as Record<string, unknown>, ["subject", "body", "body_cash"], NAMES, true);
-      if (next.is_default) for (const m of s.t.mail_template.values()) m.is_default = false;
+      if (cur && templateKindOf(cur) === "invoice" && kind !== "invoice" && ![...s.t.mail_template.values()].some((m) => m.id !== next.id && templateKindOf(m) === "invoice")) {
+        invalid("Mindestens eine Rechnungsvorlage wird gebraucht.");
+      }
+      if (next.is_default) {
+        for (const m of s.t.mail_template.values()) if (templateKindOf(m) === kind) m.is_default = false;
+      }
       s.t.mail_template.set(next.id, next);
-      if (![...s.t.mail_template.values()].some((m) => m.is_default)) next.is_default = true;
+      if (![...s.t.mail_template.values()].some((m) => templateKindOf(m) === kind && m.is_default)) next.is_default = true;
+      if (cur && templateKindOf(cur) !== kind && cur.is_default) {
+        const oldKind = templateKindOf(cur);
+        const firstOld = [...s.t.mail_template.values()].find((m) => m.id !== next.id && templateKindOf(m) === oldKind);
+        if (firstOld) firstOld.is_default = true;
+      }
       changed();
       return clone(next);
     }
@@ -1577,7 +1672,7 @@ function saveRecord(type: RecordType, id: Id | undefined, fields: Record<string,
       const next: Client = {
         id: cur?.id ?? uuid7(), first_name: "", last_name: "", title_pre: "", title_post: "", gender: "", salutation: "", email: "",
         street: "", zip_code: "", city: "", phone: "", occupation: "", birth_date: null, svnr: "", insurer: "", diagnosis: "",
-        invoice_diagnosis: "", fee: null, pays_cash: false, mail_template_id: null, started_on: "", closed: false, files: [], medical_files: [], medical_seen: false, client_info: "",
+        invoice_diagnosis: "", fee: null, pays_cash: false, mail_template_id: null, started_on: "", closed: false, files: [], medical_files: [], medical_seen: false, medical_seen_note: "", client_info: "",
         custom_fields: {}, invoice_password: "", kuerzel: "", comment: "", created_at: cur?.created_at ?? nowIso(), ...cur, ...f,
       } as Client;
       if ("custom_fields" in f) {
@@ -1602,6 +1697,8 @@ function saveRecord(type: RecordType, id: Id | undefined, fields: Record<string,
       splitSvnr(next);
       if ([...next.client_info].length > 20000) invalid("Informationen: höchstens 20000 Zeichen.");
       next.medical_seen = !!next.medical_seen;
+      next.medical_seen_note = next.medical_seen ? String(next.medical_seen_note ?? "").trim() : "";
+      if ([...next.medical_seen_note].length > 500) invalid("Notiz zur ärztlichen Bestätigung: höchstens 500 Zeichen.");
       if ([...next.comment].length > 2000) invalid("Kommentar: höchstens 2000 Zeichen.");
       if (!next.first_name.trim() || !next.last_name.trim()) invalid("Vorname und Nachname werden gebraucht.");
       if (next.started_on && !isDate(next.started_on)) invalid("Beginn: bitte ein Datum eingeben (oder leer lassen).");
@@ -2318,10 +2415,16 @@ function removeRecord(type: RecordType, id: Id): {} {
       break;
     case "mail_template": {
       const m = s.t.mail_template.get(id) ?? fail("not_found", "Diese Vorlage gibt es nicht (mehr).");
-      if (s.t.mail_template.size <= 1) invalid("Mindestens eine Vorlage wird gebraucht.");
+      const kind = templateKindOf(m);
+      if (kind === "invoice" && [...s.t.mail_template.values()].filter((x) => templateKindOf(x) === "invoice").length <= 1) {
+        invalid("Mindestens eine Rechnungsvorlage wird gebraucht.");
+      }
       s.t.mail_template.delete(id);
       for (const c of s.t.client.values()) if (c.mail_template_id === id) c.mail_template_id = null;
-      if (m.is_default) [...s.t.mail_template.values()][0].is_default = true;
+      if (m.is_default) {
+        const nextSame = [...s.t.mail_template.values()].find((x) => templateKindOf(x) === kind);
+        if (nextSame) nextSame.is_default = true;
+      }
       break;
     }
     default:
@@ -2395,7 +2498,10 @@ function listRecords(a: { type: RecordType; client_id?: Id; filter?: string }): 
     case "session_kind": return sorted(s.t.session_kind).map(outKind);
     case "session_duration": return clone(sorted(s.t.session_duration));
     case "mail_template":
-      return clone([...s.t.mail_template.values()].sort((x, y) => Number(y.is_default) - Number(x.is_default) || x.name.localeCompare(y.name, "de")));
+      return clone([...s.t.mail_template.values()].sort((x, y) =>
+        (TEMPLATE_KIND_ORDER[templateKindOf(x)] ?? 9) - (TEMPLATE_KIND_ORDER[templateKindOf(y)] ?? 9)
+        || Number(y.is_default) - Number(x.is_default)
+        || x.name.localeCompare(y.name, "de")));
     case "client":
       return [...s.t.client.values()]
         .filter((c) => (a.filter === "active" ? !c.closed : a.filter === "ended" ? !!c.closed : true))
@@ -3660,12 +3766,13 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
         if (!isMoney(raw)) invalid("Mahnspesen: bitte einen Betrag ab 0 eingeben.");
         fee = money(Number(raw));
       }
-      const body = a.body && String(a.body).trim() ? String(a.body).trim() : reminderDefaultBody(level);
+      const configured = level === 1 ? p.reminder_text_1 : level === 2 ? p.reminder_text_2 : p.reminder_text_3;
+      const body = a.body && String(a.body).trim() ? String(a.body).trim() : ((configured && configured.trim()) || reminderDefaultBody(level));
       if ([...body].length > 10000) invalid("Text: höchstens 10000 Zeichen.");
       const c = s.t.client.get(inv.client_id)!;
       const pdf = mockPdf(letterLines(`${reminderTitle(level)} – Rechnung Nr. ${inv.number}`, [body, `Gesamtbetrag: ${formatMoney(centsToMoney(centsOf(inv.amount) + centsOf(fee)))} €`, `Zahlbar bis: ${formatDate(dueOn)}`], true));
       const pdfId = uuid7();
-      s.blobs.set(pdfId, { data: pdf, mime: "application/pdf", name: `Mahnung-${inv.number}-M${level}.pdf` });
+      s.blobs.set(pdfId, { data: pdf, mime: "application/pdf", name: reminderFilename(inv.number ?? "Rechnung", level) });
       const rem: Stored<Reminder> = {
         id: uuid7(), client_id: c.id, invoice_id: inv.id, level, date, due_on: dueOn, fee, body,
         sent_at: null, created_at: nowIso(), _pdf_id: pdfId,
@@ -3679,11 +3786,18 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
       const inv = s.t.invoice.get(rem.invoice_id);
       const num = inv?.number ?? "Rechnung";
       const pdf = (rem._pdf_id && s.blobs.get(rem._pdf_id)?.data) || mockPdf(letterLines(reminderTitle(rem.level), [rem.body], true));
-      return { pdf, filename: `Mahnung-${num}-M${rem.level}.pdf` };
+      return { pdf, filename: reminderFilename(num, rem.level) };
     }
     case "reminder_export": {
       if (!s.t.reminder.has(a.id)) fail("not_found", "Diese Mahnung gibt es nicht (mehr).");
       return {};
+    }
+    case "reminder_mail_preview": {
+      const rem = s.t.reminder.get(a.id) ?? fail("not_found", "Diese Mahnung gibt es nicht (mehr).");
+      const inv = named(rem.invoice_id);
+      const c = s.t.client.get(rem.client_id) ?? fail("not_found", "Diese Person gibt es nicht (mehr).");
+      const { subject, body, attachment, uses_invoice_pdf } = reminderMailTexts(rem, inv, c);
+      return { to: c.email, subject, body, attachment, uses_invoice_pdf };
     }
     case "reminder_send":
     case "reminder_mail_open": {
@@ -3694,11 +3808,12 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
       if (!viaProgram && !c.email) fail("no_email", "Bei dieser Person ist keine E-Mail-Adresse eingetragen.");
       if (!c.invoice_password) invalid("Bei dieser Person fehlt das Passwort für Rechnungen.");
       if (!viaProgram) smtpReady();
-      const subject = `${reminderTitle(rem.level)} – Rechnung Nr. ${inv.number ?? ""}`;
+      const texts = reminderMailTexts(rem, inv, c);
+      const subject = (!viaProgram && typeof a.subject === "string" && a.subject.trim()) ? a.subject.trim() : texts.subject;
       if (!viaProgram && c.email.toLowerCase().includes("fehler")) {
         const error = "Der Mailserver hat die Verbindung abgelehnt (Demo: Adresse enthält „fehler“).";
         addLog({ client_id: c.id, invoice_id: inv.id, recipient: c.email, kind: "reminder", subject, ok: false, error });
-        fail("smtp_failed", `Die Mahnung wurde nicht verschickt: ${error}`);
+        fail("smtp_failed", `Die Zahlungserinnerung wurde nicht verschickt: ${error}`);
       }
       rem.sent_at = nowIso();
       addLog({ client_id: c.id, invoice_id: inv.id, recipient: c.email, kind: "reminder", subject, ok: true, error: "", via: viaProgram ? "program" : "" });
@@ -3985,7 +4100,34 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
     case "backup_status": {
       const warn_days = practice().backup_warn_days ?? 7;
       const due = warn_days > 0 && (!s.last_backup || (Date.now() - Date.parse(s.last_backup)) >= warn_days * 86400000);
-      return { last_backup: s.last_backup, due, warn_days };
+      const sync_active = !!s.sync.server_url;
+      return {
+        last_backup: s.last_backup,
+        due,
+        warn_days,
+        sync_active,
+        auto_backup_enabled: sync_active,
+        last_auto_backup: sync_active ? s.last_backup : null,
+        last_cloud_backup: sync_active && s.last_backup ? s.last_backup.slice(0, 10) : null,
+        local_count: sync_active && s.last_backup ? 1 : 0,
+        retention: "7 täglich · 4 wöchentlich · 12 monatlich",
+      };
+    }
+    case "backup_list": {
+      const sync_active = !!s.sync.server_url;
+      const backups = sync_active && s.last_backup
+        ? [{ date: s.last_backup.slice(0, 10), size: 32768, local: true, cloud: true }]
+        : [];
+      return { backups, sync_active, cloud_available: sync_active };
+    }
+    case "backup_download": {
+      return { date: String(a.date ?? today()), size: 32768 };
+    }
+    case "backup_auto_run": {
+      if (!s.sync.server_url) fail("sync_required", "Automatische Cloud-Sicherungen sind nur mit aktivierter Synchronisierung verfügbar.");
+      s.last_backup = nowIso();
+      changed();
+      return { date: today(), size: 32768, records: s.t.client.size + s.t.session.size + s.t.invoice.size, blobs: s.blobs.size, missing_blobs: 0, last_backup: s.last_backup, cloud_uploaded: true, local_pruned: [], cloud_pruned: [] };
     }
     case "backup_create": {
       s.last_backup = nowIso();

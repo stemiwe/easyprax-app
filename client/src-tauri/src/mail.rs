@@ -110,6 +110,43 @@ fn write_private(base: &Path, mail: &MailDraft) -> Result<PathBuf, String> {
     Ok(file)
 }
 
+/// One Thunderbird `-compose` value: single quotes delimit it, so one inside becomes a typographic apostrophe.
+fn tb_value(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "’"))
+}
+
+fn tb_file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let prefix = if raw.starts_with('/') { "file://" } else { "file:///" };
+    let mut url = String::from(prefix);
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => url.push(b as char),
+            _ => url.push_str(&format!("%{b:02X}")),
+        }
+    }
+    url
+}
+
+fn build_tb_compose(mail: &MailDraft, attached: Option<&Path>, profile_roots: &[PathBuf]) -> String {
+    let mut fields = vec![format!("subject={}", tb_value(&mail.subject)), format!("body={}", tb_value(&mail.body))];
+    if !mail.to.is_empty() {
+        fields.insert(0, format!("to={}", tb_value(&mail.to)));
+    }
+    if !mail.from.is_empty() {
+        // `preselectid` picks the matching Thunderbird identity AND its configured SMTP server.
+        if let Some(id) = find_thunderbird_identity(profile_roots, &mail.from) {
+            fields.push(format!("preselectid={}", tb_value(&id)));
+        } else {
+            fields.push(format!("from={}", tb_value(&mail.from)));
+        }
+    }
+    if let Some(file) = attached {
+        fields.push(format!("attachment={}", tb_value(&tb_file_url(file))));
+    }
+    fields.join(",")
+}
+
 #[cfg(not(windows))]
 pub(crate) use linux::{check, open, start};
 #[cfg(windows)]
@@ -139,6 +176,37 @@ mod linux {
         std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(name)).find(|p| p.is_file())
     }
 
+    fn home_dir() -> Option<PathBuf> {
+        std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+    }
+
+    fn is_flatpak_thunderbird_installed() -> bool {
+        if Path::new("/var/lib/flatpak/app/org.mozilla.Thunderbird").is_dir() {
+            return true;
+        }
+        home_dir().is_some_and(|h| h.join(".local/share/flatpak/app/org.mozilla.Thunderbird").is_dir())
+    }
+
+    fn handler_is_flatpak_desktop(handler: &str) -> bool {
+        if handler.is_empty() {
+            return false;
+        }
+        let mut dirs = vec![PathBuf::from("/var/lib/flatpak/exports/share/applications")];
+        if let Some(h) = home_dir() {
+            dirs.push(h.join(".local/share/flatpak/exports/share/applications"));
+        }
+        for dir in dirs {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy().to_lowercase() == handler {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// The desktop file of the default mailto handler, lower case ("" = none set).
     fn default_handler() -> String {
         Command::new("xdg-mime")
@@ -152,16 +220,52 @@ mod linux {
 
     fn thunderbird(handler: &str, runtime: &Path) -> Option<Program> {
         let base = |sub: &str| runtime.join(sub).join(FOLDER);
-        if handler.contains("org.mozilla.thunderbird") {
-            return Some(Program::Thunderbird { cmd: vec!["flatpak".into(), "run".into(), "org.mozilla.Thunderbird".into()], base: base("app/org.mozilla.Thunderbird") });
+        let has_flatpak = in_path("flatpak").is_some() && is_flatpak_thunderbird_installed();
+        // Reverse-DNS `org.mozilla.thunderbird.desktop` is also used by native/Mozilla-APT packages on Debian/Ubuntu/KDE,
+        // so only pick Flatpak if flatpak is installed AND either the handler desktop file actually comes from Flatpak
+        // or no native/snap Thunderbird binary exists.
+        if has_flatpak && handler_is_flatpak_desktop(handler) {
+            return Some(Program::Thunderbird {
+                cmd: vec!["flatpak".into(), "run".into(), "org.mozilla.Thunderbird".into()],
+                base: base("app/org.mozilla.Thunderbird"),
+            });
         }
-        let found = in_path("thunderbird");
+        let found = in_path("thunderbird").or_else(|| {
+            ["/usr/bin/thunderbird", "/usr/local/bin/thunderbird"]
+                .into_iter()
+                .map(PathBuf::from)
+                .find(|p| p.is_file())
+        });
         let snap = handler.starts_with("thunderbird_")
             || found.as_ref().is_some_and(|p| p.starts_with("/snap/") || p.canonicalize().is_ok_and(|c| c.ends_with("snap")));
         if snap && Path::new("/snap/bin/thunderbird").exists() {
             return Some(Program::Thunderbird { cmd: vec!["/snap/bin/thunderbird".into()], base: base("snap.thunderbird") });
         }
-        found.map(|p| Program::Thunderbird { cmd: vec![p.to_string_lossy().into_owned()], base: runtime.join(FOLDER) })
+        if let Some(p) = found {
+            return Some(Program::Thunderbird { cmd: vec![p.to_string_lossy().into_owned()], base: runtime.join(FOLDER) });
+        }
+        if has_flatpak {
+            return Some(Program::Thunderbird {
+                cmd: vec!["flatpak".into(), "run".into(), "org.mozilla.Thunderbird".into()],
+                base: base("app/org.mozilla.Thunderbird"),
+            });
+        }
+        None
+    }
+
+    fn thunderbird_profile_roots(cmd: &[String]) -> Vec<PathBuf> {
+        let Some(home) = home_dir() else { return Vec::new() };
+        let native = home.join(".thunderbird");
+        let snap = home.join("snap/thunderbird/common/.thunderbird");
+        let flatpak = home.join(".var/app/org.mozilla.Thunderbird/.thunderbird");
+        let first = cmd.first().map(String::as_str).unwrap_or("");
+        if first == "flatpak" {
+            vec![flatpak, native, snap]
+        } else if first.starts_with("/snap/") {
+            vec![snap, native, flatpak]
+        } else {
+            vec![native, snap, flatpak]
+        }
     }
 
     fn program() -> Result<Program, String> {
@@ -189,22 +293,6 @@ mod linux {
                 let _ = std::fs::remove_dir_all(runtime.join(sub).join(FOLDER));
             }
         }
-    }
-
-    /// One `-compose` value: single quotes delimit it, so one inside becomes a typographic apostrophe.
-    fn tb_value(text: &str) -> String {
-        format!("'{}'", text.replace('\'', "’"))
-    }
-
-    fn file_url(path: &Path) -> String {
-        let mut url = String::from("file://");
-        for b in path.to_string_lossy().bytes() {
-            match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => url.push(b as char),
-                _ => url.push_str(&format!("%{b:02X}")),
-            }
-        }
-        url
     }
 
     /// Runs a launcher. Some stay until the mail program closes (Thunderbird's first start): still running after a
@@ -238,18 +326,9 @@ mod linux {
         };
         let started = match program {
             Program::Thunderbird { cmd, .. } => {
-                let mut fields = vec![format!("subject={}", tb_value(&mail.subject)), format!("body={}", tb_value(&mail.body))];
-                if !mail.to.is_empty() {
-                    fields.insert(0, format!("to={}", tb_value(&mail.to)));
-                }
-                if !mail.from.is_empty() {
-                    fields.push(format!("from={}", tb_value(&mail.from)));
-                }
-                if let Some((file, _)) = &attached {
-                    fields.push(format!("attachment={}", tb_value(&file_url(file))));
-                }
+                let compose = super::build_tb_compose(mail, attached.as_ref().map(|(f, _)| f.as_path()), &thunderbird_profile_roots(&cmd));
                 let mut command = Command::new(&cmd[0]);
-                command.args(&cmd[1..]).arg("-compose").arg(fields.join(","));
+                command.args(&cmd[1..]).arg("-compose").arg(compose);
                 run(&mut command)
             }
             Program::XdgEmail { .. } => {
@@ -286,9 +365,9 @@ mod linux {
 
         #[test]
         fn compose_values_and_urls_are_quoted() {
-            assert_eq!(tb_value("Rechnung 2026-1, Nina's"), "'Rechnung 2026-1, Nina’s'");
-            assert_eq!(file_url(Path::new("/run/user/1000/snap.thunderbird/easyprax-mail/1-2/2026-17.pdf")), "file:///run/user/1000/snap.thunderbird/easyprax-mail/1-2/2026-17.pdf");
-            assert_eq!(file_url(Path::new("/tmp/a b/ü.pdf")), "file:///tmp/a%20b/%C3%BC.pdf");
+            assert_eq!(super::tb_value("Rechnung 2026-1, Nina's"), "'Rechnung 2026-1, Nina’s'");
+            assert_eq!(super::tb_file_url(Path::new("/run/user/1000/snap.thunderbird/easyprax-mail/1-2/2026-17.pdf")), "file:///run/user/1000/snap.thunderbird/easyprax-mail/1-2/2026-17.pdf");
+            assert_eq!(super::tb_file_url(Path::new("/tmp/a b/ü.pdf")), "file:///tmp/a%20b/%C3%BC.pdf");
         }
     }
 }
@@ -421,9 +500,24 @@ mod windows {
         }
     }
 
+    fn thunderbird_exe() -> Option<PathBuf> {
+        for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(var) {
+                let p = PathBuf::from(base).join("Mozilla Thunderbird").join("thunderbird.exe");
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    fn thunderbird_profile_roots() -> Vec<PathBuf> {
+        std::env::var_os("APPDATA").map(|a| vec![PathBuf::from(a).join("Thunderbird")]).unwrap_or_default()
+    }
+
     pub(crate) fn open(mail: &MailDraft) -> Result<(), String> {
         check()?;
-        let send = send_mail_w().ok_or_else(|| UNSUPPORTED.to_string())?;
         // %TEMP% is the user's own (its ACL lets only the user and the system in); a fresh folder per mail.
         let attached = if has_attachment(mail) {
             let base = std::env::temp_dir().join(format!("easyPrax-mail-{}", std::process::id()));
@@ -434,6 +528,23 @@ mod windows {
         } else {
             None
         };
+        // If Thunderbird is the default mail program and we find its binary, launch `-compose` with `preselectid`
+        // so the right sender identity and SMTP server are preselected (Simple MAPI ignores the sender).
+        if default_client().to_lowercase().contains("thunderbird") {
+            if let Some(exe) = thunderbird_exe() {
+                let compose = super::build_tb_compose(mail, attached.as_ref().map(|(f, _)| f.as_path()), &thunderbird_profile_roots());
+                let spawned = std::process::Command::new(exe).arg("-compose").arg(compose).spawn();
+                if let Ok(mut child) = spawned {
+                    // Keep the temp attachment around for 1 hour (Thunderbird reads it on send).
+                    if let Some((_, dir)) = &attached {
+                        remember(dir.clone(), Instant::now() + Duration::from_secs(60 * 60));
+                    }
+                    std::thread::spawn(move || { let _ = child.wait(); });
+                    return Ok(());
+                }
+            }
+        }
+        let send = send_mail_w().ok_or_else(|| UNSUPPORTED.to_string())?;
         let (to, subject, body, name) = (mail.to.clone(), mail.subject.clone(), mail.body.replace("\r\n", "\n").replace('\n', "\r\n"), safe_name(&mail.attachment_name));
         let (tx, rx) = std::sync::mpsc::channel::<u32>();
         let thread_attached = attached.clone();
@@ -495,9 +606,161 @@ mod windows {
     }
 }
 
+/// Looks up the Thunderbird identity key (`id1`, `id2`, ...) whose `mail.identity.<id>.useremail` matches
+/// `from_email` (case-insensitive), so `-compose preselectid='<id>'` picks both the right sender and SMTP server.
+pub(crate) fn find_thunderbird_identity(profile_roots: &[PathBuf], from_email: &str) -> Option<String> {
+    let target = from_email.trim().to_lowercase();
+    if target.is_empty() {
+        return None;
+    }
+    for root in profile_roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut profiles = parse_profiles_ini(root);
+        // Also scan direct subdirectories containing prefs.js as fallback.
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.join("prefs.js").is_file() && !profiles.contains(&p) {
+                    profiles.push(p);
+                }
+            }
+        }
+        for profile in profiles {
+            let prefs = profile.join("prefs.js");
+            let Ok(meta) = std::fs::metadata(&prefs) else { continue };
+            if meta.len() > 8 * 1024 * 1024 {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&prefs) else { continue };
+            if let Some(id) = find_identity_in_prefs(&text, &target) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn parse_profiles_ini(root: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(root.join("profiles.ini")) else { return Vec::new() };
+    let mut install_defaults: Vec<PathBuf> = Vec::new();
+    let mut default_profiles: Vec<PathBuf> = Vec::new();
+    let mut other_profiles: Vec<PathBuf> = Vec::new();
+
+    let mut section = String::new();
+    let mut path_val: Option<String> = None;
+    let mut is_relative = true;
+    let mut is_default = false;
+
+    let flush = |section: &str,
+                 path_val: &mut Option<String>,
+                 is_relative: &mut bool,
+                 is_default: &mut bool,
+                 default_profiles: &mut Vec<PathBuf>,
+                 other_profiles: &mut Vec<PathBuf>| {
+        if section.starts_with("Profile") {
+            if let Some(raw) = path_val.take() {
+                let p = if *is_relative { root.join(raw) } else { PathBuf::from(raw) };
+                if *is_default {
+                    default_profiles.push(p);
+                } else {
+                    other_profiles.push(p);
+                }
+            }
+        }
+        *path_val = None;
+        *is_relative = true;
+        *is_default = false;
+    };
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            flush(&section, &mut path_val, &mut is_relative, &mut is_default, &mut default_profiles, &mut other_profiles);
+            section = inner.to_string();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let (k, v) = (k.trim(), v.trim());
+        if section.starts_with("Install") && k == "Default" && !v.is_empty() {
+            install_defaults.push(root.join(v));
+        } else if section.starts_with("Profile") {
+            match k {
+                "Path" => path_val = Some(v.to_string()),
+                "IsRelative" => is_relative = v != "0",
+                "Default" => is_default = v == "1",
+                _ => {}
+            }
+        }
+    }
+    flush(&section, &mut path_val, &mut is_relative, &mut is_default, &mut default_profiles, &mut other_profiles);
+
+    let mut out = Vec::new();
+    for p in install_defaults.into_iter().chain(default_profiles).chain(other_profiles) {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn find_identity_in_prefs(prefs: &str, target_lower: &str) -> Option<String> {
+    for line in prefs.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("user_pref(\"mail.identity.") else { continue };
+        let Some((id, after_id)) = rest.split_once(".useremail\"") else { continue };
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            continue;
+        }
+        let Some((_, after_comma)) = after_id.split_once(',') else { continue };
+        let after_comma = after_comma.trim_start();
+        let Some(inner) = after_comma.strip_prefix('"') else { continue };
+        let Some((email, _)) = inner.split_once('"') else { continue };
+        if email.trim().to_lowercase() == target_lower {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_matching_thunderbird_identity() {
+        let prefs = r#"
+user_pref("mail.identity.id1.useremail", "privat@example.at");
+user_pref("mail.identity.id2.useremail", "Rechnungen@Praxis-Muster.at");
+user_pref("mail.identity.id3.useremail", "other@example.at");
+"#;
+        assert_eq!(find_identity_in_prefs(prefs, "rechnungen@praxis-muster.at").as_deref(), Some("id2"));
+        assert_eq!(find_identity_in_prefs(prefs, "missing@example.at"), None);
+    }
+
+    #[test]
+    fn reads_profiles_ini_and_prefs() {
+        let base = std::env::temp_dir().join(format!("easyprax-tb-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let prof1 = base.join("abc.default-release");
+        std::fs::create_dir_all(&prof1).unwrap();
+        std::fs::write(
+            base.join("profiles.ini"),
+            "[Install123]\nDefault=abc.default-release\n\n[Profile0]\nName=default-release\nIsRelative=1\nPath=abc.default-release\nDefault=1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            prof1.join("prefs.js"),
+            "user_pref(\"mail.identity.id1.useremail\", \"first@example.at\");\nuser_pref(\"mail.identity.id4.useremail\", \"praxis@example.at\");\n",
+        )
+        .unwrap();
+        assert_eq!(find_thunderbird_identity(&[base.clone()], "praxis@example.at").as_deref(), Some("id4"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn names_are_plain() {

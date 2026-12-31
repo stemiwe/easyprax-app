@@ -43,7 +43,12 @@ code { font: 13px/1.4 ui-monospace, monospace; }
 .scroll { overflow-x: auto; position: relative; } /* relative: keeps absolute children (sr-only labels) inside the scroll box */
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 16px; }
 .grid > * { min-width: 0; }
-.row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
+.row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 12px; margin-bottom: 10px; }
+.row > h1, .row > h2, .row > h3 { margin-bottom: 0; }
+.card > .row:last-child { margin-bottom: 0; }
+.card > .row.cardhead { margin-bottom: 12px; }
+fieldset > .actions { margin: 12px 0 8px; }
+.card p + .acts, .card p + .actions, .card table + .acts, .card table + .actions { margin-top: 10px; }
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line-soft); white-space: nowrap; }
 th { font-weight: 700; font-size: .85rem; color: var(--text); background: var(--head); border-bottom: 2px solid var(--line); }
@@ -221,7 +226,7 @@ dialog::backdrop { background: rgba(40, 30, 10, .45); }
 dialog h2 { margin-bottom: 12px; }
 dialog.big { max-width: min(900px, calc(100vw - 24px)); }
 .toasts { position: fixed; z-index: 50; left: 50%; bottom: 16px; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; width: min(640px, calc(100vw - 24px)); }
-body:has(form.form > .actions:last-child, form.form > .actions.sticky, .actions.pagebar) .toasts { bottom: 72px; }
+body:has(.actions.pagebar, main form.form:not(.embedded) > .actions:last-child, form.form > .actions.sticky) .toasts { bottom: 76px; }
 .toasts > div { display: flex; gap: 10px; align-items: flex-start; justify-content: space-between; padding: 11px 14px; border-radius: 8px; background: var(--ok-bg); color: var(--ok); border: 1px solid currentColor; border-left-width: 5px; box-shadow: 0 4px 18px rgba(0,0,0,.22); margin-bottom: 0; }
 .toasts > div.error { background: var(--err-bg); color: var(--err); }
 .toasts > div a { color: inherit; font-weight: 700; text-decoration: underline; }
@@ -422,6 +427,8 @@ figure.chart .lab { font-size: 12px; fill: var(--muted); }
 @media (max-width: 64rem) { .richtext.big .rt-area { margin: 0; max-width: none; border-radius: 0; border-width: 1px 0; } }
 .rt-area ul, .rt-area ol, .note ul, .note ol { margin: 2px 0; padding-left: 1.6em; white-space: normal; }
 .rt-area { padding: 6px 8px; outline: none; white-space: pre-wrap; overflow-wrap: anywhere; }
+.rt-spell { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 8px; background: var(--soft); border-bottom: 1px solid var(--line-soft); font-size: .85rem; }
+::highlight(ep-spell) { text-decoration: wavy underline var(--err); }
 /* Session kinds table */
 input.key { width: 3.2em !important; min-width: 0 !important; text-align: center; text-transform: uppercase; font-weight: 700; }
 td.keycell { width: 1%; }
@@ -580,8 +587,9 @@ dl.wide dt { white-space: nowrap; }
 .totop { position: fixed; z-index: 45; left: 16px; bottom: 16px; width: 44px; height: 44px; border-radius: 50%; border: 2px solid var(--accent); background: var(--accent); color: var(--on-accent); font-size: 1.4rem; line-height: 1; cursor: pointer; box-shadow: 0 3px 10px rgba(0,0,0,.25); }
 .totop:hover { background: var(--accent-dark); border-color: var(--accent-dark); }
 /* never on top of a form's button bar, nor of a button at the end of the page */
-body:has(form.form > .actions:last-child, form.form > .actions.sticky, .actions.pagebar) .totop { bottom: 84px; }
-body:has(.totop):not(:has(form.form > .actions:last-child, form.form > .actions.sticky, .actions.pagebar)) main { padding-bottom: 76px; }
+body:has(.actions.pagebar, main form.form:not(.embedded) > .actions:last-child, form.form > .actions.sticky) .totop { bottom: 84px; }
+body:has(.actions.pagebar, main form.form:not(.embedded) > .actions:last-child, form.form > .actions.sticky) main { padding-bottom: 84px; }
+body:has(.totop):not(:has(.actions.pagebar)):not(:has(main form.form:not(.embedded) > .actions:last-child)):not(:has(form.form > .actions.sticky)) main { padding-bottom: 76px; }
 
 /* Dark mode: variables come from lib/theme.ts; here only what is hard-coded elsewhere */
 html[data-theme=dark] { color-scheme: dark; }
@@ -610,11 +618,58 @@ main:has(.card > table):not(:has(.form)) > .hint, main:has(.card > table):not(:h
   main:has(> .tabs.groups) > .hint, main:has(> .tabs.groups) > ul.explain { max-width: 900px; }
 }
 
-/* Form and page action bars stay at the bottom of the window (Stefan 2026-12-08 / 2026-12-29 / 2026-12-30). */
-/* Full-screen-width bar via border-image-outset (never expands scrollWidth), buttons stay aligned with content. */
-form.form > .actions:last-child, form.form > .actions.sticky { position: sticky; bottom: 0; z-index: 20; margin: 12px -16px -16px; padding: 10px 16px; background: var(--card); border-top: 1px solid var(--line); border-radius: 0; border-image: linear-gradient(to bottom, var(--line) 0 1px, var(--card) 1px 100%) fill 0 / 0 / 0 100vw; }
-.actions.pagebar { position: sticky; bottom: 0; z-index: 20; margin: 16px 0 -16px; padding: 10px 0; background: var(--card); border-top: 1px solid var(--line); border-image: linear-gradient(to bottom, var(--line) 0 1px, var(--card) 1px 100%) fill 0 / 0 / 0 100vw; }
-form.form.embedded > .actions:last-child { background: var(--card); border-top: 1px solid var(--line); border-image: none; }
-@media (max-width: 700px) { form.form > .actions:last-child { margin: 12px -12px -12px; padding: 10px 12px; } .actions.pagebar { margin: 12px 0 -12px; padding: 10px 0; } }
-@media print { form.form > .actions:last-child, .actions.pagebar { position: static; display: none !important; border-image: none; } }
+/* Form and page action bars stay fixed at the bottom of the window in both windowed and fullscreen modes (Stefan 2026-12-30/31). */
+.actions.pagebar,
+main form.form:not(.embedded) > .actions:last-child,
+form.form:not(.embedded) > .actions.sticky {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 30;
+  margin: 0;
+  padding: 10px max(24px, calc((100vw - 1680px) / 2 + 24px));
+  background: var(--card);
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: 0 -2px 10px color-mix(in srgb, var(--text) 8%, transparent);
+}
+/* Multi-form pages (e.g. Export & Sicherung, Sicherheit, Mail): keep each form's actions cleanly inside its own card. */
+main:has(form.form ~ form.form) form.form > .actions:last-child {
+  position: static;
+  margin: 12px 0 0;
+  padding: 10px 0 0;
+  background: transparent;
+  border-top: 1px solid var(--line-soft);
+  box-shadow: none;
+}
+form.form.embedded > .actions:last-child {
+  position: sticky;
+  bottom: 0;
+  z-index: 20;
+  margin: 12px -16px -16px;
+  padding: 10px 16px;
+  background: var(--card);
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 12px 12px;
+  box-shadow: none;
+}
+dialog .actions {
+  position: static !important;
+  margin: 14px 0 0 !important;
+  padding: 0 !important;
+  background: none !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  justify-content: center;
+}
+@media (max-width: 720px) {
+  .actions.pagebar,
+  main form.form:not(.embedded) > .actions:last-child,
+  form.form:not(.embedded) > .actions.sticky {
+    padding: 10px 12px;
+  }
+  form.form.embedded > .actions:last-child { margin: 12px -12px -12px; padding: 10px 12px; }
+}
+@media print { .actions.pagebar, form.form > .actions:last-child, form.form > .actions.sticky { position: static !important; display: none !important; box-shadow: none !important; } }
 .fhelp ul, ul.fhelp { margin: 2px 0 0; padding-left: 1.2em; }

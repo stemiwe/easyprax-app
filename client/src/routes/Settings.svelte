@@ -50,7 +50,7 @@
       ["import", "Datenimport"], ["export", "Export & Sicherung"], ["loeschen", "Daten löschen"], ["oberflaeche", "Oberfläche"], ["ueber", "Über"],
     ],
     sitzungen: [["felder", "Sitzungsfelder"], ["arten", "Dienstleistungen"], ["dauer", "Sitzungsdauer"], ["diktat", "Diktat"]],
-    rechnungen: [["rechnungen", "Rechnungen"], ["vorlagen", "E-Mail-Vorlagen"]],
+    rechnungen: [["rechnungen", "Rechnungen"], ["zahlungserinnerungen", "Zahlungserinnerungen"], ["vorlagen", "E-Mail-Vorlagen"]],
     kalender: [["kalender", "Kalender"]],
     finanzen: [["finanzen", "Finanzen"]],
     berichte: [["berichte", "Berichte & Anträge"]],

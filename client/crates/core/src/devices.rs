@@ -580,9 +580,11 @@ pub(crate) fn tick(core: &Core) {
         }
     }
     // 3. Background sync, unless a long operation is running anyway.
+    //    After syncing (once per day on startup), Sync-enabled practices automatically create & upload an encrypted backup.
     if due {
         if let Ok(_op) = core.op_lock.try_lock() {
             let _ = core.run_sync_locked();
+            let _ = core.run_auto_backup_locked(false);
         }
     }
 }

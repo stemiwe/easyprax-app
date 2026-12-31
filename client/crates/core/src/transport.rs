@@ -56,6 +56,18 @@ pub trait Transport: Send + Sync {
     fn blob_put(&self, token: &str, id: BlobId, data: &[u8]) -> TransportResult<api::BlobPutResponse>;
     fn blob_get(&self, token: &str, id: BlobId) -> TransportResult<Vec<u8>>;
     fn meet_key_put(&self, token: &str, req: &api::MeetKey) -> TransportResult<api::Empty>;
+    fn backup_list(&self, _token: &str) -> TransportResult<api::BackupListResponse> {
+        Err(TransportError::Server(ErrorBody::new(ErrorCode::NotFound, "not supported")))
+    }
+    fn backup_put(&self, _token: &str, _date: &str, _data: &[u8]) -> TransportResult<api::BackupPutResponse> {
+        Err(TransportError::Server(ErrorBody::new(ErrorCode::NotFound, "not supported")))
+    }
+    fn backup_get(&self, _token: &str, _date: &str) -> TransportResult<Vec<u8>> {
+        Err(TransportError::Server(ErrorBody::new(ErrorCode::NotFound, "not supported")))
+    }
+    fn backup_delete(&self, _token: &str, _date: &str) -> TransportResult<api::Empty> {
+        Err(TransportError::Server(ErrorBody::new(ErrorCode::NotFound, "not supported")))
+    }
 }
 
 /// The address as stored: trimmed, without a trailing slash. `https://` is required; plain `http://` is
@@ -226,6 +238,25 @@ impl Transport for HttpTransport {
     }
     fn meet_key_put(&self, token: &str, req: &api::MeetKey) -> TransportResult<api::Empty> {
         Self::json(self.finish(self.request(reqwest::Method::PUT, paths::MEET_KEY, Some(token)).json(req).send(), MAX_JSON_RESPONSE_BYTES)?)
+    }
+    fn backup_list(&self, token: &str) -> TransportResult<api::BackupListResponse> {
+        self.get(paths::BACKUPS, Some(token))
+    }
+    fn backup_put(&self, token: &str, date: &str, data: &[u8]) -> TransportResult<api::BackupPutResponse> {
+        let request = self
+            .request(reqwest::Method::PUT, &paths::backup(date), Some(token))
+            .header("content-type", "application/octet-stream")
+            .body(data.to_vec());
+        Self::json(self.finish(request.send(), MAX_JSON_RESPONSE_BYTES)?)
+    }
+    fn backup_get(&self, token: &str, date: &str) -> TransportResult<Vec<u8>> {
+        self.finish(
+            self.request(reqwest::Method::GET, &paths::backup(date), Some(token)).send(),
+            easyprax_proto::backup::MAX_AUTO_BACKUP_BYTES,
+        )
+    }
+    fn backup_delete(&self, token: &str, date: &str) -> TransportResult<api::Empty> {
+        Self::json(self.finish(self.request(reqwest::Method::DELETE, &paths::backup(date), Some(token)).send(), MAX_JSON_RESPONSE_BYTES)?)
     }
 }
 

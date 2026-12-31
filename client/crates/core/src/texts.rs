@@ -3,9 +3,24 @@
 
 use std::collections::BTreeMap;
 
-/// Names a mail template or invoice text may use (milestone 1: no reminders, no cancellation documents).
-pub(crate) const NAMES: [&str; 11] =
-    ["anrede", "name", "vorname", "nachname", "rechnungsnummer", "nummer", "datum", "betrag", "zahlungsmittel", "faellig", "praxis"];
+/// Names a mail template, reminder or invoice text may use.
+pub(crate) const NAMES: [&str; 15] = [
+    "anrede",
+    "name",
+    "vorname",
+    "nachname",
+    "rechnungsnummer",
+    "nummer",
+    "datum",
+    "betrag",
+    "zahlungsmittel",
+    "faellig",
+    "praxis",
+    "mahngebuehr",
+    "gesamtbetrag",
+    "neue_frist",
+    "mahnstufe",
+];
 
 /// Names the invoice password pattern may use.
 pub(crate) const PASSWORD_NAMES: [&str; 9] =

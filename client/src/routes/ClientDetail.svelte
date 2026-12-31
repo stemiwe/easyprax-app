@@ -99,7 +99,8 @@
   const sessionRows = $derived(sortRows(sessions, sort, (s, key) =>
     key === "date" ? s.date : key === "nr" ? s.nr : key === "length" ? (byUnits ? s.units : s.minutes)
       : key === "invoice" ? (s.invoice_id ? invoices.find((i) => i.id === s.invoice_id)?.number ?? 0 : -1) : kindLabel(kindOf.get(s.kind_id ?? ""))));
-  const template = $derived(templates.find((t) => t.id === client?.mail_template_id) ?? templates.find((t) => t.is_default) ?? templates[0]);
+  const invoiceTemplates = $derived(templates.filter((t) => (t.kind ?? "invoice") === "invoice"));
+  const template = $derived(invoiceTemplates.find((t) => t.id === client?.mail_template_id) ?? invoiceTemplates.find((t) => t.is_default) ?? invoiceTemplates[0]);
   const byUnits = $derived((app.practice?.session_measure ?? "units") === "units");
   const practiceDiagnosis = $derived(app.practice?.show_diagnosis ? "angeben" : "nicht angeben");
 
@@ -188,7 +189,7 @@
           <dt>Honorar</dt><dd>{euro(client.unit_fee)}{#if client.fee === null}{" "}<span class="muted">(Standard)</span>{/if}{#if client.pays_cash} · bar{/if}</dd>
           <dt>Kürzel</dt><dd>{client.kuerzel}{#if client.kuerzel_duplicate}{" "}<span class="tag warn">auch bei einer anderen Person</span>{/if}</dd>
           <dt>Beginn</dt><dd>{client.start ? formatDate(client.start) : "–"}{#if client.closed && sessions.length} – {formatDate(sessions.reduce((m, s) => (s.date > m ? s.date : m), ""))}{/if}{#if !client.start}{" "}<span class="muted">(ab der ersten Behandlungssitzung)</span>{/if}</dd>
-          <dt>Ärztliche Bestätigung</dt><dd>{#if client.medical_uploaded || client.medical_files?.length}<span class="yes">✓</span> hochgeladen{:else if client.medical_seen}<span class="yes">✓</span> gesehen{:else}<span class="nope">✗</span> fehlt{/if}</dd>
+          <dt>Ärztliche Bestätigung</dt><dd>{#if client.medical_uploaded || client.medical_files?.length}<span class="yes">✓</span> hochgeladen{#if client.medical_seen && client.medical_seen_note}{" "}<span class="muted">(gesehen: {client.medical_seen_note})</span>{/if}{:else if client.medical_seen}<span class="yes">✓</span> gesehen{#if client.medical_seen_note}{" "}<span class="muted">({client.medical_seen_note})</span>{/if}{:else}<span class="nope">✗</span> fehlt{/if}</dd>
           <dt>Behandlungen</dt><dd>{client.session_count ?? 0} <span class="muted">gesamt</span></dd>
           <dt>E-Mail-Vorlage</dt><dd>{template?.name ?? "–"}{#if !client.mail_template_id}{" "}<span class="muted">(Standard)</span>{/if}</dd>
           <dt>Rechnungs-Passwort</dt><dd>{#if showPassword}<code class="pw">{client.invoice_password}</code> <button type="button" class="btn small secondary" onclick={() => (showPassword = false)}>Verbergen</button>

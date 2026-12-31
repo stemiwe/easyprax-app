@@ -326,7 +326,7 @@ try {
   if (fieldOrder.join("|") !== "Thema|Verlauf|Interventionen|Träume|Vereinbarungen / nächste Schritte") throw new Error(`session fields: ${fieldOrder.join("|")}`);
   await shot(A, "a-session-fields");
   await A.go("/rechnungen/einstellungen/vorlagen");
-  await A.button("Sie").click();
+  await A.button("Sie").first().click();
   await a.fill("#t-subject", "Honorarnote ${rechnungsnummer} vom ${datum}");
   await A.button("Speichern").click();
   await A.text("Vorlage gespeichert").waitFor();

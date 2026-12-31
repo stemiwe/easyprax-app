@@ -17,10 +17,8 @@
     payment_term_days: p.payment_term_days as number | null, show_diagnosis: p.show_diagnosis, invoice_qr: !!p.invoice_qr,
     due_date_mode: initialDueMode, due_date_text: p.due_date_text ?? "",
     uid: p.uid, vat_note: p.vat_note,
-    reminder_term_days: (p.reminder_term_days ?? 14) as number | null,
   });
   let fee = $state(formatMoney(p.default_fee));
-  let reminderFee = $state(formatMoney(p.reminder_fee ?? "0.00"));
   let pattern = $state(p.invoice_password_pattern);
   let busy = $state(false);
   let error = $state("");
@@ -42,15 +40,11 @@
     if (pw.length) e.invoice_password_pattern = bad(pw);
     const days = f.payment_term_days;
     if (days === null || !Number.isInteger(days) || days < 0 || days > 365) e.payment_term_days = "Bitte eine ganze Zahl von 0 bis 365 eingeben.";
-    const remDays = f.reminder_term_days;
-    if (remDays === null || !Number.isInteger(remDays) || remDays < 1 || remDays > 90) e.reminder_term_days = "Bitte eine ganze Zahl von 1 bis 90 eingeben.";
-    const remFee = parseMoney(reminderFee || "0");
-    if (remFee === null || remFee.startsWith("-")) e.reminder_fee = "Bitte einen Betrag ab 0,00 eingeben.";
     errors = e;
     if (Object.keys(e).length) { error = "Bitte die markierten Felder prüfen."; return; }
     busy = true; error = "";
     try {
-      await save("practice", { ...f, show_due_date: f.due_date_mode === "date", due_date_text: f.due_date_text.trim(), default_fee: amount!, invoice_password_pattern: pattern.trim(), payment_term_days: days!, reminder_term_days: remDays!, reminder_fee: remFee!, uid: f.uid.trim(), account_holder: f.account_holder.trim(), iban: f.iban.trim(), bic: f.bic.trim() });
+      await save("practice", { ...f, show_due_date: f.due_date_mode === "date", due_date_text: f.due_date_text.trim(), default_fee: amount!, invoice_password_pattern: pattern.trim(), payment_term_days: days!, uid: f.uid.trim(), account_holder: f.account_holder.trim(), iban: f.iban.trim(), bic: f.bic.trim() });
       await loadPractice();
       toast("Rechnungseinstellungen gespeichert.");
     } catch (err) {
@@ -77,8 +71,8 @@
   <fieldset><legend>Bankverbindung</legend>
     <Field label="Kontoinhaber:in" id="p-holder"><input id="p-holder" type="text" bind:value={f.account_holder} maxlength="200" autocomplete="off"></Field>
     <div class="inline-fields">
-      <Field label="IBAN" id="p-iban"><input id="p-iban" type="text" bind:value={f.iban} maxlength="40" autocomplete="off" autocapitalize="characters"></Field>
-      <Field label="BIC" id="p-bic"><input id="p-bic" type="text" bind:value={f.bic} maxlength="20" autocomplete="off" autocapitalize="characters"></Field>
+      <Field label="IBAN" id="p-iban"><input id="p-iban" type="text" bind:value={f.iban} maxlength="40" autocomplete="off" autocapitalize="characters" spellcheck="false"></Field>
+      <Field label="BIC" id="p-bic"><input id="p-bic" type="text" bind:value={f.bic} maxlength="20" autocomplete="off" autocapitalize="characters" spellcheck="false"></Field>
     </div>
   </fieldset>
   <fieldset><legend>Schrift und Texte</legend>
@@ -114,19 +108,11 @@
   <fieldset><legend>Passwörter der Rechnungs-PDFs</legend>
     <Field label="Vorlage für Rechnungs-Passwörter" id="c-pw" error={errors.invoice_password_pattern}
       help={["Leer = zufälliges Passwort (am sichersten).", "Sonst z. B. ${initialen}${geburtsjahr} oder ${woerter}.", `Variablen: ${PASSWORD_VARIABLES.map((v) => `\${${v[0]}}`).join(", ")}`, term("Gilt für neue Klient:innen und leer gelassene Passwörter."), "Fehlt ein Wert, wird zufällig erzeugt."]}>
-      <input id="c-pw" type="text" bind:value={pattern} maxlength="100" autocomplete="off" autocapitalize="off"></Field>
+      <input id="c-pw" type="text" bind:value={pattern} maxlength="100" autocomplete="off" autocapitalize="off" spellcheck="false"></Field>
   </fieldset>
   <fieldset><legend>Umsatzsteuer</legend>
-  <Field label="UID-Nummer" id="r-uid" help="Steht auf Rechnungen mit Umsatzsteuer."><input id="r-uid" type="text" bind:value={f.uid} maxlength="20" autocomplete="off"></Field>
+  <Field label="UID-Nummer" id="r-uid" help="Steht auf Rechnungen mit Umsatzsteuer."><input id="r-uid" type="text" bind:value={f.uid} maxlength="20" autocomplete="off" spellcheck="false"></Field>
   <Field label="USt-Hinweis" id="r-vat" error={errors.vat_note} help={RICH}><input id="r-vat" type="text" bind:value={f.vat_note} maxlength="300" autocomplete="off"></Field>
-  </fieldset>
-  <fieldset><legend>Mahnwesen</legend>
-  <div class="inline-fields">
-    <Field label="Mahnfrist (Tage)" id="r-rem-days" error={errors.reminder_term_days} help="Neue Zahlungsfrist ab Mahndatum (1 bis 90 Tage, Standard 14).">
-      <input id="r-rem-days" class="num" type="number" min="1" max="90" step="1" inputmode="numeric" bind:value={f.reminder_term_days}></Field>
-    <Field label="Mahngebühr (€)" id="r-rem-fee" error={errors.reminder_fee} help="Standard-Mahnspesen (pro Mahnung änderbar; 0,00 = keine Gebühr).">
-      <input id="r-rem-fee" class="num" type="text" inputmode="decimal" bind:value={reminderFee} autocomplete="off" onblur={() => { const m = parseMoney(reminderFee || "0"); if (m) reminderFee = formatMoney(m); }}></Field>
-  </div>
   </fieldset>
   <div class="actions"><button class="btn" class:busy disabled={busy}>Speichern</button></div>
 </form>

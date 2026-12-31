@@ -13,6 +13,10 @@ fn default_backup_warn_days() -> u32 {
     7
 }
 
+fn default_reminder_attachment() -> String {
+    "reminder_pdf".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Practice {
@@ -106,10 +110,22 @@ pub(crate) struct Practice {
     pub(crate) per_diem_min_hours: u32,
     /// Number of parts per 24 hours for Austrian per-diem calculation (default 12, range 1..=24).
     pub(crate) per_diem_parts: u32,
-    /// Default payment term in days for reminders (Mahnungen, default 14, range 1..=90).
+    /// Default payment term in days for payment reminders (Zahlungserinnerungen, default 14, range 1..=90).
     pub(crate) reminder_term_days: u32,
     /// Default reminder fee (Mahnspesen, default €0.00).
     pub(crate) reminder_fee: Money,
+    /// What PDF to attach when sending a level-1 payment reminder (Zahlungserinnerung):
+    /// `"reminder_pdf"` (default: the reminder PDF) or `"invoice_pdf"` (re-attach the original invoice PDF).
+    #[serde(default = "default_reminder_attachment")]
+    pub(crate) reminder_attachment: String,
+    /// Editable default PDF letter texts for level 1 (Zahlungserinnerung), level 2 (1. Mahnung), level 3 (2. Mahnung).
+    /// Empty = built-in defaults (`reminder::default_body`).
+    #[serde(default)]
+    pub(crate) reminder_text_1: String,
+    #[serde(default)]
+    pub(crate) reminder_text_2: String,
+    #[serde(default)]
+    pub(crate) reminder_text_3: String,
     /// Optional PNG/JPEG full-page letterhead background (Briefpapier); stored blob ref or null.
     pub(crate) letterhead_file: Value,
     /// Hide the built-in text letterhead/logo when printing on letterhead paper / background.
@@ -193,6 +209,10 @@ impl Default for Practice {
             per_diem_parts: 12,
             reminder_term_days: 14,
             reminder_fee: Money(0),
+            reminder_attachment: default_reminder_attachment(),
+            reminder_text_1: String::new(),
+            reminder_text_2: String::new(),
+            reminder_text_3: String::new(),
             letterhead_file: Value::Null,
             letterhead_hide_head: false,
             letterhead_top_mm: 20,
@@ -401,7 +421,16 @@ pub(crate) fn save(ctx: &Ctx, patch: &Map<String, Value>) -> Result<Value> {
         return invalid("Taggeld-Teile: 1 bis 24.");
     }
     if !(1..=90).contains(&p.reminder_term_days) {
-        return invalid("Mahnfrist: 1 bis 90 Tage.");
+        return invalid("Zahlungsfrist: 1 bis 90 Tage.");
+    }
+    if !matches!(p.reminder_attachment.as_str(), "reminder_pdf" | "invoice_pdf") {
+        return invalid("Anhang bei Zahlungserinnerungen: Zahlungserinnerungs-PDF oder Originalrechnung.");
+    }
+    for text in [&mut p.reminder_text_1, &mut p.reminder_text_2, &mut p.reminder_text_3] {
+        *text = text.replace("\r\n", "\n").trim().to_string();
+        if text.chars().count() > 10_000 {
+            return invalid("Standardtext für Zahlungserinnerungen: höchstens 10000 Zeichen.");
+        }
     }
     if !(5..=100).contains(&p.letterhead_top_mm) {
         return invalid("Briefpapier oberer Rand: 5 bis 100 mm.");

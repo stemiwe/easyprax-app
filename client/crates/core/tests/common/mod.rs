@@ -217,6 +217,22 @@ impl Transport for WiredTransport {
         self.up()?;
         self.inner.meet_key_put(token, req)
     }
+    fn backup_list(&self, token: &str) -> TransportResult<api::BackupListResponse> {
+        self.up()?;
+        self.inner.backup_list(token)
+    }
+    fn backup_put(&self, token: &str, date: &str, data: &[u8]) -> TransportResult<api::BackupPutResponse> {
+        self.up()?;
+        self.inner.backup_put(token, date, data)
+    }
+    fn backup_get(&self, token: &str, date: &str) -> TransportResult<Vec<u8>> {
+        self.up()?;
+        self.inner.backup_get(token, date)
+    }
+    fn backup_delete(&self, token: &str, date: &str) -> TransportResult<api::Empty> {
+        self.up()?;
+        self.inner.backup_delete(token, date)
+    }
 }
 
 pub struct Device {

@@ -1,8 +1,9 @@
 <script lang="ts">
   // Einstellungen -> Export & Sicherung: encrypted `.easyprax` backup (recovery key only) and GDPR ZIP export.
   import { onDestroy } from "svelte";
-  import type { BackupStatus, Commands } from "../../lib/api";
-  import { formatDateTime, today } from "../../lib/format";
+  import type { AutoBackupEntry, BackupStatus, Commands } from "../../lib/api";
+  import { formatDate, formatDateTime, today } from "../../lib/format";
+  import { href } from "../../lib/router.svelte";
   import { inTauri } from "../../lib/env";
   import { app, core, errorCode, errorText, loadPractice, save, toast } from "../../lib/state.svelte";
   import Field from "../../lib/components/Field.svelte";
@@ -11,6 +12,8 @@
 
   const WARN_PRESETS = [0, 1, 7, 14, 30] as const;
   let status = $state<BackupStatus | null>(null);
+  let autoBackups = $state<AutoBackupEntry[]>([]);
+  let cloudAvailable = $state(false);
   let busy = $state("");
   let error = $state("");
   let info = $state("");
@@ -21,7 +24,10 @@
 
   async function loadStatus(): Promise<void> {
     try {
-      status = await core("backup_status", {});
+      const [st, lst] = await Promise.all([core("backup_status", {}), core("backup_list", {})]);
+      status = st;
+      autoBackups = lst.backups ?? [];
+      cloudAvailable = !!lst.cloud_available;
       if (status.warn_days != null) {
         const d = status.warn_days;
         warnPreset = WARN_PRESETS.includes(d as (typeof WARN_PRESETS)[number]) ? String(d) : "custom";
@@ -32,6 +38,39 @@
     }
   }
   void loadStatus();
+
+  async function runAutoBackup(): Promise<void> {
+    if (busy) return;
+    busy = "auto"; error = ""; info = "";
+    try {
+      const res = await core("backup_auto_run", {});
+      const kb = Math.max(1, Math.round(res.size / 1024));
+      const where = res.cloud_uploaded ? "lokal und verschlüsselt in der Sync-Cloud" : "lokal";
+      info = `Automatische Sicherung (${formatDate(res.date)}) erstellt: ${kb} KB, ${where} gespeichert.`;
+      toast("Automatische Sicherung erstellt.");
+      await loadStatus();
+    } catch (e) {
+      error = errorText(e);
+    } finally {
+      busy = "";
+    }
+  }
+
+  async function downloadAutoBackup(entry: AutoBackupEntry): Promise<void> {
+    if (busy) return;
+    busy = `dl-${entry.date}`; error = ""; info = "";
+    try {
+      const filename = `easyPrax-Sicherung-${entry.date}.easyprax`;
+      const args: Commands["backup_download"]["args"] & { path?: string } = { date: entry.date, filename };
+      if (import.meta.env.VITE_CORE_BRIDGE) args.path = `${import.meta.env.VITE_CORE_BRIDGE_EXPORT_DIR ?? "."}/${filename}`;
+      await core("backup_download", args);
+      toast(`Sicherung vom ${formatDate(entry.date)} gespeichert.`);
+    } catch (e) {
+      if (errorCode(e) !== "cancelled") error = errorText(e);
+    } finally {
+      busy = "";
+    }
+  }
 
   async function saveWarnDays(ev: SubmitEvent): Promise<void> {
     ev.preventDefault();
@@ -105,6 +144,51 @@
 </ul>
 {#if error}<p class="msg error" role="alert">{error}</p>{/if}
 {#if info}<p class="msg" role="status">{info}</p>{/if}
+
+<div class="card form">
+  <fieldset>
+    <legend>Automatische Sicherungen (Sync)</legend>
+    {#if status?.sync_active}
+      <Hint><ul>
+        <li>Mit aktivierter Synchronisierung erstellt easyPrax beim ersten Start jedes Tages automatisch eine Ende-zu-Ende-verschlüsselte Sicherung (.easyprax) und lädt sie verschlüsselt in die Sync-Cloud.</li>
+        <li>Aufbewahrung (automatische Bereinigung): <strong>{status.retention ?? "7 täglich · 4 wöchentlich · 12 monatlich"}</strong> (höchstens 23 Stände, deckt ein ganzes Jahr ab).</li>
+        <li>Nur Ihr gedrucktes Wiederherstellungsblatt kann diese Sicherungen öffnen.</li>
+      </ul></Hint>
+      <p>Letzte automatische Sicherung: <strong>{status.last_auto_backup ? formatDateTime(status.last_auto_backup) : "wird beim nächsten Abgleich erstellt"}</strong>
+        {#if status.last_cloud_backup} <span class="tag ok">Cloud: {formatDate(status.last_cloud_backup)}</span>{/if}</p>
+      {#if autoBackups.length}
+        <div class="scroll">
+          <table class="reflow">
+            <thead><tr><th>Datum</th><th class="num">Größe</th><th>Speicherort</th><th class="rowacts">Aktion</th></tr></thead>
+            <tbody>
+              {#each autoBackups as b (b.date)}
+                <tr>
+                  <td data-label="Datum">{formatDate(b.date)}</td>
+                  <td class="num" data-label="Größe">{Math.max(1, Math.round(b.size / 1024))} KB</td>
+                  <td data-label="Speicherort">
+                    {#if b.cloud}<span class="tag ok">Cloud</span>{/if}
+                    {#if b.local}<span class="tag">Lokal</span>{/if}
+                  </td>
+                  <td class="rowacts" data-label="Aktion">
+                    <button type="button" class="btn small secondary" class:busy={busy === `dl-${b.date}`} disabled={!!busy} onclick={() => downloadAutoBackup(b)}>Speichern unter …</button>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {:else if !cloudAvailable}
+        <p class="muted">Noch keine automatische Sicherung vorhanden.</p>
+      {/if}
+      <div class="actions">
+        <button type="button" class="btn secondary" class:busy={busy === "auto"} disabled={!!busy} onclick={runAutoBackup}>Jetzt automatisch sichern</button>
+      </div>
+    {:else}
+      <p class="muted">Tägliche automatische verschlüsselte Cloud-Sicherungen (7 täglich, 4 wöchentlich, 12 monatlich) sind im Sync-Paket enthalten.
+        <a href={href("/einstellungen/geraete")}>Synchronisierung einrichten</a></p>
+    {/if}
+  </fieldset>
+</div>
 
 <div class="card form">
   <fieldset>

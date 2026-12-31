@@ -86,6 +86,10 @@ pub mod paths {
     pub const MEET_KEY: &str = "/v1/meet-key";
     /// Route of `GET /v1/meet-key/{practice_id}`: public key for verifying meet v2 tokens.
     pub const MEET_KEY_GET_ROUTE: &str = "/v1/meet-key/{practice_id}";
+    /// `GET`: list encrypted cloud auto-backups for this practice.
+    pub const BACKUPS: &str = "/v1/backups";
+    /// Route of `PUT` / `GET` / `DELETE /v1/backups/{date}`.
+    pub const BACKUP_ROUTE: &str = "/v1/backups/{date}";
     /// `GET`: liveness.
     pub const HEALTH: &str = "/v1/health";
 
@@ -107,6 +111,11 @@ pub mod paths {
     /// Path to fetch a practice's video-link public key.
     pub fn meet_key(practice_id: crate::PracticeId) -> String {
         format!("{MEET_KEY}/{practice_id}")
+    }
+
+    /// Path of a daily encrypted cloud backup snapshot (`YYYY-MM-DD`).
+    pub fn backup(date: &str) -> String {
+        format!("{BACKUPS}/{date}")
     }
 }
 
@@ -579,6 +588,36 @@ impl HealthResponse {
     pub fn ok() -> Self {
         Self { status: "ok".into(), protocol: crate::PROTOCOL_VERSION }
     }
+}
+
+/// Metadata of one encrypted cloud auto-backup snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupMeta {
+    /// Calendar date `YYYY-MM-DD`.
+    pub date: String,
+    /// Size of the encrypted `.easyprax` file in bytes.
+    pub size: u64,
+    /// Unix timestamp (seconds) when uploaded.
+    pub created_at: u64,
+}
+
+/// `GET /v1/backups`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupListResponse {
+    /// Stored encrypted snapshots for this practice, newest first.
+    pub backups: Vec<BackupMeta>,
+}
+
+/// `PUT /v1/backups/{date}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupPutResponse {
+    /// Calendar date `YYYY-MM-DD` stored.
+    pub date: String,
+    /// Size in bytes stored.
+    pub size: u64,
+    /// Older dates pruned under GFS retention.
+    #[serde(default)]
+    pub pruned: Vec<String>,
 }
 
 #[cfg(test)]

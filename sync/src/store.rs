@@ -112,6 +112,14 @@ CREATE TABLE IF NOT EXISTS meet_keys (
     public_key BLOB NOT NULL,
     updated_at INTEGER NOT NULL
 ) WITHOUT ROWID;
+-- daily encrypted cloud auto-backups (.easyprax, ciphertext only, GFS-pruned; since 0.5.3)
+CREATE TABLE IF NOT EXISTS backups (
+    practice_id BLOB NOT NULL,
+    date TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (practice_id, date)
+) WITHOUT ROWID;
 ";
 
 /// One-time access codes for creating a practice: only their hash, never the text.
@@ -502,11 +510,71 @@ impl BlobStore {
     }
 }
 
+enum BackupStore {
+    /// `<dir>/<practice>/<YYYY-MM-DD>.easyprax`.
+    Dir(PathBuf),
+    /// In memory (tests).
+    Memory(HashMap<(PracticeId, String), Vec<u8>>),
+}
+
+fn backup_file_path(dir: &Path, practice_id: PracticeId, date: &str) -> PathBuf {
+    dir.join(hex(practice_id.as_bytes())).join(format!("{date}.easyprax"))
+}
+
+impl BackupStore {
+    fn write(&mut self, practice_id: PracticeId, date: &str, bytes: Vec<u8>) -> Result<(), ApiError> {
+        match self {
+            BackupStore::Memory(map) => {
+                map.insert((practice_id, date.to_string()), bytes);
+            }
+            BackupStore::Dir(dir) => {
+                let path = backup_file_path(dir, practice_id, date);
+                let parent = path.parent().ok_or_else(|| ApiError::internal("storage error"))?;
+                fs::create_dir_all(parent)?;
+                let tmp = path.with_extension(format!("tmp-{}", hex(&random32()?[..8])));
+                let written = fs::File::create(&tmp).and_then(|mut file| {
+                    file.write_all(&bytes)?;
+                    file.sync_all()
+                });
+                let placed = written.and_then(|()| fs::rename(&tmp, &path)).and_then(|()| sync_dir(parent)).and_then(|()| sync_dir(dir));
+                if let Err(e) = placed {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read(&self, practice_id: PracticeId, date: &str) -> Result<Option<Vec<u8>>, ApiError> {
+        match self {
+            BackupStore::Memory(map) => Ok(map.get(&(practice_id, date.to_string())).cloned()),
+            BackupStore::Dir(dir) => match fs::read(backup_file_path(dir, practice_id, date)) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.into()),
+            },
+        }
+    }
+
+    fn delete(&mut self, practice_id: PracticeId, date: &str) {
+        match self {
+            BackupStore::Memory(map) => {
+                map.remove(&(practice_id, date.to_string()));
+            }
+            BackupStore::Dir(dir) => {
+                let _ = fs::remove_file(backup_file_path(dir, practice_id, date));
+            }
+        }
+    }
+}
+
 pub(crate) struct Store {
     conn: Connection,
     /// Verified registry state per practice, rebuilt from the stored chain when missing.
     registries: HashMap<PracticeId, RegistryState>,
     blobs: BlobStore,
+    backups: BackupStore,
     limits: Limits,
     /// Cached available disk bytes on `data_dir` (refreshed at most every 5 seconds).
     disk_avail_cache: Option<(Instant, u64)>,
@@ -598,11 +666,14 @@ impl Store {
     /// Opens (and creates) the database and blob directory under `data_dir`; `None` keeps
     /// everything in memory.
     pub(crate) fn open(data_dir: Option<&Path>, limits: Limits) -> Result<Self, String> {
-        let (conn, blobs) = match data_dir {
+        let (conn, blobs, backups) = match data_dir {
             Some(dir) => {
                 let blob_dir = dir.join("blobs");
                 fs::create_dir_all(&blob_dir).map_err(|e| format!("cannot create {}: {e}", blob_dir.display()))?;
                 sweep_blob_temps(&blob_dir);
+                let backup_dir = dir.join("backups");
+                fs::create_dir_all(&backup_dir).map_err(|e| format!("cannot create {}: {e}", backup_dir.display()))?;
+                sweep_blob_temps(&backup_dir);
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -615,16 +686,20 @@ impl Store {
                 conn.pragma_update(None, "synchronous", "FULL").map_err(|e| e.to_string())?;
                 // The admin commands (`new-code`) may hold the write lock for a moment.
                 conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
-                (conn, BlobStore::Dir(blob_dir))
+                (conn, BlobStore::Dir(blob_dir), BackupStore::Dir(backup_dir))
             }
-            None => (Connection::open_in_memory().map_err(|e| e.to_string())?, BlobStore::Memory(HashMap::new())),
+            None => (
+                Connection::open_in_memory().map_err(|e| e.to_string())?,
+                BlobStore::Memory(HashMap::new()),
+                BackupStore::Memory(HashMap::new()),
+            ),
         };
         // Nonces live two minutes and need not survive a restart (nor an older table layout).
         conn.execute_batch("DROP TABLE IF EXISTS challenges").map_err(|e| e.to_string())?;
         conn.execute_batch(SCHEMA).map_err(|e| format!("cannot create the schema: {e}"))?;
         conn.execute_batch(ACCESS_CODES_SCHEMA).map_err(|e| format!("cannot create the schema: {e}"))?;
         migrate_schema(&conn)?;
-        Ok(Self { conn, registries: HashMap::new(), blobs, limits, disk_avail_cache: None })
+        Ok(Self { conn, registries: HashMap::new(), blobs, backups, limits, disk_avail_cache: None })
     }
 
     /// Queries available disk space on the blob directory (cached for 5 seconds, zero unsafe).
@@ -1618,6 +1693,96 @@ impl Store {
         }
         // A row without its file is answered like an unknown blob: uploading it again heals it.
         self.blobs.read(practice_id, id)?.ok_or_else(|| not_found("no such blob"))
+    }
+
+    // ---- cloud auto-backups ------------------------------------------------------------------
+
+    pub(crate) fn backup_list(&mut self, auth: &Auth) -> Result<BackupListResponse, ApiError> {
+        auth.device()?;
+        let practice_id = auth.practice_id;
+        let mut stmt = self.conn.prepare(
+            "SELECT date, size, created_at FROM backups WHERE practice_id = ?1 ORDER BY date DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![practice_id.as_bytes()], |r| {
+                Ok(BackupMeta { date: r.get(0)?, size: r.get::<_, i64>(1)? as u64, created_at: r.get::<_, i64>(2)? as u64 })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(BackupListResponse { backups: rows })
+    }
+
+    pub(crate) fn backup_put(&mut self, auth: &Auth, date: String, bytes: Vec<u8>, now: u64) -> Result<BackupPutResponse, ApiError> {
+        auth.device()?;
+        let practice_id = auth.practice_id;
+        self.check_not_suspended(practice_id)?;
+        if !easyprax_proto::backup::is_valid_backup_date(&date) {
+            return Err(ApiError::bad("invalid backup date (expected YYYY-MM-DD)"));
+        }
+        if bytes.len() > easyprax_proto::backup::MAX_AUTO_BACKUP_BYTES {
+            return Err(too_large("the backup file is too large"));
+        }
+        if !bytes.starts_with(b"EPRXBK\x00\x01") {
+            return Err(ApiError::bad("not an encrypted easyPrax backup file"));
+        }
+        let size = bytes.len() as u64;
+        let max_total = self.limits.max_total_bytes;
+        let min_free = self.limits.min_free_bytes;
+        let avail = if min_free > 0 { self.available_disk_bytes() } else { None };
+        let tx = Self::tx(&mut self.conn)?;
+        check_global_tx(&tx, max_total, min_free, avail, size)?;
+        self.backups.write(practice_id, &date, bytes)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO backups (practice_id, date, size, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![practice_id.as_bytes(), &date, db_int(size), db_int(now)],
+        )?;
+        let all_dates: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT date FROM backups WHERE practice_id = ?1 ORDER BY date")?;
+            let rows = stmt.query_map(params![practice_id.as_bytes()], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let pruned = easyprax_proto::backup::prune_backup_dates(&all_dates);
+        for old_date in &pruned {
+            tx.execute(
+                "DELETE FROM backups WHERE practice_id = ?1 AND date = ?2",
+                params![practice_id.as_bytes(), old_date],
+            )?;
+            self.backups.delete(practice_id, old_date);
+        }
+        tx.commit()?;
+        self.note_disk_written(size);
+        Ok(BackupPutResponse { date, size, pruned })
+    }
+
+    pub(crate) fn backup_get(&mut self, auth: &Auth, date: &str) -> Result<Vec<u8>, ApiError> {
+        auth.device()?;
+        if !easyprax_proto::backup::is_valid_backup_date(date) {
+            return Err(ApiError::bad("invalid backup date"));
+        }
+        let practice_id = auth.practice_id;
+        let known: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM backups WHERE practice_id = ?1 AND date = ?2)",
+            params![practice_id.as_bytes(), date],
+            |r| r.get(0),
+        )?;
+        if !known {
+            return Err(not_found("no such backup"));
+        }
+        self.backups.read(practice_id, date)?.ok_or_else(|| not_found("no such backup"))
+    }
+
+    pub(crate) fn backup_delete(&mut self, auth: &Auth, date: &str) -> Result<Empty, ApiError> {
+        auth.device()?;
+        if !easyprax_proto::backup::is_valid_backup_date(date) {
+            return Err(ApiError::bad("invalid backup date"));
+        }
+        let practice_id = auth.practice_id;
+        self.check_not_suspended(practice_id)?;
+        self.conn.execute(
+            "DELETE FROM backups WHERE practice_id = ?1 AND date = ?2",
+            params![practice_id.as_bytes(), date],
+        )?;
+        self.backups.delete(practice_id, date);
+        Ok(Empty {})
     }
 
     // ---- housekeeping ------------------------------------------------------------------------
