@@ -134,11 +134,13 @@ fn vat_invoices_storno_and_letterhead_pdf() {
     // Mark original paid so Storno affects Zufluss-Abfluss!
     d.call("invoice_set_paid", json!({"id": iid, "paid_on": "2026-03-15"}));
 
-    // Cancel the invoice -> creates finalized Storno with negative amount and next consecutive number.
+    // Cancel the invoice -> creates finalized Storno with negative amount and next number in the Storno's year.
     let storno = d.call("invoice_cancel", json!({"id": iid, "reason": "Irrtümlich verrechnet"}));
     let storno_id = storno["id"].as_str().unwrap().to_string();
     let storno_num = storno["number"].as_i64().unwrap();
-    assert_eq!(storno_num, orig_num + 1);
+    let storno_year: i64 = storno["date"].as_str().unwrap()[..4].parse().unwrap();
+    let expected_storno_num = if storno_year == orig_num / 1000 { orig_num + 1 } else { storno_year * 1000 + 1 };
+    assert_eq!(storno_num, expected_storno_num);
     assert_eq!(storno["amount"], "-110.00");
     assert_eq!(storno["net"], "-100.00");
     assert_eq!(storno["vat"], "-10.00");

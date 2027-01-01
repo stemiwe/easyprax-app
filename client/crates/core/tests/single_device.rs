@@ -275,8 +275,8 @@ fn the_whole_ui_story_through_dispatch() {
     // Settings changed afterwards do not touch the stored PDF.
     d.save("practice", None, json!({"letterhead": "Ganz anderer Briefkopf"}));
     assert_eq!(d.call("invoice_pdf", json!({"id": invoice_id}))["pdf"], stored["pdf"]);
-    // The next draft gets the next number.
-    let second = d.save("invoice", None, json!({"client_id": other_id, "kind": "A"}));
+    // The next draft in the same year gets the next number.
+    let second = d.save("invoice", None, json!({"client_id": other_id, "kind": "A", "date": format!("{year}-11-21")}));
     assert_eq!((second["provisional_number"].as_i64(), second["amount"].as_str(), second["payment_method"].as_str(), second["due_on"].clone()), (Some(year * 1000 + 2), Some("110.00"), Some("B"), Value::Null));
     let drafts = d.call("list", json!({"type": "invoice", "filter": "draft"}));
     assert_eq!(drafts.as_array().unwrap().len(), 1);

@@ -7,15 +7,21 @@ export const PRESETS: [string, string][] = [
 ];
 const KEY = "easyprax.look";
 
-export type Look = { color: string; dark: boolean; help: boolean; spellcheck: boolean };
+export type Look = { color: string; dark: boolean; help: boolean; spellcheck: boolean; autocorrect: boolean };
 
 export function loadLook(): Look {
   try {
     const v = JSON.parse(localStorage.getItem(KEY) ?? "{}");
     const color = typeof v.color === "string" && /^#[0-9a-f]{6}$/i.test(v.color) ? v.color.toLowerCase() : DEFAULT_COLOR;
-    return { color, dark: v.dark === true, help: v.help !== false, spellcheck: v.spellcheck !== false };
+    return {
+      color,
+      dark: v.dark === true,
+      help: v.help !== false,
+      spellcheck: v.spellcheck !== false,
+      autocorrect: v.autocorrect !== false,
+    };
   } catch {
-    return { color: DEFAULT_COLOR, dark: false, help: true, spellcheck: true };
+    return { color: DEFAULT_COLOR, dark: false, help: true, spellcheck: true, autocorrect: true };
   }
 }
 

@@ -13,6 +13,7 @@
   import Main from "./routes/Main.svelte";
   import Terms from "./routes/Terms.svelte";
   import { acceptedAt } from "./lib/terms";
+  import { installTextareaAutocorrect } from "./lib/autocorrect";
 
   const stage = $derived(app.state?.stage);
   // Nutzungsbedingungen first, on every device, before setup, unlock or anything else (lib/terms.ts).
@@ -44,7 +45,9 @@
     const events = ["pointerdown", "keydown", "wheel", "touchstart"] as const;
     events.forEach((e) => window.addEventListener(e, activity, { passive: true }));
     window.addEventListener("focus", poll);
+    const stopAutocorrect = installTextareaAutocorrect();
     return () => {
+      stopAutocorrect();
       clearInterval(timer);
       clearInterval(daily);
       events.forEach((e) => window.removeEventListener(e, activity));

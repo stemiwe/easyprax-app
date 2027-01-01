@@ -253,6 +253,7 @@ pub(crate) fn dispatch(core: &Core, cmd: &str, a: Value) -> Result<Value> {
         "smtp_test" => core.smtp_test(&args::<To>(a)?.to),
         "smtp_detect" => core.smtp_detect(&args::<EmailArg>(a)?.email),
         "spellcheck_check" => core.spellcheck_check(&args(a)?),
+        "spellcheck_autocorrect" => core.spellcheck_autocorrect(&args(a)?),
 
         // ---- finance ----
         "finance_summary" => core.finance_summary(&args(a)?),

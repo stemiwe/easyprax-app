@@ -14,11 +14,13 @@
   // Editor with basic formatting (fett, kursiv, unterstrichen; `lists`: also bullet and numbered lists) for letterhead, registration note and session notes. Stores the small
   // markup of `richtext.ts`; Enter makes a new line, pasted text comes in without formatting.
   import { onDestroy, onMount, type Snippet } from "svelte";
+  import { autocorrectWord, extractWordBefore, isTriggerChar } from "../autocorrect";
   import { fromNode, toHtml } from "../richtext";
   import { core } from "../state.svelte";
   import { loadLook, type Look } from "../theme";
 
   type SpellErr = { word: string; start: number; end: number; suggestions: string[] };
+  type RtUndo = { node: Text; start: number; original: string; replacement: string; trigger: string };
 
   // `full`: a button makes the field fill the window (Esc or the button closes it); `toolbar`: extra controls in the bar
   // (the dictation button), which stay reachable in full screen.
@@ -27,10 +29,13 @@
   let el: HTMLDivElement | undefined = $state();
   let active = $state({ b: false, i: false, u: false, ul: false, ol: false });
   let spellEnabled = $state(loadLook().spellcheck);
+  let autocorrectEnabled = $state(loadLook().autocorrect);
   let spellErrors = $state<SpellErr[]>([]);
   let activeErr = $state<SpellErr | null>(null);
   let spellTimer: ReturnType<typeof setTimeout> | null = null;
   let spellSeq = 0;
+  let lastAutoUndo: RtUndo | null = null;
+  let autoApplying = false;
 
   function collectTextNodes(root: Node): { node: Text; start: number; end: number }[] {
     const out: { node: Text; start: number; end: number }[] = [];
@@ -139,8 +144,59 @@
     const detail = (ev as CustomEvent<Look>).detail;
     if (detail) {
       spellEnabled = detail.spellcheck;
+      autocorrectEnabled = detail.autocorrect;
       scheduleSpellcheck();
     }
+  }
+
+  function tryRichTextAutocorrect(ev: Event): void {
+    if (autoApplying || !autocorrectEnabled || !el) return;
+    const ie = ev as InputEvent;
+    if (ie.isComposing) return;
+    if (ie.inputType && ie.inputType !== "insertText") return;
+    const sel = getSelection();
+    if (!sel || !sel.isCollapsed || !sel.anchorNode || sel.anchorNode.nodeType !== Node.TEXT_NODE) return;
+    const node = sel.anchorNode as Text;
+    if (!el.contains(node)) return;
+    const pos = sel.anchorOffset;
+    if (pos < 3) return;
+    const data = node.data;
+    const trigger = data[pos - 1];
+    if (!isTriggerChar(trigger)) return;
+    const hit = extractWordBefore(data, pos - 1);
+    if (!hit) return;
+
+    void autocorrectWord(hit.word).then((replacement) => {
+      if (!replacement || replacement === hit.word || !el || !el.contains(node)) return;
+      const curSel = getSelection();
+      if (!curSel || !curSel.isCollapsed || curSel.anchorNode !== node || curSel.anchorOffset !== pos) return;
+      if (node.data.slice(hit.start, hit.end + 1) !== hit.word + trigger) return;
+      autoApplying = true;
+      try {
+        const r = document.createRange();
+        r.setStart(node, hit.start);
+        r.setEnd(node, hit.end);
+        curSel.removeAllRanges();
+        curSel.addRange(r);
+        document.execCommand("insertText", false, replacement);
+        // Place caret back right after the trigger character.
+        const caretPos = hit.start + replacement.length + trigger.length;
+        const targetNode = curSel.anchorNode?.nodeType === Node.TEXT_NODE ? (curSel.anchorNode as Text) : node;
+        if (el.contains(targetNode) && caretPos <= targetNode.data.length) {
+          const after = document.createRange();
+          after.setStart(targetNode, caretPos);
+          after.collapse(true);
+          curSel.removeAllRanges();
+          curSel.addRange(after);
+          lastAutoUndo = { node: targetNode, start: hit.start, original: hit.word, replacement, trigger };
+        }
+        value = fromNode(el);
+        refresh();
+        scheduleSpellcheck();
+      } finally {
+        autoApplying = false;
+      }
+    });
   }
 
   onMount(() => {
@@ -171,6 +227,11 @@
     if (big && e.key === "Escape") { e.preventDefault(); big = false; }
   }
 
+  function onEditorInput(ev: Event): void {
+    if (!autoApplying) lastAutoUndo = null;
+    sync();
+    tryRichTextAutocorrect(ev);
+  }
   function sync(): void {
     if (el) value = fromNode(el);
     refresh();
@@ -200,6 +261,32 @@
     return !!e?.closest("li") && !!el?.contains(e);
   }
   function keydown(e: KeyboardEvent): void {
+    if (e.key === "Backspace" && !e.ctrlKey && !e.metaKey && !e.altKey && lastAutoUndo && el) {
+      const u = lastAutoUndo;
+      const sel = getSelection();
+      const expectedEnd = u.start + u.replacement.length + u.trigger.length;
+      if (sel && sel.isCollapsed && sel.anchorNode === u.node && sel.anchorOffset === expectedEnd
+          && u.node.data.slice(u.start, expectedEnd) === u.replacement + u.trigger) {
+        e.preventDefault();
+        lastAutoUndo = null;
+        autoApplying = true;
+        try {
+          const r = document.createRange();
+          r.setStart(u.node, u.start);
+          r.setEnd(u.node, expectedEnd);
+          sel.removeAllRanges();
+          sel.addRange(r);
+          document.execCommand("insertText", false, u.original + u.trigger);
+          sync();
+        } finally {
+          autoApplying = false;
+        }
+        return;
+      }
+      lastAutoUndo = null;
+    } else if (e.key !== "Shift") {
+      lastAutoUndo = null;
+    }
     if (e.key === "Enter" && lists && inList()) return;
     if (e.key === "Enter") { e.preventDefault(); document.execCommand("insertLineBreak"); sync(); }
   }
@@ -236,5 +323,5 @@
     </div>
   {/if}
   <div bind:this={el} {id} class="rt-area" contenteditable="true" spellcheck={spellEnabled} lang="de-AT" role="textbox" aria-multiline="true" aria-label={label} tabindex="0"
-    style:min-height="{rows * 1.6 + 1}em" oninput={sync} onkeydown={keydown} onpaste={paste} onkeyup={refresh} onmouseup={refresh} onfocus={refresh}></div>
+    style:min-height="{rows * 1.6 + 1}em" oninput={onEditorInput} onkeydown={keydown} onpaste={paste} onkeyup={refresh} onmouseup={refresh} onfocus={refresh}></div>
 </div>

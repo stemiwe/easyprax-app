@@ -1103,6 +1103,7 @@ export interface Commands {
   smtp_test: { args: { to: string }; result: {} };
   smtp_detect: { args: { email: string }; result: SmtpDetection };
   spellcheck_check: { args: { text: string }; result: { errors: { word: string; start: number; end: number; suggestions: string[] }[] } };
+  spellcheck_autocorrect: { args: { word: string }; result: { replacement: string | null } };
 
   // finance
   finance_summary: { args: { year?: number }; result: FinanceSummary };

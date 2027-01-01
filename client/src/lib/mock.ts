@@ -4031,6 +4031,26 @@ export async function mockCall(cmd: string, args: unknown): Promise<unknown> {
       if (hit) return { found: true, host: hit.host, port: hit.port, security: hit.security, user: email, provider: hit.provider, source: "known", hint: hit.hint ?? "" };
       return { found: false, host: "", port: 587, security: "starttls", user: email, provider: "", source: "none", hint: "Keine automatischen Einstellungen gefunden – bitte die SMTP-Daten Ihres Mailanbieters eintragen." };
     }
+    case "spellcheck_check":
+      return { errors: [] };
+    case "spellcheck_autocorrect": {
+      const w = String(a.word ?? "").trim();
+      const COMMON: Record<string, string> = {
+        udn: "und", nciht: "nicht", ihc: "ich", dne: "den", sidn: "sind", wrid: "wird", scih: "sich", acuh: "auch",
+        eien: "eine", eienr: "einer", eienm: "einem", eienn: "einen", kien: "kein", kiene: "keine",
+        therpaie: "Therapie", psychotherpaie: "Psychotherapie", psychoterapie: "Psychotherapie",
+        sitzugn: "Sitzung", rechnugn: "Rechnung", behandlugn: "Behandlung",
+      };
+      const hit = COMMON[w.toLowerCase()];
+      if (hit) {
+        const rep = /^[A-ZÄÖÜ]/.test(hit) ? hit : (/^[A-ZÄÖÜ]/.test(w) ? hit[0].toUpperCase() + hit.slice(1) : hit);
+        return { replacement: rep !== w ? rep : null };
+      }
+      if (/^[A-ZÄÖÜ]{2}[a-zäöüß]+$/.test(w)) {
+        return { replacement: w[0] + w[1].toLowerCase() + w.slice(2) };
+      }
+      return { replacement: null };
+    }
     case "smtp_test": {
       smtpReady();
       const to = String(a.to ?? "");

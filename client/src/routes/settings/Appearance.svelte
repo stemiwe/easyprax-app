@@ -12,7 +12,7 @@
 </script>
 
 <Hint><ul>
-  <li>Farbe, Darkmode, Hilfetexte und Rechtschreibprüfung gelten nur für dieses Gerät und werden nicht synchronisiert.</li>
+  <li>Farbe, Darkmode, Hilfetexte, Rechtschreibprüfung und Autokorrektur gelten nur für dieses Gerät und werden nicht synchronisiert.</li>
   <li>Die Zeilen pro Seite gelten für die ganze Praxis und alle Geräte.</li>
 </ul></Hint>
 <div class="card form">
@@ -35,6 +35,8 @@
       <small class="fhelp">Die Kästen mit dem „?“ und die kleinen Hinweise unter den Feldern.</small></div>
     <div class="field check"><label><input type="checkbox" checked={look.spellcheck} onchange={(e) => change({ spellcheck: e.currentTarget.checked })}> Rechtschreibprüfung (Deutsch)</label>
       <small class="fhelp">Markiert Tippfehler in Textfeldern direkt auf diesem Gerät (Standard: ein).</small></div>
+    <div class="field check"><label><input type="checkbox" checked={look.autocorrect} onchange={(e) => change({ autocorrect: e.currentTarget.checked })}> Automatische Korrektur (Deutsch)</label>
+      <small class="fhelp">Korrigiert eindeutige Tippfehler und doppelte Großbuchstaben beim Tippen (z. B. „udn“ → „und“, „THerapie“ → „Therapie“; Rücktaste macht die Korrektur rückgängig).</small></div>
   </fieldset>
 </div>
 <PageSize />

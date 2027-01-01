@@ -99,6 +99,11 @@ fn spellcheck_check_command_works_offline() {
     assert_eq!(errs.len(), 1);
     assert_eq!(errs[0]["word"], "erfogreich");
     assert!(errs[0]["suggestions"].as_array().unwrap().iter().any(|s| s == "erfolgreich"));
+
+    assert_eq!(d.call("spellcheck_autocorrect", json!({"word": "udn"}))["replacement"], "und");
+    assert_eq!(d.call("spellcheck_autocorrect", json!({"word": "THerapie"}))["replacement"], "Therapie");
+    assert_eq!(d.call("spellcheck_autocorrect", json!({"word": "Psychoterapie"}))["replacement"], "Psychotherapie");
+    assert!(d.call("spellcheck_autocorrect", json!({"word": "Psychotherapie"}))["replacement"].is_null());
 }
 
 #[test]

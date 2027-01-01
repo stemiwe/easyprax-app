@@ -32,6 +32,12 @@ pub(crate) struct SpellcheckArgs {
     pub(crate) text: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct AutocorrectArgs {
+    #[serde(default)]
+    pub(crate) word: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SpellError {
     pub word: String,
@@ -456,7 +462,11 @@ impl Dictionary {
 fn is_titlecase(w: &str) -> bool {
     let mut chars = w.chars();
     let Some(first) = chars.next() else { return false };
-    first.is_uppercase() && chars.any(char::is_lowercase)
+    if !first.is_uppercase() {
+        return false;
+    }
+    let rest: Vec<char> = chars.collect();
+    !rest.is_empty() && rest.iter().all(|c| !c.is_uppercase())
 }
 
 fn capitalize_first(w: &str) -> String {
@@ -640,10 +650,302 @@ pub fn check_text(text: &str) -> Vec<SpellError> {
     errors
 }
 
+/// High-frequency German & psychotherapy typos mapped to their unambiguous correction.
+/// Values starting with uppercase are German nouns (capitalized even when typed lowercase);
+/// lowercase values adopt the input's initial capitalization (e.g. `"Udn"` -> `"Und"`).
+const COMMON_TYPOS: &[(&str, &str)] = &[
+    ("udn", "und"),
+    ("undn", "und"),
+    ("nciht", "nicht"),
+    ("nhict", "nicht"),
+    ("niht", "nicht"),
+    ("nihct", "nicht"),
+    ("ihc", "ich"),
+    ("ichh", "ich"),
+    ("dne", "den"),
+    ("sidn", "sind"),
+    ("snid", "sind"),
+    ("wrid", "wird"),
+    ("wurd", "wurde"),
+    ("scih", "sich"),
+    ("sihc", "sich"),
+    ("acuh", "auch"),
+    ("auhc", "auch"),
+    ("eien", "eine"),
+    ("eienr", "einer"),
+    ("eienm", "einem"),
+    ("eienn", "einen"),
+    ("eiene", "eine"),
+    ("kien", "kein"),
+    ("kiene", "keine"),
+    ("kienem", "keinem"),
+    ("kienen", "keinen"),
+    ("kiener", "keiner"),
+    ("abern", "aber"),
+    ("odre", "oder"),
+    ("wiel", "weil"),
+    ("dsas", "dass"),
+    ("dases", "dass"),
+    ("sondren", "sondern"),
+    ("imemr", "immer"),
+    ("wiedre", "wieder"),
+    ("weider", "wieder"),
+    ("shcon", "schon"),
+    ("nohc", "noch"),
+    ("nru", "nur"),
+    ("vieleicht", "vielleicht"),
+    ("vieleciht", "vielleicht"),
+    ("vielleciht", "vielleicht"),
+    ("eigentlcih", "eigentlich"),
+    ("natürlcih", "natürlich"),
+    ("möglcih", "möglich"),
+    ("wirklcih", "wirklich"),
+    ("deutlcih", "deutlich"),
+    ("täglcih", "täglich"),
+    ("wöchentlcih", "wöchentlich"),
+    ("monatlcih", "monatlich"),
+    ("jährlcih", "jährlich"),
+    ("persönlcih", "persönlich"),
+    ("ärztlcih", "ärztlich"),
+    ("standardmässig", "standardmäßig"),
+    ("regelmässig", "regelmäßig"),
+    ("verhältnismässig", "verhältnismäßig"),
+    ("therpaie", "Therapie"),
+    ("therapiee", "Therapie"),
+    ("psychotherpaie", "Psychotherapie"),
+    ("psychoterapie", "Psychotherapie"),
+    ("psychotherpie", "Psychotherapie"),
+    ("klinet", "Klient"),
+    ("klinetin", "Klientin"),
+    ("klineten", "Klienten"),
+    ("sitzugn", "Sitzung"),
+    ("sitzugnen", "Sitzungen"),
+    ("rechugn", "Rechnung"),
+    ("rechnugn", "Rechnung"),
+    ("rechngun", "Rechnung"),
+    ("honroar", "Honorar"),
+    ("terimn", "Termin"),
+    ("terimne", "Termine"),
+    ("gesrpäch", "Gespräch"),
+    ("erstgesrpäch", "Erstgespräch"),
+    ("diagnsoe", "Diagnose"),
+    ("symptmoe", "Symptome"),
+    ("behnaldung", "Behandlung"),
+    ("behandlugn", "Behandlung"),
+    ("verhaletn", "Verhalten"),
+    ("beziehugn", "Beziehung"),
+    ("entscheidugn", "Entscheidung"),
+    ("erfahrug", "Erfahrung"),
+    ("erfahrugn", "Erfahrung"),
+    ("empfindugn", "Empfindung"),
+    ("belastugn", "Belastung"),
+    ("stabilisierugn", "Stabilisierung"),
+    ("stabiliseirung", "Stabilisierung"),
+    ("ressourcn", "Ressourcen"),
+    ("krankeknasse", "Krankenkasse"),
+    ("überweisugn", "Überweisung"),
+    ("bestätigugn", "Bestätigung"),
+    ("zahlungserinerung", "Zahlungserinnerung"),
+    ("mahnugn", "Mahnung"),
+    ("supervisoin", "Supervision"),
+    ("ausbildugn", "Ausbildung"),
+    ("vereinbarugn", "Vereinbarung"),
+    ("verändergun", "Veränderung"),
+    ("veränderugn", "Veränderung"),
+    ("schwierigekit", "Schwierigkeit"),
+    ("möglcihkeit", "Möglichkeit"),
+    ("wahrnehmugn", "Wahrnehmung"),
+    ("schlafstörugn", "Schlafstörung"),
+    ("angststörugn", "Angststörung"),
+    ("depressoin", "Depression"),
+    ("suizidaltiät", "Suizidalität"),
+    ("medikatoin", "Medikation"),
+    ("anamnse", "Anamnese"),
+    ("interventoin", "Intervention"),
+    ("psychosomatishc", "psychosomatisch"),
+];
+
+/// Conservative offline German (`de_AT`) autocorrection for a single word just finished by space/punctuation.
+/// Returns `Some(replacement)` only when confident and unambiguous; never modifies valid words, acronyms,
+/// codes, gender forms, or short capitalized proper nouns.
+pub fn autocorrect_word(word: &str) -> Option<String> {
+    let chars: Vec<char> = word.chars().collect();
+    if chars.len() < 2 || chars.len() > 40 {
+        return None;
+    }
+    if !chars.iter().all(|c| c.is_alphabetic()) {
+        return None;
+    }
+    // Never touch ALL-CAPS acronyms (e.g. ÖGK, SVNR, AMDP, PTBS, PDF).
+    if chars.iter().all(|c| c.is_uppercase()) {
+        return None;
+    }
+
+    let d = dict();
+
+    // 1. Double-leading-caps fix: "THerapie" -> "Therapie", "DIe" -> "Die" (skip if exact dictionary stem).
+    if chars.len() >= 3
+        && chars[0].is_uppercase()
+        && chars[1].is_uppercase()
+        && chars[2..].iter().all(|c| c.is_lowercase())
+        && !d.stems.contains_key(word)
+    {
+        let mut cand = String::with_capacity(word.len());
+        cand.push(chars[0]);
+        for c in chars[1].to_lowercase() {
+            cand.push(c);
+        }
+        for &c in &chars[2..] {
+            cand.push(c);
+        }
+        if d.is_correct(&cand) {
+            return Some(cand);
+        }
+    }
+
+    if d.is_correct(word) {
+        return None;
+    }
+
+    // 2. Curated high-frequency German & psychotherapy typos.
+    let lo = word.to_lowercase();
+    if let Some(&(_, fixed)) = COMMON_TYPOS.iter().find(|&&(bad, _)| bad == lo) {
+        let result = if fixed.chars().next().is_some_and(char::is_uppercase) {
+            fixed.to_string()
+        } else if chars[0].is_uppercase() {
+            capitalize_first(fixed)
+        } else {
+            fixed.to_string()
+        };
+        if result != word {
+            return Some(result);
+        }
+    }
+
+    let starts_upper = chars[0].is_uppercase();
+    let rest_lower = chars[1..].iter().all(|c| c.is_lowercase());
+    if !rest_lower {
+        return None;
+    }
+
+    // 3. Unambiguous adjacent transposition (words >= 4 chars): near-zero false-positive rate.
+    if chars.len() >= 4 {
+        let mut unique: Option<String> = None;
+        let mut ambiguous = false;
+        for i in 0..(chars.len() - 1) {
+            let mut v = chars.clone();
+            if i == 0 && starts_upper {
+                // Keep initial cap when swapping first two letters (e.g. "Erf..." / "SIt...").
+                let a = v[0].to_lowercase().next().unwrap_or(v[0]);
+                let b = v[1].to_uppercase().next().unwrap_or(v[1]);
+                v[0] = b;
+                v[1] = a;
+            } else {
+                v.swap(i, i + 1);
+            }
+            let cand: String = v.into_iter().collect();
+            if cand != word && d.matches_simple(&cand) {
+                match &unique {
+                    None => unique = Some(cand),
+                    Some(prev) if prev == &cand => {}
+                    Some(_) => {
+                        ambiguous = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !ambiguous {
+            if let Some(found) = unique {
+                return Some(found);
+            }
+        }
+    }
+
+    // 4. Unambiguous single edit-distance-1 fix (lowercase >= 5 chars, or capitalized >= 7 chars to protect short names).
+    let allow_edit1 = (!starts_upper && chars.len() >= 5) || (starts_upper && chars.len() >= 7);
+    if !allow_edit1 || chars.len() > 28 {
+        return None;
+    }
+
+    const ALPHABET: &[char] = &[
+        'e', 'n', 'i', 's', 'r', 'a', 't', 'd', 'h', 'u', 'l', 'c', 'g', 'm', 'o', 'b', 'w', 'f', 'k', 'z', 'p', 'v', 'ä', 'ö', 'ü', 'ß',
+        'j', 'y', 'x', 'q',
+    ];
+    let mut unique: Option<String> = None;
+    let mut check = |cand: String| -> bool {
+        if cand == word || !d.matches_simple(&cand) {
+            return true;
+        }
+        match &unique {
+            None => {
+                unique = Some(cand);
+                true
+            }
+            Some(prev) if prev == &cand => true,
+            Some(_) => {
+                unique = None;
+                false // ambiguous: stop immediately
+            }
+        }
+    };
+
+    // Deletions
+    for i in 0..chars.len() {
+        let mut v = Vec::with_capacity(chars.len() - 1);
+        v.extend_from_slice(&chars[..i]);
+        v.extend_from_slice(&chars[i + 1..]);
+        if i == 0 && starts_upper && !v.is_empty() {
+            v[0] = v[0].to_uppercase().next().unwrap_or(v[0]);
+        }
+        if !check(v.into_iter().collect()) {
+            return None;
+        }
+    }
+    // Substitutions
+    for i in 0..chars.len() {
+        let orig = chars[i];
+        for &ch in ALPHABET {
+            let c = if i == 0 && starts_upper { ch.to_uppercase().next().unwrap_or(ch) } else { ch };
+            if c == orig {
+                continue;
+            }
+            let mut v = chars.clone();
+            v[i] = c;
+            if !check(v.into_iter().collect()) {
+                return None;
+            }
+        }
+    }
+    // Insertions
+    for i in 0..=chars.len() {
+        for &ch in ALPHABET {
+            let mut v = Vec::with_capacity(chars.len() + 1);
+            v.extend_from_slice(&chars[..i]);
+            let c = if i == 0 && starts_upper { ch.to_uppercase().next().unwrap_or(ch) } else { ch };
+            v.push(c);
+            if i == 0 && starts_upper && !chars.is_empty() {
+                v.push(chars[0].to_lowercase().next().unwrap_or(chars[0]));
+                v.extend_from_slice(&chars[1..]);
+            } else {
+                v.extend_from_slice(&chars[i..]);
+            }
+            if !check(v.into_iter().collect()) {
+                return None;
+            }
+        }
+    }
+    unique
+}
+
 impl crate::Core {
     pub(crate) fn spellcheck_check(&self, args: &SpellcheckArgs) -> crate::error::Result<Value> {
         let errors = check_text(&args.text);
         Ok(json!({ "errors": errors }))
+    }
+
+    pub(crate) fn spellcheck_autocorrect(&self, args: &AutocorrectArgs) -> crate::error::Result<Value> {
+        Ok(json!({ "replacement": autocorrect_word(args.word.trim()) }))
     }
 }
 
@@ -664,6 +966,25 @@ mod tests {
         assert_eq!(errs.len(), 1, "errors: {errs:?}");
         assert_eq!(errs[0].word, "erfogreich");
         assert!(errs[0].suggestions.iter().any(|s| s == "erfolgreich"), "suggestions: {:?}", errs[0].suggestions);
+    }
+
+    #[test]
+    fn autocorrects_safe_typos_and_double_caps_without_touching_valid_or_names() {
+        assert_eq!(autocorrect_word("udn").as_deref(), Some("und"));
+        assert_eq!(autocorrect_word("Udn").as_deref(), Some("Und"));
+        assert_eq!(autocorrect_word("nciht").as_deref(), Some("nicht"));
+        assert_eq!(autocorrect_word("THerapie").as_deref(), Some("Therapie"));
+        assert_eq!(autocorrect_word("DIe").as_deref(), Some("Die"));
+        assert_eq!(autocorrect_word("Sitzugn").as_deref(), Some("Sitzung"));
+        assert_eq!(autocorrect_word("erfogreich").as_deref(), Some("erfolgreich"));
+        assert_eq!(autocorrect_word("Psychoterapie").as_deref(), Some("Psychotherapie"));
+        // Valid words, acronyms, codes, short names must stay untouched.
+        assert_eq!(autocorrect_word("Jänner"), None);
+        assert_eq!(autocorrect_word("Psychotherapie"), None);
+        assert_eq!(autocorrect_word("ÖGK"), None);
+        assert_eq!(autocorrect_word("SVNR"), None);
+        assert_eq!(autocorrect_word("Klient:in"), None);
+        assert_eq!(autocorrect_word("F32"), None);
     }
 
     #[test]

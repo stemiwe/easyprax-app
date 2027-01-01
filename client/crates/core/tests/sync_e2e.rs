@@ -148,8 +148,8 @@ fn two_devices_pair_edit_converge_finalise_and_a_third_recovers() {
     assert!(a.list("client").iter().any(|c| c["id"] == paul.as_str()));
 
     // ---- both finalise at the same moment: distinct, consecutive numbers ----
-    let draft_a = a.save("invoice", None, json!({"client_id": nina}))["id"].as_str().unwrap().to_string();
-    let draft_b = b.save("invoice", None, json!({"client_id": paul}))["id"].as_str().unwrap().to_string();
+    let draft_a = a.save("invoice", None, json!({"client_id": nina, "date": format!("{year}-11-22")}))["id"].as_str().unwrap().to_string();
+    let draft_b = b.save("invoice", None, json!({"client_id": paul, "date": format!("{year}-11-22")}))["id"].as_str().unwrap().to_string();
     assert_eq!(a.call("get", json!({"type": "invoice", "id": draft_a}))["provisional_number"], year * 1000 + 2);
     assert_eq!(b.call("get", json!({"type": "invoice", "id": draft_b}))["provisional_number"], year * 1000 + 2);
     let (core_a, core_b) = (a.core.clone(), b.core.clone());

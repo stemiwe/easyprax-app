@@ -546,7 +546,8 @@
     <li>Darkmode: dunkle Flächen mit hellem Text.</li>
     <li>Hilfetexte anzeigen: schaltet die blauen Hinweiskästen mit dem „?“ und die kleinen Hinweise unter den Feldern aus oder ein.</li>
     <li>Rechtschreibprüfung (Deutsch): prüft Tippfehler offline mit eingebautem österreichischem Wörterbuch (inkl. Psychotherapie-Fachbegriffen) direkt auf diesem Gerät (Standard: ein).</li>
-    <li>Farbe, Darkmode, Hilfetexte und Rechtschreibprüfung gelten nur für dieses Gerät und werden nicht synchronisiert.</li>
+    <li>Automatische Korrektur (Deutsch): ersetzt eindeutige Tippfehler und doppelte Großbuchstaben beim Tippen automatisch (z. B. „udn“ → „und“, „THerapie“ → „Therapie“); die Rücktaste macht die letzte Korrektur sofort rückgängig.</li>
+    <li>Farbe, Darkmode, Hilfetexte, Rechtschreibprüfung und Autokorrektur gelten nur für dieses Gerät und werden nicht synchronisiert.</li>
     <li>Zeilen pro Seite ({term("Klient:innen")}, Sitzungen, Rechnungen): ab so vielen Zeilen teilt sich die Liste auf Seiten auf, 0 = alle auf einer Seite. Das gilt für die ganze Praxis.</li>
     <li>Auf jeder Einstellungsseite sind die Teile in Gruppen mit Titel gegliedert; die Knöpfe unten speichern die ganze Seite.</li>
   </ul>
